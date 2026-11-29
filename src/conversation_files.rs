@@ -7,7 +7,7 @@ use super::{
     attachment_ops::leading_file_refs,
     reading_position::{find_anchor, make_anchor},
     remote_refs::{ReplyPart, gateway_path, reply_files, reply_links, scoped_path},
-    view::{control, svg_symbol},
+    view::{icon_button, svg_symbol},
 };
 use crate::{
     icons,
@@ -16,7 +16,7 @@ use crate::{
     settings::ReadingAnchor,
 };
 use gpui::{Context, Div, Task, Window, div, prelude::*, px, uniform_list};
-use gpui_component::tooltip::Tooltip;
+
 use std::{collections::HashSet, sync::Arc};
 
 #[derive(Clone)]
@@ -31,17 +31,17 @@ struct Entry {
 #[derive(Default)]
 pub(super) struct Collection {
     pub open: bool,
+    pub initialized: bool,
     entries: Arc<[Entry]>,
+    scroll: gpui::UniformListScrollHandle,
     job: Option<Task<()>>,
 }
 
 impl Desktop {
     pub(super) fn show_session_files(&mut self, cx: &mut Context<Self>) {
-        self.files.collection = Collection {
-            open: true,
-            ..Default::default()
-        };
-        self.older_history(cx);
+        if self.files.collection.open {
+            self.older_history(cx);
+        }
         let Some(session) = self
             .selected
             .as_ref()
@@ -50,6 +50,7 @@ impl Desktop {
             cx.notify();
             return;
         };
+        self.files.collection.initialized = true;
         let cwd = session.cwd.to_string();
         let rows = session
             .rows
@@ -166,7 +167,7 @@ impl Desktop {
             .min_h_0()
             .flex()
             .flex_col()
-            .px_3()
+            .px_1()
             .py_2();
         if files.is_empty() {
             let loading = self.files.collection.job.is_some()
@@ -187,22 +188,39 @@ impl Desktop {
         }
         let weak = cx.entity().downgrade();
         body.child(
-            uniform_list("session-files", files.len(), move |range, _, _| {
+            uniform_list("session-files", files.len(), move |range, _, app| {
                 range
                     .map(|i| {
                         let entry = &files[i];
+                        let active = weak.upgrade().is_some_and(|v| {
+                            v.read(app)
+                                .selected_file_matches(&entry.path, entry.image.as_ref())
+                        });
+                        let target = entry.clone();
+                        let owner = weak.clone();
                         let mut row = div()
                             .id(("session-file-row", i))
                             .w_full()
                             .rounded(px(5.))
                             .px_2()
-                            .hover(|s| s.bg(rgb(0xf5f7fa)))
+                            .cursor_pointer()
+                            .when(active, |row| row.bg(rgb(super::view::SELECTED)))
+                            .hover(|s| s.bg(rgb(0xeaf0f8)))
+                            .on_click(move |_, _, app| {
+                                let _ = owner.update(app, |this, cx| {
+                                    this.preview_session_entry(
+                                        target.name.clone(),
+                                        target.path.clone(),
+                                        target.fragment.clone(),
+                                        target.image.clone(),
+                                        cx,
+                                    )
+                                });
+                            })
                             .h(px(44.))
                             .flex()
                             .items_center()
                             .gap_2()
-                            .border_b_1()
-                            .border_color(rgb(0xebeef3))
                             .child(svg_symbol(
                                 if entry.image.is_some() {
                                     icons::PHOTO
@@ -232,26 +250,26 @@ impl Desktop {
                                             .child(entry.path.clone()),
                                     ),
                             );
-                        for (action, label) in [tr("定位消息"), tr("预览"), tr("下载")]
-                            .into_iter()
-                            .enumerate()
-                        {
+                        for (download, glyph, label) in [
+                            (false, icons::DISCUSSION, tr("定位消息")),
+                            (true, icons::DOWNLOAD, tr("下载")),
+                        ] {
                             let entry = entry.clone();
                             let weak = weak.clone();
-                            row = row.child(
-                                control(label, label)
-                                    .tooltip(move |w, c| Tooltip::new(label).build(w, c))
-                                    .on_click(move |_, window, cx| {
-                                        let _ = weak.update(cx, |this, cx| {
-                                            this.activate_file(&entry, action, window, cx)
-                                        });
-                                    }),
-                            );
+                            row = row.child(icon_button(label, glyph, label).on_click(
+                                move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.activate_file(&entry, download, window, cx)
+                                    });
+                                },
+                            ));
                         }
                         row
                     })
                     .collect::<Vec<_>>()
             })
+            .track_scroll(&self.files.collection.scroll)
             .size_full(),
         )
     }
@@ -259,14 +277,14 @@ impl Desktop {
     fn activate_file(
         &mut self,
         entry: &Entry,
-        action: usize,
+        download: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(key) = self.selected.clone() else {
             return;
         };
-        if action == 0 {
+        if !download {
             let row = self
                 .sessions
                 .get(&key)
@@ -278,24 +296,9 @@ impl Desktop {
                 self.banner = Some(tr("原消息已不在当前会话记录中").into())
             }
         } else if let Some(image) = &entry.image {
-            self.collection_image(
-                key,
-                self.active_profile().to_owned(),
-                image.clone(),
-                action == 2,
-                window,
-                cx,
-            )
-        } else if action == 2 {
-            self.download_conversation_file(&key, &entry.path, cx)
+            self.download_chat_image(key, self.active_profile().to_owned(), image.clone(), cx)
         } else {
-            self.open_conversation_file(
-                &key,
-                entry.path.clone(),
-                entry.fragment.clone(),
-                window,
-                cx,
-            )
+            self.download_conversation_file(&key, &entry.path, cx)
         }
         cx.notify();
     }

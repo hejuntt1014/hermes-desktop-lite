@@ -18,6 +18,7 @@ pub struct Settings {
     pub workspaces: BTreeMap<String, Workspace>,
     pub display: DisplayPreferences,
     pub attachment_transport: AttachmentTransport,
+    pub attachment_download: AttachmentDownload,
     pub voice_engine: crate::voice::VoiceEngine,
     pub voice_auto_speak: bool,
     pub voice_wake: BTreeSet<String>,
@@ -32,6 +33,14 @@ pub enum AttachmentTransport {
     #[default]
     Auto,
     Base64,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentDownload {
+    #[default]
+    Auto,
+    Manual,
 }
 
 impl AttachmentTransport {
@@ -89,6 +98,60 @@ pub struct DisplayPreferences {
     pub sidebar_width: u16,
     pub file_list_width: Option<u16>,
     pub restore_session: bool,
+    pub pet: PetPreferences,
+}
+
+/// Where the desktop pet lives. Which pet (and its size) is gateway state in
+/// the default profile; everything here is this device's presentation.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PetPlacement {
+    #[default]
+    Window,
+    Desktop,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PetPreferences {
+    pub show: bool,
+    pub placement: PetPlacement,
+    pub roam: bool,
+    pub bubbles: bool,
+    /// Pet's top-left as a fraction of the conversation pane.
+    pub window_spot: Option<[f32; 2]>,
+    /// Pet window's top-left in screen coordinates.
+    pub desktop_spot: Option<[f32; 2]>,
+    /// Each pet's persona, needs, brain session and learned moves, by slug.
+    pub souls: std::collections::BTreeMap<String, crate::pet_life::PetSoul>,
+    /// Outfit pets (installed slugs) mapped to the pet whose soul they share.
+    pub outfit_of: std::collections::BTreeMap<String, String>,
+    /// The gateway's pets folder, as the brain's image paths showed it (empty:
+    /// not seen yet; the default profile home is assumed).
+    pub pets_root: String,
+    /// The owner said no to (or removed) the bundled 小可酱: stop offering her.
+    pub bundle_removed: bool,
+    pub brain: crate::pet_life::BrainPrefs,
+    pub play: crate::pet_life::PlayPrefs,
+}
+
+impl Default for PetPreferences {
+    fn default() -> Self {
+        Self {
+            show: true,
+            placement: PetPlacement::Window,
+            roam: true,
+            bubbles: true,
+            window_spot: None,
+            desktop_spot: None,
+            souls: Default::default(),
+            outfit_of: Default::default(),
+            pets_root: String::new(),
+            bundle_removed: false,
+            brain: Default::default(),
+            play: Default::default(),
+        }
+    }
 }
 
 impl Default for DisplayPreferences {
@@ -112,6 +175,7 @@ impl Default for DisplayPreferences {
             sidebar_width: 237,
             file_list_width: None,
             restore_session: true,
+            pet: PetPreferences::default(),
         }
     }
 }

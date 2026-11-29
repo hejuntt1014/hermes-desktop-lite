@@ -502,21 +502,33 @@ async fn image_data_url(
     }
 }
 
-pub async fn load_image(
+#[derive(Clone, Copy)]
+pub(crate) enum PreviewSize {
+    Draft,
+    Transcript,
+    Expanded,
+}
+
+impl PreviewSize {
+    fn render(self, bytes: &[u8]) -> Result<Arc<RenderImage>> {
+        let (width, height) = match self {
+            Self::Draft => (138, 138),
+            Self::Transcript => (780, 580),
+            Self::Expanded => (3072, 2304),
+        };
+        render_encoded_image(bytes, width, height)
+    }
+}
+
+pub(crate) async fn load_image(
     gateway: Gateway,
     session: String,
     profile: String,
     image: ChatImage,
-    large: bool,
+    size: PreviewSize,
 ) -> Result<Arc<RenderImage>> {
     let url = image_data_url(&gateway, &session, &profile, image.source).await?;
-    tokio::task::spawn_blocking(move || decode(&url, large)).await?
-}
-
-fn decode(url: &str, large: bool) -> Result<Arc<RenderImage>> {
-    let bytes = decode_bytes(url)?;
-    let (width, height) = if large { (3072, 2304) } else { (780, 580) };
-    render_encoded_image(&bytes, width, height)
+    tokio::task::spawn_blocking(move || size.render(&decode_bytes(&url)?)).await?
 }
 
 pub(crate) fn render_encoded_image(bytes: &[u8], width: u32, height: u32) -> Result<Arc<RenderImage>> {
@@ -651,10 +663,8 @@ pub(crate) fn prepare_local_image(path: &Path) -> Result<ReplayImage> {
     prepare_picture(read_local_image(path)?)
 }
 
-pub(crate) fn load_local_image(path: &Path, large: bool) -> Result<Arc<RenderImage>> {
-    let bytes = read_local_image(path)?;
-    let (width, height) = if large { (3072, 2304) } else { (138, 138) };
-    render_encoded_image(&bytes, width, height)
+pub(crate) fn load_local_image(path: &Path, size: PreviewSize) -> Result<Arc<RenderImage>> {
+    size.render(&read_local_image(path)?)
 }
 
 pub(crate) async fn upload_chat_image(

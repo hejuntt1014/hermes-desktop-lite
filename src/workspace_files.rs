@@ -24,7 +24,7 @@ use serde_json::Value;
 use crate::{
     gateway::Gateway,
     icons,
-    media::{ChatImage, load_image},
+    media::{ChatImage, PreviewSize, load_image},
     session::string,
     style::{ACCENT, INK, MUTED},
 };
@@ -91,7 +91,7 @@ pub(super) struct FileDownload {
 }
 
 pub(super) enum DownloadStatus {
-    Saving(SharedString),
+    Saving(SharedString, Option<f32>),
     Saved(SharedString),
     Failed(SharedString),
 }
@@ -99,12 +99,28 @@ pub(super) enum DownloadStatus {
 impl DownloadStatus {
     pub(super) fn label(&self) -> SharedString {
         match self {
-            Self::Saving(label) | Self::Saved(label) | Self::Failed(label) => label.clone(),
+            Self::Saving(label, _) | Self::Saved(label) | Self::Failed(label) => label.clone(),
         }
     }
 }
 
+#[derive(Default)]
+pub(super) struct FileTabState {
+    pub sidebar_collapsed: bool,
+    selected_image: Option<ChatImage>,
+    selected: Option<FileEntry>,
+    preview: Option<FilePreview>,
+    preview_job: Option<WorkspaceRequest>,
+    preview_scroll: UniformListScrollHandle,
+    markdown_scroll: ScrollHandle,
+    markdown_source: bool,
+    markdown_jump: Option<usize>,
+    sheet_tabs_scroll: ScrollHandle,
+}
+
 pub(super) struct WorkspaceFiles {
+    pub visible: FileTabState,
+    hidden: FileTabState,
     pub open: bool,
     pub collection: super::conversation_files::Collection,
     focus: FocusHandle,
@@ -112,15 +128,8 @@ pub(super) struct WorkspaceFiles {
     scope: Option<Scope>,
     folders: Vec<String>,
     entries: Vec<FileEntry>,
-    selected: Option<FileEntry>,
-    preview: Option<FilePreview>,
     directory_job: Option<WorkspaceRequest>,
-    preview_job: Option<WorkspaceRequest>,
     list_scroll: UniformListScrollHandle,
-    preview_scroll: UniformListScrollHandle,
-    markdown_scroll: ScrollHandle,
-    markdown_source: bool,
-    markdown_jump: Option<usize>,
     error: Option<SharedString>,
 }
 
@@ -128,22 +137,25 @@ impl WorkspaceFiles {
     pub fn new(focus: FocusHandle) -> Self {
         Self {
             open: false,
+            visible: Default::default(),
+            hidden: Default::default(),
             collection: Default::default(),
             focus,
             previous_focus: None,
             scope: None,
             folders: Vec::new(),
             entries: Vec::new(),
-            selected: None,
-            preview: None,
             directory_job: None,
-            preview_job: None,
             list_scroll: Default::default(),
-            preview_scroll: Default::default(),
-            markdown_scroll: Default::default(),
-            markdown_source: false,
-            markdown_jump: None,
             error: None,
+        }
+    }
+
+    fn tab_mut(&mut self, collection: bool) -> &mut FileTabState {
+        if self.collection.open == collection {
+            &mut self.visible
+        } else {
+            &mut self.hidden
         }
     }
 
@@ -154,7 +166,9 @@ impl WorkspaceFiles {
     fn set_scope(&mut self, scope: Option<Scope>) {
         let open = self.open;
         let previous_focus = self.previous_focus.take();
+        let collection = self.collection.open;
         self.clear();
+        self.collection.open = collection;
         self.open = open;
         self.previous_focus = previous_focus;
         self.scope = scope;
@@ -166,14 +180,21 @@ impl Desktop {
         if self.files.open {
             self.close_files(window, cx);
         } else {
-            self.open_files(window, cx);
-            if self.files.open && self.selected.is_some() {
-                self.show_session_files(cx);
-            }
+            self.open_file_browser(self.selected.is_some(), false, window, cx);
         }
     }
 
     pub(super) fn open_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_file_browser(false, false, window, cx);
+    }
+
+    fn open_file_browser(
+        &mut self,
+        collection: bool,
+        collapsed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.gateway.is_none()
             || self.login_url.is_some()
             || self.settings_open
@@ -190,8 +211,20 @@ impl Desktop {
             self.files.open = true;
             self.files.focus.focus(window, cx);
         }
-        self.files.collection = Default::default();
+        self.set_file_tab(collection, cx);
+        self.files.visible.sidebar_collapsed = collapsed;
+        cx.notify();
+    }
+
+    pub(super) fn set_file_tab(&mut self, collection: bool, cx: &mut Context<Self>) {
+        if self.files.collection.open != collection {
+            std::mem::swap(&mut self.files.visible, &mut self.files.hidden);
+            self.files.collection.open = collection;
+        }
         self.refresh_files_scope(cx);
+        if collection && !self.files.collection.initialized {
+            self.show_session_files(cx);
+        }
         cx.notify();
     }
 
@@ -211,13 +244,15 @@ impl Desktop {
             return;
         };
         if self.files.scope.as_ref() != Some(&scope) {
-            let collection = self.files.collection.open;
             self.files.set_scope(Some(scope));
-            if collection {
+            if self.files.collection.open {
                 self.show_session_files(cx)
             }
         }
-        if self.files.folders.is_empty() && self.files.directory_job.is_none() {
+        if !self.files.collection.open
+            && self.files.folders.is_empty()
+            && self.files.directory_job.is_none()
+        {
             self.read_folder(Vec::new(), cx);
         }
     }
@@ -227,6 +262,8 @@ impl Desktop {
             return;
         }
         self.files.collection = Default::default();
+        self.files.visible = Default::default();
+        self.files.hidden = Default::default();
         self.files.open = false;
         self.files
             .previous_focus
@@ -241,9 +278,9 @@ impl Desktop {
             return;
         };
         self.files.error = None;
-        self.files.preview_job = None;
-        self.files.selected = None;
-        self.files.preview = None;
+        self.files.visible.preview_job = None;
+        self.files.visible.selected = None;
+        self.files.visible.preview = None;
         let fetch = self.runtime.spawn(async move {
             if trail.is_empty() {
                 let root = scope.root(&gateway).await?;
@@ -291,7 +328,7 @@ impl Desktop {
             self.read_folder(trail, cx);
             return;
         }
-        self.preview_file(entry, None, cx);
+        self.preview_file(entry, None, None, cx);
     }
 
     fn visit_folder(&mut self, index: usize, expected: &str, cx: &mut Context<Self>) {
@@ -319,7 +356,7 @@ impl Desktop {
         if self.selected.as_deref() != Some(session) {
             return;
         }
-        self.open_files(window, cx);
+        self.open_file_browser(true, true, window, cx);
         if self.files.open
             && let Some(scope) = &self.files.scope
         {
@@ -331,27 +368,82 @@ impl Desktop {
                     is_directory: false,
                 },
                 fragment,
+                None,
                 cx,
             );
         }
     }
 
-    fn preview_file(&mut self, entry: FileEntry, fragment: Option<String>, cx: &mut Context<Self>) {
+    pub(super) fn preview_session_entry(
+        &mut self,
+        name: String,
+        path: String,
+        fragment: Option<String>,
+        image: Option<ChatImage>,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview_file(
+            FileEntry {
+                name,
+                path,
+                is_directory: false,
+            },
+            fragment,
+            image,
+            cx,
+        );
+    }
+
+    pub(super) fn selected_file_matches(&self, path: &str, image: Option<&ChatImage>) -> bool {
+        self.files
+            .visible
+            .selected
+            .as_ref()
+            .is_some_and(|e| e.path == path)
+            && (!path.is_empty() || self.files.visible.selected_image.as_ref() == image)
+    }
+
+    fn preview_file(
+        &mut self,
+        entry: FileEntry,
+        fragment: Option<String>,
+        image: Option<ChatImage>,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(gateway), Some(scope)) = (self.gateway.clone(), self.files.scope.clone()) else {
             return;
         };
-        self.files.preview = Some(FilePreview::Pending(PreviewProgress::Opening));
-        self.files.preview_scroll = Default::default();
-        self.files.markdown_scroll = ScrollHandle::new();
-        self.files.markdown_source = false;
-        self.files.markdown_jump = None;
-        self.files.selected = Some(entry.clone());
+        self.files.visible.preview = Some(FilePreview::Pending(PreviewProgress::Opening));
+        self.files.visible.preview_scroll = Default::default();
+        self.files.visible.markdown_scroll = ScrollHandle::new();
+        self.files.visible.markdown_source = false;
+        self.files.visible.markdown_jump = None;
+        self.files.visible.sheet_tabs_scroll = Default::default();
+        self.files.visible.selected_image = image.clone();
+        self.files.visible.selected = Some(entry.clone());
+        let source = image.as_ref().map_or_else(
+            || super::attachment_cache::Source::File(entry.path.clone().into()),
+            |image| super::attachment_cache::Source::Image(image.clone()),
+        );
+        let cached = self.cached_attachment(&scope, source).and_then(|status| match &*status.borrow() {
+            super::attachment_cache::Stage::Ready(file) => Some(file.clone()),
+            _ => None,
+        });
         let (updates, mut progress) = tokio::sync::watch::channel(PreviewProgress::Opening);
         let fetch = self.runtime.spawn(async move {
-            let path = scope.file_path(&gateway, &entry.path).await?;
-            if let Some(image) = ChatImage::from_reference(&path) {
-                let pixels =
-                    load_image(gateway, scope.session, scope.profile, image.clone(), true).await?;
+            let path = if image.is_some() {
+                entry.path
+            } else {
+                scope.file_path(&gateway, &entry.path).await?
+            };
+            if let Some(image) = image.or_else(|| ChatImage::from_reference(&path)) {
+                let pixels = if let Some(file) = cached {
+                    tokio::task::spawn_blocking(move || {
+                        crate::media::load_local_image(&file.path, PreviewSize::Expanded)
+                    }).await??
+                } else {
+                    load_image(gateway, scope.session, scope.profile, image.clone(), PreviewSize::Expanded).await?
+                };
                 return Ok(FilePreview::Image {
                     source: image,
                     pixels,
@@ -361,17 +453,24 @@ impl Desktop {
                 .rsplit_once('.')
                 .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("xlsx"))
             {
-                let bytes = gateway
-                    .workspace_preview_bytes(
-                        &path,
-                        &scope.session,
-                        &scope.profile,
-                        workspace_workbook::WORKBOOK_BYTES,
-                        |bytes, total| {
-                            updates.send_replace(PreviewProgress::Reading { bytes, total });
-                        },
-                    )
-                    .await?;
+                let bytes = if let Some(file) = cached {
+                    use tokio::io::AsyncReadExt;
+                    let limit = workspace_workbook::WORKBOOK_BYTES as u64;
+                    if file.size > limit {
+                        bail!(tr("此文件超过预览大小限制，请下载查看"));
+                    }
+                    let mut bytes = Vec::new();
+                    tokio::fs::File::open(&file.path).await?.take(limit + 1).read_to_end(&mut bytes).await?;
+                    if bytes.len() as u64 > limit {
+                        bail!(tr("此文件超过预览大小限制，请下载查看"));
+                    }
+                    bytes
+                } else {
+                    gateway.workspace_preview_bytes(
+                        &path, &scope.session, &scope.profile, workspace_workbook::WORKBOOK_BYTES,
+                        |bytes, total| { updates.send_replace(PreviewProgress::Reading { bytes, total }); },
+                    ).await?
+                };
                 updates.send_replace(PreviewProgress::ParsingWorkbook);
                 let book =
                     tokio::task::spawn_blocking(move || workspace_workbook::Workbook::open(bytes))
@@ -381,12 +480,15 @@ impl Desktop {
             read_text_file(&gateway, &scope, &path).await
         });
         let abort = fetch.abort_handle();
+        let collection = self.files.collection.open;
         let task = cx.spawn(async move |view, cx| {
             while progress.changed().await.is_ok() {
                 let progress = *progress.borrow_and_update();
                 if view
                     .update(cx, |this, cx| {
-                        if let Some(FilePreview::Pending(current)) = &mut this.files.preview {
+                        if let Some(FilePreview::Pending(current)) =
+                            &mut this.files.tab_mut(collection).preview
+                        {
                             *current = progress;
                             cx.notify();
                         }
@@ -398,7 +500,8 @@ impl Desktop {
             }
             let result = fetch.await;
             let _ = view.update(cx, |this, cx| {
-                this.files.preview_job = None;
+                let tab = this.files.tab_mut(collection);
+                tab.preview_job = None;
                 let preview = match result {
                     Ok(Ok(preview)) => preview,
                     Ok(Err(error)) => FilePreview::Failed(error.to_string().into()),
@@ -410,18 +513,18 @@ impl Desktop {
                         ..
                     } = &preview
                 {
-                    this.files.markdown_jump = document.heading_index(fragment);
+                    tab.markdown_jump = document.heading_index(fragment);
                 }
-                this.files.preview = Some(preview);
+                tab.preview = Some(preview);
                 cx.notify();
             });
         });
-        self.files.preview_job = Some(WorkspaceRequest { _task: task, abort });
+        self.files.visible.preview_job = Some(WorkspaceRequest { _task: task, abort });
         cx.notify();
     }
 
     fn select_worksheet(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(FilePreview::Workbook(book)) = &mut self.files.preview else {
+        let Some(FilePreview::Workbook(book)) = &mut self.files.visible.preview else {
             return;
         };
         if book.selected == index {
@@ -432,30 +535,32 @@ impl Desktop {
         };
         book.selected = index;
         book.sheet = None;
-        self.files.preview_scroll = Default::default();
+        self.files.visible.preview_scroll = Default::default();
         let parse = self.runtime.spawn_blocking(read);
         let abort = parse.abort_handle();
+        let collection = self.files.collection.open;
         let task = cx.spawn(async move |view, cx| {
             let result = parse
                 .await
                 .unwrap_or_else(|_| Err(tr("无法读取工作表").into()));
             let _ = view.update(cx, |this, cx| {
-                if let Some(FilePreview::Workbook(book)) = &mut this.files.preview
+                if let Some(FilePreview::Workbook(book)) =
+                    &mut this.files.tab_mut(collection).preview
                     && book.selected == index
                 {
                     book.sheet = Some(result);
-                    this.files.preview_job = None;
+                    this.files.tab_mut(collection).preview_job = None;
                     cx.notify();
                 }
             });
         });
-        self.files.preview_job = Some(WorkspaceRequest { _task: task, abort });
+        self.files.visible.preview_job = Some(WorkspaceRequest { _task: task, abort });
         cx.notify();
     }
 
     fn jump_to_heading(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.files.markdown_source = false;
-        self.files.markdown_jump = Some(index);
+        self.files.visible.markdown_source = false;
+        self.files.visible.markdown_jump = Some(index);
         cx.notify();
     }
 
@@ -463,6 +568,7 @@ impl Desktop {
         if !self.files.open
             || self
                 .files
+                .visible
                 .selected
                 .as_ref()
                 .is_none_or(|entry| entry.path != path)
@@ -470,7 +576,7 @@ impl Desktop {
             return;
         }
         if let (Some(scope), Some(FilePreview::Image { source, pixels })) =
-            (&self.files.scope, &self.files.preview)
+            (&self.files.scope, &self.files.visible.preview)
         {
             self.open_loaded_image(
                 scope.session.clone(),
@@ -489,13 +595,15 @@ impl Desktop {
                 if let Some(FilePreview::Text {
                     markdown: Some(document),
                     ..
-                }) = &self.files.preview
+                }) = &self.files.visible.preview
                     && let Some(index) = document.heading_index(&fragment)
                 {
                     self.jump_to_heading(index, cx);
                 }
             }
             DocumentTarget::File { path, .. } if path.ends_with(['/', '\\']) => {
+                self.set_file_tab(false, cx);
+                self.files.visible.sidebar_collapsed = false;
                 let mut trail = self.files.folders.clone();
                 trail.push(path);
                 self.read_folder(trail, cx);
@@ -506,17 +614,23 @@ impl Desktop {
                     path,
                     is_directory: false,
                 };
-                self.preview_file(entry, fragment, cx);
+                self.preview_file(entry, fragment, None, cx);
             }
         }
     }
 
     fn download_workspace_file(&mut self, cx: &mut Context<Self>) {
-        let (Some(scope), Some(file)) = (self.files.scope.clone(), self.files.selected.clone())
-        else {
+        let (Some(scope), Some(file)) = (
+            self.files.scope.clone(),
+            self.files.visible.selected.clone(),
+        ) else {
             return;
         };
-        self.start_file_download(scope, file, cx);
+        if let Some(image) = self.files.visible.selected_image.clone() {
+            self.download_chat_image(scope.session, scope.profile, image, cx);
+        } else {
+            self.start_file_download(scope, file, cx);
+        }
     }
 
     pub(super) fn download_conversation_file(
@@ -532,6 +646,12 @@ impl Desktop {
             return;
         };
         let path = scoped_path(&scope.cwd, path).into_owned();
+        if self
+            .cached_attachment(&scope, super::attachment_cache::Source::File(path.clone().into()))
+            .is_some_and(|status| matches!(*status.borrow(), super::attachment_cache::Stage::Preparing { .. }))
+        {
+            return;
+        }
         self.start_file_download(
             scope,
             FileEntry {
@@ -576,6 +696,7 @@ impl Desktop {
         self.file_download.busy = true;
         self.file_download.source = Some((scope.clone(), file.path.clone()));
         self.file_download.status = None;
+        let cached = self.cached_attachment(&scope, super::attachment_cache::Source::File(file.path.clone().into()));
         let runtime = self.runtime.clone();
         cx.spawn(async move |view, cx| {
             let result = async {
@@ -591,17 +712,31 @@ impl Desktop {
                 let _ = view.update(cx, |this, cx| {
                     this.file_download.status = Some(DownloadStatus::Saving(
                         crate::i18n::format_text!("正在保存 {name}", "Saving {name}").into(),
+                        None,
                     ));
                     cx.notify();
                 });
-                runtime
-                    .spawn(async move {
-                        let path = scope.file_path(&gateway, &file.path).await?;
-                        gateway
-                            .save_workspace_file(&path, &scope.session, &scope.profile, destination)
-                            .await
-                    })
-                    .await??;
+                let (updates, mut progress) = tokio::sync::watch::channel(None);
+                let download = runtime.spawn(async move {
+                    if let Some(status) = cached
+                        && let Some(file) = super::attachment_cache::ready_attachment(status, |percent| { updates.send_replace(percent); }).await
+                    {
+                        return super::attachment_cache::copy_attachment(&file.path, destination).await;
+                    }
+                    let path = scope.file_path(&gateway, &file.path).await?;
+                    gateway.save_workspace_file_progress(&path, &scope.session, &scope.profile, destination,
+                        |bytes, total| crate::gateway::report_download_progress(&updates, bytes, total)).await
+                });
+                while progress.changed().await.is_ok() {
+                    let percent = *progress.borrow_and_update();
+                    let _ = view.update(cx, |this, cx| {
+                        if let Some(DownloadStatus::Saving(_, current)) = &mut this.file_download.status {
+                            *current = percent;
+                            cx.notify();
+                        }
+                    });
+                }
+                download.await??;
                 Ok::<_, anyhow::Error>(Some(name))
             }
             .await;
@@ -625,8 +760,48 @@ impl Desktop {
     }
 
     pub(super) fn files_element(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let pane_width = self.file_list_width(window);
-        let selected = self.files.selected.as_ref().map(|entry| entry.path.clone());
+        let mut body = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .key_context("HermesFiles")
+            .track_focus(&self.files.focus);
+        let mut occupied = 0.;
+        if !self.files.visible.sidebar_collapsed {
+            let width = self.file_list_width(window);
+            let list = if self.files.collection.open {
+                self.session_files_element(cx)
+            } else {
+                self.workspace_directory_list(cx)
+            };
+            body = body
+                .child(
+                    div()
+                        .w(px(width))
+                        .h_full()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .bg(rgb(0xfbfcfe))
+                        .border_r_1()
+                        .border_color(rgb(0xe5eaf2))
+                        .child(list),
+                )
+                .child(self.pane_divider(Pane::Files, cx));
+            occupied = width + DIVIDER;
+        }
+        body.child(self.preview_element(window, occupied, cx))
+    }
+
+    fn workspace_directory_list(&self, cx: &mut Context<Self>) -> Div {
+        let selected = self
+            .files
+            .visible
+            .selected
+            .as_ref()
+            .map(|entry| entry.path.clone());
         let loading = self.files.directory_job.is_some();
         let entity = cx.entity();
         let rows = uniform_list(
@@ -697,15 +872,11 @@ impl Desktop {
         } else {
             None
         };
-        let pane = div()
-            .w(px(pane_width))
-            .h_full()
-            .flex_none()
+        div()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
-            .bg(rgb(0xfbfcfe))
-            .border_r_1()
-            .border_color(rgb(0xe5eaf2))
             .child(self.folder_toolbar(cx))
             .child(rows)
             .children(status.map(|status| {
@@ -715,17 +886,7 @@ impl Desktop {
                     .text_size(px(11.))
                     .text_color(ink(0x6c7786))
                     .child(status)
-            }));
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .key_context("HermesFiles")
-            .track_focus(&self.files.focus)
-            .child(pane)
-            .child(self.pane_divider(Pane::Files, cx))
-            .child(self.preview_element(window, pane_width + DIVIDER, cx))
+            }))
     }
 
     fn folder_toolbar(&self, cx: &mut Context<Self>) -> Div {
@@ -853,7 +1014,7 @@ impl Desktop {
     }
 
     fn preview_element(&self, window: &mut Window, pane_width: f32, cx: &mut Context<Self>) -> Div {
-        let Some(file) = &self.files.selected else {
+        let Some(file) = &self.files.visible.selected else {
             return preview_status(Some(tr("选择文件预览").into()));
         };
         let path = file.path.clone();
@@ -871,7 +1032,7 @@ impl Desktop {
             .text_size(px(12.))
             .text_color(ink(0x35455b))
             .child(symbol(
-                if matches!(self.files.preview, Some(FilePreview::Image { .. })) {
+                if matches!(self.files.visible.preview, Some(FilePreview::Image { .. })) {
                     icons::PHOTO
                 } else {
                     icons::FILE
@@ -887,13 +1048,15 @@ impl Desktop {
                     .tooltip(move |window, cx| Tooltip::new(filename_tip.clone()).build(window, cx))
                     .child(file.name.clone()),
             )
-            .child(
-                icon_button("copy-remote-file-path", icons::LINK, tr("复制远程路径")).on_click(
-                    move |_, _, app| {
-                        app.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-                    },
-                ),
-            );
+            .when(!path.is_empty(), |bar| {
+                bar.child(
+                    icon_button("copy-remote-file-path", icons::LINK, tr("复制远程路径")).on_click(
+                        move |_, _, app| {
+                            app.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                        },
+                    ),
+                )
+            });
         let download_busy = self.file_download.busy;
         let show_status = download_busy
             || self
@@ -925,7 +1088,7 @@ impl Desktop {
                     .on_click(cx.listener(|this, _, _, cx| this.download_workspace_file(cx))),
             );
         let mut mode_bar = None;
-        let body = match &self.files.preview {
+        let body = match &self.files.visible.preview {
             Some(FilePreview::Text {
                 content,
                 lines,
@@ -951,12 +1114,13 @@ impl Desktop {
                 mode_bar = markdown
                     .as_ref()
                     .map(|document| self.markdown_mode_bar(file, document, cx));
-                let preview = if let Some(document) =
-                    markdown.as_ref().filter(|_| !self.files.markdown_source)
+                let preview = if let Some(document) = markdown
+                    .as_ref()
+                    .filter(|_| !self.files.visible.markdown_source)
                 {
                     self.document_preview(file, document, pane_width, window, cx)
                 } else {
-                    source_preview(lines.clone(), *widest, &self.files.preview_scroll)
+                    source_preview(lines.clone(), *widest, &self.files.visible.preview_scroll)
                 };
                 div()
                     .flex_1()
@@ -1030,6 +1194,7 @@ impl Desktop {
     fn workbook_preview(&self, book: &workspace_workbook::Workbook, cx: &mut Context<Self>) -> Div {
         let sheets = div()
             .id("workbook-sheets")
+            .track_scroll(&self.files.visible.sheet_tabs_scroll)
             .h(px(34.))
             .w_full()
             .flex_none()
@@ -1064,7 +1229,9 @@ impl Desktop {
                     .on_click(cx.listener(move |this, _, _, cx| this.select_worksheet(index, cx)))
             }));
         let sheet = match &book.sheet {
-            Some(Ok(sheet)) => workspace_workbook::grid(sheet.clone(), &self.files.preview_scroll),
+            Some(Ok(sheet)) => {
+                workspace_workbook::grid(sheet.clone(), &self.files.visible.preview_scroll)
+            }
             Some(Err(error)) => preview_status(Some(error.clone())),
             None => preview_status(Some(tr("正在读取工作表…").into())),
         };
@@ -1097,6 +1264,7 @@ impl Desktop {
             .collect();
         let origin = file.path.clone();
         let owner = self.files.scope.clone();
+        let collection = self.files.collection.open;
         let desktop = cx.entity().downgrade();
         div()
             .h(px(28.))
@@ -1142,9 +1310,11 @@ impl Desktop {
                                     window.defer(cx, move |_, cx| {
                                         let _ = desktop.update(cx, |this, cx| {
                                             if this.files.open
+                                                && this.files.collection.open == collection
                                                 && this.files.scope == owner
                                                 && this
                                                     .files
+                                                    .visible
                                                     .selected
                                                     .as_ref()
                                                     .map(|file| &file.path)
@@ -1167,7 +1337,7 @@ impl Desktop {
                 ]
                 .into_iter()
                 .map(|(id, label, source)| {
-                    let active = source == self.files.markdown_source;
+                    let active = source == self.files.visible.markdown_source;
                     Button::new(id)
                         .ghost()
                         .small()
@@ -1178,7 +1348,7 @@ impl Desktop {
                             button.bg(rgb(0xe9f0fc)).text_color(ink(ACCENT))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.files.markdown_source = source;
+                            this.files.visible.markdown_source = source;
                             cx.notify();
                         }))
                 }),
@@ -1193,21 +1363,27 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        if let Some(index) = self.files.markdown_jump {
+        if let Some(index) = self.files.visible.markdown_jump {
             let origin = file.path.clone();
             let owner = self.files.scope.clone();
+            let collection = self.files.collection.open;
             let desktop = cx.entity().downgrade();
             // The newly loaded document needs one layout before scrolling to a heading.
             window.on_next_frame(move |_, cx| {
                 let _ = desktop.update(cx, |this, cx| {
                     if this.files.open
-                        && !this.files.markdown_source
+                        && !this.files.visible.markdown_source
+                        && this.files.collection.open == collection
                         && this.files.scope == owner
-                        && this.files.selected.as_ref().map(|file| &file.path) == Some(&origin)
-                        && this.files.markdown_jump == Some(index)
+                        && this.files.visible.selected.as_ref().map(|file| &file.path)
+                            == Some(&origin)
+                        && this.files.visible.markdown_jump == Some(index)
                     {
-                        this.files.markdown_jump = None;
-                        this.files.markdown_scroll.scroll_to_top_of_item(index);
+                        this.files.visible.markdown_jump = None;
+                        this.files
+                            .visible
+                            .markdown_scroll
+                            .scroll_to_top_of_item(index);
                         cx.notify();
                     }
                 });
@@ -1223,7 +1399,7 @@ impl Desktop {
             .line_height(px(19.))
             .text_color(ink(INK))
             .overflow_y_scroll()
-            .track_scroll(&self.files.markdown_scroll);
+            .track_scroll(&self.files.visible.markdown_scroll);
         for (index, section) in document.sections.iter().enumerate() {
             let id = SharedString::from(format!("workspace-document:{}:{index}", file.path));
             let column = document_column();
@@ -1304,7 +1480,12 @@ impl Desktop {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if !this.files.open
                                         || this.files.scope.as_ref() != Some(&scope)
-                                        || this.files.selected.as_ref().map(|entry| &entry.path)
+                                        || this
+                                            .files
+                                            .visible
+                                            .selected
+                                            .as_ref()
+                                            .map(|entry| &entry.path)
                                             != Some(&origin)
                                     {
                                         return;
@@ -1320,7 +1501,7 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .child(page)
-            .child(Scrollbar::vertical(&self.files.markdown_scroll))
+            .child(Scrollbar::vertical(&self.files.visible.markdown_scroll))
     }
 }
 
@@ -1398,7 +1579,10 @@ fn preview_progress(progress: PreviewProgress) -> Div {
                 ),
                 None => (
                     None,
-                    Some(crate::i18n::format_text!("已读取 {received}", "{received} read")),
+                    Some(crate::i18n::format_text!(
+                        "已读取 {received}",
+                        "{received} read"
+                    )),
                 ),
             }
         }

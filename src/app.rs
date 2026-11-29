@@ -27,6 +27,11 @@ mod activity;
 mod clarify;
 #[path = "conversation_files.rs"]
 mod conversation_files;
+#[path = "attachment_cache.rs"]
+mod attachment_cache;
+#[cfg(windows)]
+#[path = "chat_drag.rs"]
+mod chat_drag;
 #[path = "desktop_alerts.rs"]
 mod desktop_alerts;
 #[path = "voice_view.rs"]
@@ -128,6 +133,37 @@ use profiles::Profiles;
 mod gateway_panel;
 use gateway_panel::GatewayPanel;
 
+#[path = "pet_controller.rs"]
+mod pet_controller;
+#[path = "pet_gallery.rs"]
+mod pet_gallery;
+#[path = "pet_generate.rs"]
+mod pet_generate;
+#[path = "pet_question.rs"]
+mod pet_question;
+#[path = "pet_view.rs"]
+mod pet_view;
+#[path = "pet_brain.rs"]
+mod pet_brain;
+#[path = "pet_care.rs"]
+mod pet_care;
+#[path = "pet_persona.rs"]
+mod pet_persona;
+#[path = "pet_settings.rs"]
+mod pet_settings;
+#[path = "pet_desktop.rs"]
+mod pet_desktop;
+#[path = "pet_fun.rs"]
+mod pet_fun;
+#[path = "pet_outfit.rs"]
+mod pet_outfit;
+#[path = "pet_share.rs"]
+mod pet_share;
+#[path = "pet_adopt.rs"]
+mod pet_adopt;
+#[path = "pet_habits.rs"]
+mod pet_habits;
+
 enum Call {
     Create {
         draft: String,
@@ -175,6 +211,7 @@ enum Call {
         through: Option<BranchPoint>,
         origin_tab: Option<String>,
     },
+    Pet(pet_controller::PetCall),
 }
 
 #[derive(Clone, Copy)]
@@ -246,6 +283,7 @@ pub struct Desktop {
     theme_editor: Option<theme_editor::ThemeEditor>,
     files: WorkspaceFiles,
     review: Review,
+    attachment_cache: attachment_cache::AttachmentCache,
     file_download: FileDownload,
     login_url: Option<String>,
     gateway_panel: GatewayPanel,
@@ -278,6 +316,7 @@ pub struct Desktop {
     status: &'static str,
     gateway_version: Option<String>,
     banner: Option<SharedString>,
+    pet: pet_controller::PetRuntime,
 }
 
 impl Desktop {
@@ -392,6 +431,7 @@ impl Desktop {
             settings_view: SettingsView::new(settings.display.sidebar_transparency(), cx),
             files: WorkspaceFiles::new(cx.focus_handle()),
             review: Review::new(cx.focus_handle()),
+            attachment_cache: Default::default(),
             file_download: FileDownload::default(),
             login_url: None,
             gateway_panel,
@@ -466,6 +506,7 @@ impl Desktop {
             expanded: Default::default(),
             status: "未连接",
             gateway_version: None,
+            pet: Default::default(),
         };
         #[cfg(not(windows))]
         this.register_notification_handler(window, cx);
@@ -484,11 +525,14 @@ impl Desktop {
                     this.finish_pane_resize(cx);
                 } else {
                     this.check_open_transcript(true, cx);
+                    cx.notify();
                 }
             }));
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             let _ = weak.update(cx, |this, cx| {
+                // The desktop pet window must not keep the app alive.
+                this.pet_close_overlay(cx);
                 this.record_window(window);
                 this.remember_reading();
                 this.persist(cx);
@@ -541,6 +585,7 @@ impl Desktop {
         self.close_files(window, cx);
         self.close_review(window, cx);
         self.files.clear();
+        self.attachment_cache.clear();
         self.review.clear();
         self.media = MediaView::default();
         self.tool_history = ToolHistory::default();
@@ -730,6 +775,15 @@ impl Desktop {
 
     fn at_latest(&self) -> bool {
         timeline::at_bottom(&self.list)
+    }
+
+    fn follow_latest(&mut self, cx: &mut Context<Self>) {
+        self.transcript_scrollbar.reset();
+        self.following = true;
+        self.turn_rail.jumped = None;
+        self.reading_moved(cx);
+        self.sync_list();
+        cx.notify();
     }
 
     fn sync_list(&mut self) {
@@ -1316,6 +1370,7 @@ impl Desktop {
                 self.refresh_display_preferences(cx);
                 self.refresh_selection_status(cx);
                 self.start_work_monitor(window, cx);
+                self.pet_online(window, cx);
                 let mut keys: Vec<_> = self
                     .sessions
                     .iter()
@@ -1368,6 +1423,7 @@ impl Desktop {
                 for (_, call) in std::mem::take(&mut self.pending) {
                     self.lost(call, false);
                 }
+                self.pet_offline(cx);
                 if !retry {
                     self.banner = Some(reason.into());
                 }
@@ -1509,6 +1565,7 @@ impl Desktop {
             Call::ReplaceQueued(key, id, submission) => {
                 self.replace_queued_lost(&key, &id, &submission, timeout);
             }
+            Call::Pet(call) => self.pet_lost(call),
             _ => {}
         }
     }
@@ -1533,7 +1590,12 @@ impl Desktop {
             let sid = string(event, "session_id");
             let kind = string(event, "type");
             if kind == "wake.detected" {
+                self.pet_wake();
                 self.voice_wake_detected(event, window, cx);
+                return;
+            }
+            if kind.starts_with("pet.") {
+                self.pet_event(kind, &event["payload"], cx);
                 return;
             }
             if kind == "cron.changed"
@@ -1616,7 +1678,12 @@ impl Desktop {
             }
             let was_running = session.running;
             let old_seq = session.seq;
+            let prior_rows = session.live.len();
             session.apply(event);
+            let incoming = (self.settings.attachment_download == crate::settings::AttachmentDownload::Auto
+                && (old_seq != session.seq || event["seq"].as_u64().unwrap_or(0) == 0))
+                .then(|| attachment_cache::received_sources(kind, &event["payload"], session.live.get(prior_rows..).unwrap_or(&[])))
+                .unwrap_or_default();
             let peer_prompt = (!self.canonical && kind == "message.start" && session.seq > old_seq)
                 .then(|| session.missing_prompt_sequence().map(|seq| (session.runtime.clone(), session.profile.clone(), seq)))
                 .flatten();
@@ -1625,18 +1692,20 @@ impl Desktop {
             if refresh {
                 session.refresh = false;
             }
+            self.cache_received_attachments(&key, incoming, cx);
             if let Some((runtime, profile, sequence)) = peer_prompt {
                 self.call("session.activate", json!({"session_id": runtime, "profile": profile, "omit_messages": true}),
                     Call::PeerPrompt { key: key.clone(), runtime, sequence });
             }
             if kind == "message.complete" {
                 self.finish_voice_turn(&key, &event["payload"]);
+                self.pet_brain_complete(&key, &event["payload"], cx);
                 if completed {
                     self.read_voice_reply(&key, &event["payload"], cx);
                 }
             }
             if kind == "message.complete"
-                && self.files.collection.open
+                && (self.files.collection.open || self.files.collection.initialized)
                 && self.selected.as_deref() == Some(&key)
             {
                 self.show_session_files(cx)
@@ -1721,6 +1790,7 @@ impl Desktop {
                 self.finish_branch(target, through, origin_tab, response, error, window, cx);
             }
             Call::ModelChange(key) => self.finish_model_setting(key, response, error, cx),
+            Call::Pet(call) => self.pet_response(call, response, error, window, cx),
             Call::VoiceWake(request) => self.voice_wake_result(request, response, error, cx),
             Call::WakeFeed(ack) => { let _ = ack.send(error.is_none() && response["fed"] == true); }
             Call::SetVoiceEngine(profile, engine) => self.voice_engine_saved(&profile, engine, error, cx),
@@ -2253,6 +2323,7 @@ impl Desktop {
                 queued: force_queue,
             },
         };
+        self.follow_latest(cx);
         if self.canonical && fresh_busy_text {
             self.send_busy_text(key, prepared, cx);
             cx.notify();
@@ -2637,6 +2708,12 @@ impl Desktop {
         let Some(key) = self.selected.clone() else {
             return;
         };
+        self.answer_session(key, prompt_key, choice, cx);
+    }
+
+    /// Answer an approval in any session, not just the selected tab (the
+    /// desktop pet answers for background tabs too).
+    fn answer_session(&mut self, key: String, prompt_key: String, choice: String, cx: &mut Context<Self>) {
         let Some(session) = self
             .sessions
             .get(&key)

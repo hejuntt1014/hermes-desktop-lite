@@ -4,10 +4,6 @@ use crate::i18n::text as tr;
 
 use chrono::Utc;
 use gpui::{Context, Div, IntoElement, SharedString, Stateful, Window, div, prelude::*, px};
-use gpui_component::{
-    Sizable,
-    input::{Input, Textarea},
-};
 
 use crate::app::cron_tasks::{CronEditor, CronJob, JobAction, JobPage, cron_datetime};
 
@@ -613,20 +609,20 @@ impl Desktop {
                     )
                     .child(field(
                         tr("任务名称"),
-                        Input::new(&editor.name).small().disabled(!available),
+                        crate::app::view::text_field(&editor.name).disabled(!available),
                     ))
                     .child(field(
                         tr("计划"),
-                        Input::new(&editor.schedule).small().disabled(!available),
+                        crate::app::view::text_field(&editor.schedule).disabled(!available),
                     ))
                     .child(field(
                         tr("投递目标"),
-                        Input::new(&editor.deliver).small().disabled(!available),
+                        crate::app::view::text_field(&editor.deliver).disabled(!available),
                     ))
                     .children((!editor.script_only).then(|| {
                         field(
                             tr("执行指令"),
-                            Textarea::new(&editor.prompt).small().disabled(!available),
+                            crate::app::view::text_area(&editor.prompt).disabled(!available),
                         )
                     })),
             )

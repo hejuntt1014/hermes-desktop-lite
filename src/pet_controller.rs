@@ -1,0 +1,1048 @@
+//! Desktop pet controller: keeps the default profile's active pet loaded,
+//! turns every open tab's activity into one pose, fires short reaction beats
+//! and bubbles, and drives the animation clock. Rendering lives in
+//! `pet_view`, the settings page in `pet_gallery`, generation in
+//! `pet_generate`.
+
+use crate::i18n::text as tr;
+
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use gpui::{Context, SharedString, Task, Window};
+use serde_json::{Value, json};
+
+use crate::{
+    i18n::format_text,
+    pet::{self, PET_PROFILE, PetArt, PetMeta, PetState, SheetLayout, SheetPayload, Signals},
+    session::{Row, string},
+    settings::PetPlacement,
+};
+
+use super::{Call, Desktop, rpc_error};
+
+/// How often the cheap metadata probe runs, so a pet changed from the TUI or
+/// another client shows up here too.
+const META_POLL: Duration = Duration::from_secs(45);
+const BEAT: Duration = Duration::from_millis(1800);
+const BUBBLE: Duration = Duration::from_secs(7);
+/// ~60 Hz: Windows timers round to 15.6 ms, so 33 ms ticks land unevenly
+/// (31 or 47 ms) and the walk visibly judders.
+const WALK_TICK: Duration = Duration::from_millis(16);
+const BLINK: Duration = Duration::from_millis(130);
+
+pub(super) enum PetCall {
+    Meta,
+    Info,
+    Gallery,
+    Thumb(String),
+    Select(String),
+    Disable,
+    Scale,
+    Rename,
+    Remove,
+    Export(String),
+    GenerateStatus,
+    Generate(u64),
+    Hatch(u64),
+    Cancel,
+    BrainCreate,
+    Outfit(super::pet_outfit::OutfitStep),
+    /// Where the gateway keeps its profile (and so its pets).
+    Home,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Beat {
+    Failed,
+    Completed,
+    Celebrate,
+    Wake,
+}
+
+impl Beat {
+    fn signals(self) -> Signals {
+        match self {
+            Self::Failed => Signals {
+                error: true,
+                ..Default::default()
+            },
+            Self::Celebrate => Signals {
+                celebrate: true,
+                ..Default::default()
+            },
+            Self::Completed | Self::Wake => Signals {
+                just_completed: true,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BubbleKind {
+    Waiting,
+    Failed,
+    Done,
+    Info,
+    /// The pet's answer to a quick-ask question: stays until read.
+    Answer,
+}
+
+#[derive(Clone)]
+pub(super) struct Bubble {
+    pub text: SharedString,
+    pub session: Option<String>,
+    pub kind: BubbleKind,
+    until: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Mark {
+    running: bool,
+    todos_done: bool,
+    waiting: bool,
+}
+
+/// Decoded art is keyed by the sheet revision and the device-pixel size it
+/// was resampled for.
+#[derive(Clone, PartialEq)]
+struct ArtKey {
+    revision: String,
+    device_scale: u32,
+    /// Each move by name and the drawing it holds: a redrawn move with the
+    /// same name is new bytes, so the sheet is rebuilt.
+    moves: Vec<(String, usize)>,
+}
+
+#[derive(Default)]
+pub(super) struct PetRuntime {
+    pub meta: PetMeta,
+    pub layout: SheetLayout,
+    sheet: Option<Arc<Vec<u8>>>,
+    pub art: Option<Arc<PetArt>>,
+    art_key: Option<ArtKey>,
+    decoding: Option<Task<()>>,
+    meta_pending: bool,
+    info_pending: bool,
+    pub signals: Signals,
+    beat: Option<(Beat, Instant)>,
+    marks: HashMap<String, Mark>,
+    pub state: PetState,
+    pub row: usize,
+    pub frame: u32,
+    frame_at: Option<Instant>,
+    pub bubble: Option<Bubble>,
+    pub unread: bool,
+    clock: Option<Task<()>>,
+    poll: Option<Task<()>>,
+    pub view: super::pet_view::PetStage,
+    pub gallery: super::pet_gallery::Gallery,
+    pub generate: super::pet_generate::Generate,
+    pub error: Option<SharedString>,
+    /// Questions the user said "later" to from the pet.
+    pub snoozed: std::collections::HashSet<String>,
+    eyes: Eyes,
+    redrawn: Option<Instant>,
+    pub care: super::pet_care::Care,
+    pub brain: super::pet_brain::Brain,
+    pub persona: super::pet_persona::PersonaDialog,
+    /// Rows of learned moves appended below the sheet: name → (row, frames).
+    pub move_rows: HashMap<String, (usize, u32)>,
+    pub redecode: bool,
+    pub world: super::pet_desktop::World,
+    pub fun: super::pet_fun::Fun,
+    pub wardrobe: super::pet_outfit::Wardrobe,
+    pub share: super::pet_share::Share,
+    pub adopt: super::pet_adopt::Adopt,
+    pub habits: super::pet_habits::Habits,
+}
+
+#[derive(Default)]
+struct Eyes {
+    next: Option<Instant>,
+    closed_until: Option<Instant>,
+    double: bool,
+    rng: crate::pet_roam::Rng,
+}
+
+impl PetRuntime {
+    /// Logical on-screen size of one frame at the pet's configured scale.
+    pub fn size(&self) -> (f32, f32) {
+        let scale = if self.meta.scale > 0. {
+            self.meta.scale
+        } else {
+            pet::DEFAULT_SCALE
+        };
+        (
+            (self.layout.frame_w as f32 * scale).round(),
+            (self.layout.frame_h as f32 * scale).round(),
+        )
+    }
+
+    pub fn ready(&self) -> bool {
+        self.meta.enabled && self.art.is_some()
+    }
+}
+
+impl Desktop {
+    /// The encoded sheet of the pet on screen.
+    pub(super) fn pet_sheet(&self) -> Option<Arc<Vec<u8>>> {
+        self.pet.sheet.clone()
+    }
+
+    pub(super) fn pet_visible(&self) -> bool {
+        self.settings.display.pet.show && self.pet.ready() && self.out.is_some()
+    }
+
+    pub(super) fn pet_call(&mut self, method: &str, mut params: Value, call: PetCall) -> bool {
+        if params.get("profile").is_none() {
+            params["profile"] = json!(PET_PROFILE);
+        }
+        self.call(method, params, Call::Pet(call))
+    }
+
+    /// Connected: load the pet and start the slow metadata poll.
+    pub(super) fn pet_online(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pet.meta_pending = false;
+        self.pet.info_pending = false;
+        self.pet_adopt_online();
+        self.pet_refresh_meta();
+        self.pet_brain_start(window, cx);
+        if self.pet.poll.is_none() {
+            self.pet.poll = Some(cx.spawn_in(window, async move |view, cx| {
+                loop {
+                    cx.background_executor().timer(META_POLL).await;
+                    if view.update(cx, |this, _| this.pet_refresh_meta()).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    pub(super) fn pet_offline(&mut self, cx: &mut Context<Self>) {
+        self.pet.meta_pending = false;
+        self.pet.info_pending = false;
+        self.pet.marks.clear();
+        self.pet.signals = Signals::default();
+        self.pet.generate.connection_lost();
+        self.pet_brain_offline();
+        self.pet_sync_clock(cx);
+        self.pet_sync_overlay(cx);
+    }
+
+    pub(super) fn pet_refresh_meta(&mut self) {
+        if self.pet.meta_pending || self.out.is_none() {
+            return;
+        }
+        self.pet.meta_pending = self.pet_call("pet.info.meta", json!({}), PetCall::Meta);
+    }
+
+    fn pet_fetch_info(&mut self) {
+        if self.pet.info_pending {
+            return;
+        }
+        let known = self
+            .pet
+            .sheet
+            .as_ref()
+            .map(|_| self.pet.meta.revision.clone())
+            .unwrap_or_default();
+        self.pet.info_pending =
+            self.pet_call("pet.info", json!({"knownRevision": known}), PetCall::Info);
+    }
+
+    pub(super) fn pet_lost(&mut self, call: PetCall) {
+        match call {
+            PetCall::Meta => self.pet.meta_pending = false,
+            PetCall::Info => self.pet.info_pending = false,
+            PetCall::Generate(run) | PetCall::Hatch(run) => {
+                self.pet_generation_failed(run, tr("网关没有及时响应，请稍后重试").into())
+            }
+            PetCall::GenerateStatus => self.pet_status_lost(),
+            PetCall::BrainCreate => self.pet.brain.creation_lost(),
+            PetCall::Outfit(step) => self.pet_outfit_lost(step),
+            PetCall::Gallery => self.pet.gallery.loading = false,
+            PetCall::Select(_) | PetCall::Disable | PetCall::Rename | PetCall::Remove | PetCall::Export(_) => {
+                self.pet.gallery.busy = None
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn pet_response(
+        &mut self,
+        call: PetCall,
+        response: &Value,
+        error: Option<&Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match call {
+            PetCall::Meta => {
+                self.pet.meta_pending = false;
+                if error.is_none() {
+                    self.pet_apply_meta(PetMeta::parse(response), window, cx);
+                }
+            }
+            PetCall::Info => {
+                self.pet.info_pending = false;
+                if error.is_none() {
+                    let payload = SheetPayload::parse(response);
+                    if let Some(bytes) = payload.bytes.clone().filter(|_| !payload.meta.slug.is_empty()) {
+                        let (slug, response) = (payload.meta.slug.clone(), response.clone());
+                        cx.background_executor()
+                            .spawn(async move { sheet_cache::save(&slug, response, &bytes) })
+                            .detach();
+                    }
+                    self.pet_apply_info(payload, window, cx);
+                }
+            }
+            PetCall::Gallery => self.pet_gallery_loaded(response, error, cx),
+            PetCall::Thumb(slug) => self.pet_thumb_loaded(&slug, response, cx),
+            PetCall::Select(slug) => {
+                self.pet.gallery.busy = None;
+                match error {
+                    Some(error) => self.pet.error = Some(rpc_error(error).into()),
+                    None => {
+                        self.pet.error = None;
+                        self.pet.gallery.active = slug;
+                        self.pet.gallery.enabled = true;
+                        self.pet_say(
+                            format_text!("你好，我是{}！", "Hi, I'm {}!", string(response, "displayName")),
+                            None,
+                            BubbleKind::Info,
+                        );
+                        self.pet_beat(Beat::Celebrate);
+                    }
+                }
+                self.pet_refresh_meta();
+            }
+            PetCall::Disable => {
+                self.pet.gallery.busy = None;
+                if let Some(error) = error {
+                    self.pet.error = Some(rpc_error(error).into());
+                } else {
+                    self.pet.gallery.enabled = false;
+                }
+                self.pet_refresh_meta();
+            }
+            PetCall::Scale => {
+                if let Some(error) = error {
+                    self.pet.error = Some(rpc_error(error).into());
+                }
+                self.pet_refresh_meta();
+            }
+            PetCall::Rename | PetCall::Remove => {
+                self.pet.gallery.busy = None;
+                if let Some(error) = error {
+                    self.pet.error = Some(rpc_error(error).into());
+                }
+                self.pet_refresh_gallery(cx);
+                self.pet_refresh_meta();
+            }
+            PetCall::Export(slug) => self.pet_exported(&slug, response, error, window, cx),
+            PetCall::GenerateStatus => self.pet_generate_status(response, error, cx),
+            PetCall::Generate(run) => self.pet_drafts_ready(run, response, error, cx),
+            PetCall::Hatch(run) => self.pet_hatched(run, response, error, window, cx),
+            PetCall::Cancel => {}
+            PetCall::BrainCreate => self.pet_brain_created(response, error, cx),
+            PetCall::Outfit(step) => self.pet_outfit_response(step, response, error, cx),
+            PetCall::Home => {
+                if error.is_none() {
+                    self.pet_home_known(response);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn pet_apply_meta(&mut self, meta: PetMeta, window: &mut Window, cx: &mut Context<Self>) {
+        // Outfits share their original's soul: only a different soul is a
+        // different pet.
+        let soul_of = |slug: &str| self.settings.display.pet.outfit_of.get(slug).cloned().unwrap_or_else(|| slug.to_owned());
+        let switched = !meta.slug.is_empty() && !self.pet.meta.slug.is_empty() && soul_of(&meta.slug) != soul_of(&self.pet.meta.slug);
+        if switched {
+            // Another pet: its own moves, its own brain.
+            self.pet.brain.switched_pet();
+            self.pet.move_rows.clear();
+            self.pet.care = Default::default();
+        }
+        // Another look of the same pet also needs its own moves.
+        let look_changed = meta.slug != self.pet.meta.slug;
+        let changed = meta.slug != self.pet.meta.slug || meta.revision != self.pet.meta.revision;
+        let rescaled = (meta.scale - self.pet.meta.scale).abs() > f32::EPSILON;
+        if !meta.enabled {
+            self.pet.meta = meta;
+            self.pet.art = None;
+            self.pet.sheet = None;
+            self.pet.art_key = None;
+        } else if changed || self.pet.sheet.is_none() {
+            if meta.slug != self.pet.meta.slug {
+                // Another sheet (another pet or outfit): use the copy cached on
+                // this device, or download it whole (the revision we'd send
+                // describes the new pet, not the bytes we hold).
+                self.pet.sheet = None;
+                if let Some((payload, bytes)) = sheet_cache::load(&meta.slug, &meta.revision) {
+                    self.pet.layout = SheetLayout::parse(&payload);
+                    self.pet.sheet = Some(Arc::new(bytes));
+                    self.pet.meta = meta;
+                    self.pet.frame = 0;
+                    if look_changed {
+                        self.pet_sync_moves(cx);
+                        self.pet_share_sync(cx);
+                    }
+                    self.pet_decode(window, cx);
+                    self.pet_sync_clock(cx);
+                    self.pet_sync_overlay(cx);
+                    return;
+                }
+            }
+            self.pet.meta = meta;
+            self.pet_fetch_info();
+        } else {
+            self.pet.meta = meta;
+            if rescaled {
+                self.pet_decode(window, cx);
+            }
+        }
+        if look_changed && self.pet.meta.enabled {
+            self.pet_sync_moves(cx);
+            self.pet_share_sync(cx);
+        }
+        self.pet_sync_clock(cx);
+        self.pet_sync_overlay(cx);
+    }
+
+    fn pet_apply_info(&mut self, payload: SheetPayload, window: &mut Window, cx: &mut Context<Self>) {
+        if !payload.meta.enabled {
+            self.pet_apply_meta(payload.meta, window, cx);
+            return;
+        }
+        self.pet.layout = payload.layout;
+        self.pet.meta = payload.meta;
+        if let Some(bytes) = payload.bytes {
+            self.pet.sheet = Some(Arc::new(bytes));
+        } else if !payload.unchanged {
+            self.pet.sheet = None;
+        }
+        self.pet.frame = 0;
+        self.pet_decode(window, cx);
+    }
+
+    /// Device scale the art should be resampled for (pet scale × display DPI).
+    fn pet_device_scale(&self, window: &Window) -> u32 {
+        (self.pet.meta.scale * window.scale_factor() * 1000.).round() as u32
+    }
+
+    pub(super) fn pet_decode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sheet) = self.pet.sheet.clone() else {
+            return;
+        };
+        let moves = self.pet_move_strips();
+        let key = ArtKey {
+            revision: self.pet.meta.revision.clone(),
+            device_scale: self.pet_device_scale(window),
+            moves: moves.iter().map(|(name, bytes, _)| (name.clone(), Arc::as_ptr(bytes) as usize)).collect(),
+        };
+        if self.pet.art_key.as_ref() == Some(&key) && self.pet.art.is_some() {
+            return;
+        }
+        let layout = self.pet.layout.clone();
+        let scale = key.device_scale as f32 / 1000.;
+        let task = cx.background_executor().spawn(async move {
+            PetArt::decode_with_moves(&sheet, &layout, scale, &moves)
+        });
+        self.pet.decoding = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.pet.decoding = None;
+                match result {
+                    Ok((art, rows)) => {
+                        let first = this.pet.art.is_none();
+                        this.pet.art = Some(Arc::new(art));
+                        this.pet.move_rows = rows.into_iter().map(|(name, row, frames)| (name, (row, frames))).collect();
+                        if this.pet.wardrobe.switching.as_ref().is_some_and(|(slug, _)| *slug == this.pet.meta.slug) {
+                            this.pet.wardrobe.switching = None;
+                            let line = if crate::i18n::is_english() { "All changed!" } else { "换好啦～" };
+                            this.pet_say(line.to_owned(), None, BubbleKind::Info);
+                        }
+                        this.pet.art_key = Some(key);
+                        this.pet.error = None;
+                        if first {
+                            this.pet_beat(Beat::Wake);
+                        }
+                        this.pet_maybe_meet(window, cx);
+                    }
+                    Err(error) => {
+                        this.pet.error = Some(
+                            format_text!("宠物图片无法显示：{error}", "Could not draw the pet: {error}")
+                                .into(),
+                        );
+                    }
+                }
+                this.pet_sync_clock(cx);
+                this.pet_sync_overlay(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Reaction beat: a short pose that decays back to the steady state.
+    pub(super) fn pet_beat(&mut self, beat: Beat) {
+        self.pet.beat = Some((beat, Instant::now() + BEAT));
+    }
+
+    pub(super) fn pet_say(&mut self, text: String, session: Option<String>, kind: BubbleKind) {
+        if !self.settings.display.pet.bubbles {
+            return;
+        }
+        // Longer lines stay up longer, so there is time to read them.
+        let reading = Duration::from_millis(120 * text.chars().count() as u64);
+        let until = (!matches!(kind, BubbleKind::Waiting | BubbleKind::Answer)).then(|| Instant::now() + (BUBBLE + reading).min(BUBBLE * 2));
+        self.pet.bubble = Some(Bubble {
+            text: text.into(),
+            session,
+            kind,
+            until,
+        });
+    }
+
+    pub(super) fn pet_wake(&mut self) {
+        self.pet_beat(Beat::Wake);
+        self.pet_say(tr("我在听～").to_owned(), None, BubbleKind::Info);
+    }
+
+    fn session_title(&self, key: &str) -> String {
+        self.workspace()
+            .and_then(|workspace| {
+                workspace
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.session.as_deref() == Some(key))
+            })
+            .map(|tab| tab.display_title().to_owned())
+            .or_else(|| {
+                self.rows
+                    .iter()
+                    .find(|row| row.id == key)
+                    .map(|row| row.title.to_string())
+            })
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| tr("会话").to_owned())
+    }
+
+    /// Fold every session's live state into the pet's signals, firing beats
+    /// and bubbles on transitions. Runs on the animation clock.
+    fn pet_observe(&mut self, window: &Window) {
+        let mut steady = Signals::default();
+        let mut transitions = Vec::new();
+        let mut waiting = None;
+        let mut seen = Vec::with_capacity(self.sessions.len());
+        let mut new_waits = Vec::new();
+        let brain = self.pet_brain_key().map(str::to_owned);
+        for (key, session) in &self.sessions {
+            // The pet's own thinking is not work to report on.
+            if brain.as_deref() == Some(key.as_str()) {
+                continue;
+            }
+            let tool_running = session
+                .live
+                .iter()
+                .any(|row| matches!(row, Row::Tool(tool) if !tool.done));
+            let todos = session.todos.items();
+            let todos_done = !todos.is_empty()
+                && todos.iter().all(|todo| {
+                    matches!(
+                        todo.status,
+                        crate::session_todos::TodoStatus::Completed
+                            | crate::session_todos::TodoStatus::Cancelled
+                    )
+                });
+            let mark = Mark {
+                running: session.running,
+                todos_done,
+                waiting: !session.prompts.is_empty(),
+            };
+            steady = steady.merge(Signals {
+                busy: session.running,
+                awaiting_input: mark.waiting,
+                tool_running: session.running && tool_running,
+                reasoning: session.running && session.has_streaming_reasoning(),
+                ..Default::default()
+            });
+            let nagging = session.prompts.keys().any(|id| !self.pet.snoozed.contains(id));
+            // Any waiting tab will do, but the open tab's question wins.
+            if mark.waiting && nagging && (waiting.is_none() || self.selected.as_deref() == Some(key.as_str())) {
+                waiting = Some(key.clone());
+            }
+            let previous = self.pet.marks.get(key).copied();
+            if mark.waiting && previous.is_none_or(|previous| !previous.waiting) {
+                new_waits.push(key.clone());
+            }
+            if let Some(previous) = previous {
+                if previous.running && !mark.running {
+                    let failed = session.turn_error.is_some();
+                    transitions.push((key.clone(), failed, mark.todos_done && !previous.todos_done));
+                }
+            }
+            seen.push((key.clone(), mark));
+        }
+        self.pet.marks = seen.into_iter().collect();
+        let live: std::collections::HashSet<&String> =
+            self.sessions.values().flat_map(|session| session.prompts.keys()).collect();
+        self.pet.snoozed.retain(|id| live.contains(id));
+        self.pet.signals = steady;
+        let focused = window.is_window_active();
+        let notices = self.settings.display.pet.brain.notices;
+        for key in new_waits {
+            if notices {
+                let title = self.session_title(&key);
+                self.pet_brain_note(format_text!("「{title}」有问题在等主人确认", "“{title}” is waiting for the owner's answer"), false);
+            }
+            self.pet_habit(crate::pet_rules::On::Question);
+        }
+        for (key, failed, celebrate) in transitions {
+            let title = self.session_title(&key);
+            if notices {
+                self.pet_brain_note(
+                    if failed {
+                        format_text!("「{title}」出错了", "“{title}” hit an error")
+                    } else if celebrate {
+                        format_text!("「{title}」的任务全部完成", "All tasks in “{title}” are done")
+                    } else {
+                        format_text!("「{title}」回复好了", "“{title}” replied")
+                    },
+                    failed || celebrate,
+                );
+            }
+            if !failed {
+                self.pet_earn_snacks(if celebrate { 2 } else { 1 });
+            }
+            self.pet_habit(if failed { crate::pet_rules::On::TaskFailed } else { crate::pet_rules::On::TaskDone });
+            if failed {
+                self.pet_beat(Beat::Failed);
+                self.pet_say(
+                    format_text!("「{title}」出错了", "\u{201c}{title}\u{201d} hit an error"),
+                    Some(key),
+                    BubbleKind::Failed,
+                );
+            } else {
+                self.pet_beat(if celebrate { Beat::Celebrate } else { Beat::Completed });
+                let elsewhere = !focused || self.selected.as_deref() != Some(key.as_str());
+                if elsewhere {
+                    self.pet.unread = !focused || self.pet.unread;
+                    self.pet_say(
+                        if celebrate {
+                            format_text!("「{title}」的任务全部完成！", "All tasks in \u{201c}{title}\u{201d} are done!")
+                        } else {
+                            format_text!("「{title}」回复好了", "\u{201c}{title}\u{201d} has a reply")
+                        },
+                        Some(key),
+                        BubbleKind::Done,
+                    );
+                }
+            }
+        }
+        let current = self.pet.bubble.as_ref().map(|bubble| (bubble.kind, bubble.session.clone()));
+        match (waiting, current) {
+            (Some(key), current)
+                if !matches!(&current, Some((BubbleKind::Failed, _)))
+                    && current != Some((BubbleKind::Waiting, Some(key.clone()))) =>
+            {
+                let title = self.session_title(&key);
+                self.pet_say(
+                    format_text!("「{title}」在等你确认", "\u{201c}{title}\u{201d} needs your answer"),
+                    Some(key),
+                    BubbleKind::Waiting,
+                );
+            }
+            (None, Some((BubbleKind::Waiting, _))) => self.pet.bubble = None,
+            _ => {}
+        }
+    }
+
+    /// One animation step: refresh the pose, advance the frame, walk.
+    /// Returns how long to sleep and whether anything visible changed.
+    pub(super) fn pet_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Duration, bool) {
+        let now = Instant::now();
+        self.pet_care_window(window, cx);
+        let had_bubble = self.pet.bubble.as_ref().map(|bubble| bubble.text.clone());
+        let had_flair = self.pet.care.flair.map(|flair| flair.seq);
+        let was_asleep = self.pet.care.asleep;
+        self.pet_observe(window);
+        if self.pet.beat.is_some_and(|(_, until)| until <= now) {
+            self.pet.beat = None;
+        }
+        if self
+            .pet
+            .bubble
+            .as_ref()
+            .is_some_and(|bubble| bubble.until.is_some_and(|until| until <= now))
+        {
+            self.pet.bubble = None;
+        }
+        let mut signals = self.pet.signals;
+        if let Some((beat, _)) = self.pet.beat {
+            signals = signals.merge(beat.signals());
+        }
+        let state = pet::derive_state(signals);
+        self.pet_care_tick(state, now, cx);
+        let head = self.pet_pointer_head(window);
+        self.pet_track_rub(head, now, cx);
+        let hover_changed = self.pet_update_hover(window, now);
+        if hover_changed {
+            self.pet_layout_overlay(cx);
+        }
+        let fun_changed = self.pet_fun_tick(now, cx);
+        // On the desktop the pet lives in a little world (ledges, gravity);
+        // in the window it strolls along the pane's floor.
+        let pose = if self.pet_world_active() {
+            self.pet_world_step(state, now, cx)
+        } else {
+            let activity = (state == PetState::Idle && !self.pet.care.asleep && self.pet.care.emote.is_none())
+                .then(|| self.pet_activity_pose(now))
+                .flatten();
+            match activity {
+                Some(pose) => Some(pose),
+                None => self.pet_roam_step(state, now, window, cx).map(|row| super::pet_desktop::Pose {
+                    row,
+                    frames: None,
+                    moving: true,
+                    pace: 0.65,
+                    hold: None,
+                }),
+            }
+        };
+        let walking = pose.as_ref().is_some_and(|pose| pose.moving) || self.pet.world.moving;
+        let row = pose.as_ref().map_or_else(|| self.pet.layout.state_row(state), |pose| pose.row);
+        let frames = pose
+            .as_ref()
+            .and_then(|pose| pose.frames)
+            .unwrap_or_else(|| self.pet.layout.frames_in_row(row, Some(state)))
+            .max(1);
+        let mut frame_ms = Duration::from_millis(self.pet.layout.frame_ms(frames));
+        if let Some(pose) = &pose {
+            // Petdex walk rows are only 8 frames a loop; stepping them faster while
+            // moving keeps the feet in step with the glide.
+            frame_ms = frame_ms.mul_f32(pose.pace);
+        }
+        let mut changed = walking
+            || fun_changed
+            || hover_changed
+            || had_flair != self.pet.care.flair.map(|flair| flair.seq)
+            || was_asleep != self.pet.care.asleep;
+        let standing = pose.is_none() && state == PetState::Idle;
+        // A requested move plays even over the work pose.
+        let emote = if pose.is_none() { self.pet_emote_frame(now) } else { None };
+        if let Some((row, frame)) = emote {
+            if row != self.pet.row || frame != self.pet.frame {
+                changed = true;
+            }
+            self.pet.row = row;
+            self.pet.frame = frame;
+            self.pet.state = state;
+            self.pet.frame_at = None;
+            frame_ms = Duration::from_millis(self.pet.layout.frame_ms(self.pet.care.emote.map_or(1, |emote| emote.frames)) / 2);
+        } else if standing {
+            // Standing still: hold the first idle frame and blink now and then,
+            // instead of looping the whole-body idle sway.
+            let frame = if self.pet.care.asleep {
+                // Asleep: eyes stay shut.
+                self.pet.art.as_ref().and_then(|art| art.blink).map_or(0, |(_, closed)| closed)
+            } else {
+                self.pet_blink_frame(now)
+            };
+            if row != self.pet.row || state != self.pet.state || frame != self.pet.frame {
+                changed = true;
+            }
+            self.pet.row = row;
+            self.pet.state = state;
+            self.pet.frame = frame;
+            frame_ms = if self.pet.care.asleep { Duration::from_millis(400) } else { self.pet_next_blink_event(now) };
+        } else if let Some(frame) = pose.as_ref().and_then(|pose| pose.hold) {
+            changed |= row != self.pet.row || frame != self.pet.frame;
+            self.pet.row = row;
+            self.pet.frame = frame;
+            self.pet.state = state;
+        } else if row != self.pet.row || state != self.pet.state {
+            self.pet.row = row;
+            self.pet.state = state;
+            self.pet.frame = 0;
+            self.pet.frame_at = Some(now);
+            changed = true;
+        } else if self.pet.frame_at.is_none_or(|at| now.duration_since(at) >= frame_ms) {
+            let next = (self.pet.frame + 1) % frames;
+            changed |= next != self.pet.frame;
+            self.pet.frame = next;
+            // Advance the frame clock by exactly one frame (not to "now"), so
+            // frames land evenly even though ticks arrive on a coarser grid;
+            // resetting to now alternated 3- and 4-tick frames and the stride
+            // visibly hitched. Resync only after a real stall.
+            self.pet.frame_at = Some(match self.pet.frame_at {
+                Some(at) if now.duration_since(at) < frame_ms * 2 => at + frame_ms,
+                _ => now,
+            });
+        }
+        self.pet_sync_frame_pump(walking, cx);
+        let bubble = self.pet.bubble.as_ref().map(|bubble| bubble.text.clone());
+        if bubble != had_bubble {
+            changed = true;
+            self.pet.view.pops += 1;
+            self.pet_layout_overlay(cx);
+        }
+        let fast = self.pet_hover_passthrough(window, cx);
+        let mut delay = if walking { WALK_TICK } else { frame_ms };
+        if self.pet_world_active() && !walking {
+            // Riding a window or watching the cursor needs a steady look.
+            delay = delay.min(Duration::from_millis(60));
+        }
+        if let Some(fast) = fast {
+            delay = delay.min(fast);
+        }
+        if head.is_some() {
+            // Poll the pointer often enough to feel a head rub.
+            delay = delay.min(Duration::from_millis(40));
+        }
+        if self.pet.view.drag_active() {
+            changed = true;
+        }
+        (delay, changed)
+    }
+
+    fn pet_blink_frame(&mut self, now: Instant) -> u32 {
+        let Some((rest, blink)) = self.pet.art.as_ref().and_then(|art| art.blink) else {
+            return 0;
+        };
+        let eyes = &mut self.pet.eyes;
+        if let Some(end) = eyes.closed_until {
+            if now < end {
+                return blink;
+            }
+            eyes.closed_until = None;
+            // A quick double blink now and then reads as alive.
+            eyes.next = Some(if eyes.double {
+                eyes.double = false;
+                now + Duration::from_millis(170)
+            } else {
+                now + Duration::from_millis(2500 + (eyes.rng.next() * 3800.) as u64)
+            });
+        }
+        let next = *eyes
+            .next
+            .get_or_insert_with(|| now + Duration::from_millis(1500 + (eyes.rng.next() * 2500.) as u64));
+        if now >= next {
+            eyes.next = None;
+            eyes.closed_until = Some(now + BLINK);
+            if eyes.rng.next() < 0.22 {
+                eyes.double = true;
+            }
+            return blink;
+        }
+        rest
+    }
+
+    /// Sleep until the eyes next open or close (bounded so hover and
+    /// activity still get polled).
+    fn pet_next_blink_event(&self, now: Instant) -> Duration {
+        let eyes = &self.pet.eyes;
+        eyes.closed_until
+            .or(eyes.next)
+            .map_or(Duration::from_millis(250), |at| at.saturating_duration_since(now))
+            .clamp(Duration::from_millis(20), Duration::from_millis(250))
+    }
+
+    /// Run the animation clock only while a pet is on screen.
+    pub(super) fn pet_sync_clock(&mut self, cx: &mut Context<Self>) {
+        if !self.pet_visible() {
+            self.pet.clock = None;
+            return;
+        }
+        if self.pet.clock.is_some() {
+            return;
+        }
+        let handle = self.window_handle;
+        self.pet.clock = Some(cx.spawn(async move |view, cx| {
+            let mut delay = Duration::from_millis(120);
+            loop {
+                cx.background_executor().timer(delay).await;
+                let Ok(next) = handle.update(cx, |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.pet.view.frame_pump {
+                            // The pet window steps her while she walks. If its frames
+                            // stopped (screen locked, display asleep), take over again
+                            // instead of waiting on a pump that will never beat.
+                            if this.pet.view.pump_beat.is_some_and(|beat| beat.elapsed() < Duration::from_millis(150)) {
+                                return Duration::from_millis(100);
+                            }
+                            this.pet.view.frame_pump = false;
+                        }
+                        let (next, mut changed) = this.pet_tick(window, cx);
+                        // A slow safety redraw: surfaces dropped by a lock screen or a
+                        // display change come back even while she stands still.
+                        if this.pet.redrawn.is_none_or(|at| at.elapsed() > Duration::from_secs(1)) {
+                            changed = true;
+                        }
+                        if changed {
+                            this.pet.redrawn = Some(Instant::now());
+                            this.pet_repaint(cx);
+                        }
+                        next
+                    })
+                }) else {
+                    break;
+                };
+                match next {
+                    Ok(next) => delay = next,
+                    Err(_) => break,
+                }
+            }
+        }));
+    }
+
+    /// Repaint only the surface the pet is on.
+    pub(super) fn pet_repaint(&mut self, cx: &mut Context<Self>) {
+        if self.settings.display.pet.placement == PetPlacement::Desktop
+            && self.pet.view.overlay.is_some()
+        {
+            self.pet_notify_overlay(cx);
+            if self.pet.generate.open || self.settings_open {
+                cx.notify();
+            }
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Click on the pet or its bubble: go where the pet is pointing.
+    pub(super) fn pet_activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self
+            .pet
+            .bubble
+            .as_ref()
+            .and_then(|bubble| bubble.session.clone())
+            .or_else(|| {
+                self.sessions
+                    .iter()
+                    .find(|(_, session)| !session.prompts.is_empty())
+                    .map(|(key, _)| key.clone())
+            });
+        self.pet.unread = false;
+        window.activate_window();
+        if let Some(key) = target {
+            self.pet_open_session(&key, window, cx);
+        }
+        if self
+            .pet
+            .bubble
+            .as_ref()
+            .is_some_and(|bubble| bubble.kind != BubbleKind::Waiting)
+        {
+            self.pet.bubble = None;
+        }
+        cx.notify();
+    }
+
+    fn pet_open_session(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_settings(window, cx);
+        self.close_palette(window, cx);
+        if let Some(tab) = self.workspace().and_then(|workspace| {
+            workspace
+                .tabs
+                .iter()
+                .find(|tab| tab.session.as_deref() == Some(key))
+                .map(|tab| tab.id.clone())
+        }) {
+            self.select_tab(&tab, window, cx);
+        } else {
+            let profile = self
+                .sessions
+                .get(key)
+                .map(|session| session.profile.clone())
+                .unwrap_or_default();
+            let title = self.session_title(key);
+            if let Some(summary) = crate::session::Summary::from_wire(&json!({
+                "id": key, "profile": profile, "title": title,
+            })) {
+                self.open_session(&summary, true, window, cx);
+            }
+        }
+        if let Some(prompt) = self
+            .sessions
+            .get(key)
+            .and_then(|session| session.prompts.keys().next().cloned())
+        {
+            self.show_questions(&prompt, cx);
+        }
+    }
+
+    /// Progress events for generation are session-less broadcasts.
+    pub(super) fn pet_event(&mut self, kind: &str, payload: &Value, cx: &mut Context<Self>) {
+        match kind {
+            "pet.generate.progress" => self.pet_draft_progress(payload, cx),
+            "pet.hatch.progress" => self.pet_hatch_progress(payload, cx),
+            _ => {}
+        }
+    }
+
+    pub(super) fn pet_set_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        let scale = (scale * 100.).round() / 100.;
+        let scale = scale.clamp(pet::MIN_SCALE, pet::MAX_SCALE);
+        self.pet.meta.scale = scale;
+        self.pet_call("pet.scale", json!({"scale": scale}), PetCall::Scale);
+        cx.notify();
+    }
+
+    pub(super) fn pet_set_shown(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.settings.display.pet.show = show;
+        self.persist(cx);
+        self.pet_sync_clock(cx);
+        self.pet_sync_overlay(cx);
+        cx.notify();
+    }
+}
+
+/// Sheets already downloaded, so switching looks (outfits) is instant:
+/// `<config>/HermesDesktopLite/pet-sheets/<slug>.bin` plus the layout and
+/// revision as JSON beside it.
+mod sheet_cache {
+    use std::path::PathBuf;
+
+    use serde_json::Value;
+
+    fn dir() -> Option<PathBuf> {
+        Some(dirs::config_dir()?.join("HermesDesktopLite").join("pet-sheets"))
+    }
+
+    fn safe(slug: &str) -> String {
+        slug.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+    }
+
+    pub fn save(slug: &str, mut payload: Value, bytes: &[u8]) {
+        let Some(dir) = dir() else { return };
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        if let Some(map) = payload.as_object_mut() {
+            map.remove("spritesheetBase64");
+        }
+        let name = safe(slug);
+        let _ = std::fs::write(dir.join(format!("{name}.bin")), bytes);
+        let _ = std::fs::write(dir.join(format!("{name}.json")), payload.to_string());
+    }
+
+    /// The cached payload (without the image) and bytes, if the revision matches.
+    pub fn load(slug: &str, revision: &str) -> Option<(Value, Vec<u8>)> {
+        let dir = dir()?;
+        let name = safe(slug);
+        let payload: Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{name}.json"))).ok()?).ok()?;
+        if revision.is_empty() || payload["spritesheetRevision"].as_str() != Some(revision) {
+            return None;
+        }
+        Some((payload, std::fs::read(dir.join(format!("{name}.bin"))).ok()?))
+    }
+}

@@ -300,6 +300,9 @@ pub fn apply(appearance: Appearance, palette: Palette, fonts: &Fonts, cx: &mut A
             .into()
         };
         theme.ring = gpui::rgb(palette.accent).into();
+        // A tinted border marks focus; the 3px outer halo looked heavy around
+        // inputs and was clipped inside scrolling panels.
+        theme.focus_ring = false;
         if !reference {
             theme.background = gpui::rgb(palette.canvas).into();
             theme.border = gpui::rgb(palette.line).into();

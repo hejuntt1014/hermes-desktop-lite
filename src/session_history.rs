@@ -343,6 +343,18 @@ impl Desktop {
                 .collect::<Vec<_>>()
         });
         let old_row_count = session.count();
+        // Only rows after the previous tail belong to a live refresh. Opening a session
+        // or paging back through its archive must not fetch every attachment in it.
+        let incoming = if !older && self.settings.attachment_download == crate::settings::AttachmentDownload::Auto
+            && session.history_window.resolved == page.resolved
+        {
+            session.history_window.rows.last()
+                .and_then(|tail| page.rows.iter().rposition(|row| same_record(tail, row)))
+                .map(|index| super::attachment_cache::history_sources(&page.rows[index + 1..]))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut history = std::mem::take(&mut session.history_window);
         let merged = history.merge(page, older);
         if merged.is_ok() {
@@ -366,6 +378,7 @@ impl Desktop {
                 .filter_map(|a| find_anchor(session, a))
                 .collect();
         }
+        self.cache_received_attachments(key, incoming, cx);
         self.confirm_history_receipts(key, window, cx);
         if selected {
             self.timeline_raw_count = None;
@@ -379,7 +392,7 @@ impl Desktop {
                 self.shift_search_hits(shift);
             }
             self.transcript_changed(cx);
-            if self.files.open && self.files.collection.open {
+            if self.files.open && (self.files.collection.open || self.files.collection.initialized) {
                 self.show_session_files(cx);
             }
             if self.visible_count == 0

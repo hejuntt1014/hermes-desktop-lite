@@ -11,6 +11,17 @@ mod i18n;
 mod icons;
 mod local_gateway;
 mod media;
+mod pet;
+mod pet_egg;
+mod pet_life;
+mod pet_mind;
+mod pet_moves;
+mod pet_senses;
+mod pet_windows;
+mod pet_world;
+mod pet_roam;
+mod pet_rules;
+mod pet_bundle;
 mod reasoning;
 mod session;
 mod session_activity;
@@ -343,12 +354,6 @@ fn main() -> Result<()> {
                     Some("HermesComposer > Input"),
                 ),
             ]);
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
             let bounds = app::initial_window_bounds(
                 settings.as_ref().ok().and_then(|settings| settings.window),
                 cx,
@@ -379,9 +384,18 @@ fn main() -> Result<()> {
                     cx.new(|cx| Root::new(view, window, cx).bg(gpui::transparent_black()))
                 },
             );
-            if let Err(error) = result {
-                eprintln!("{error:#}");
-                cx.quit();
+            match result {
+                Ok(main_window) => {
+                    cx.on_window_closed(move |cx, closed| {
+                        if closed == main_window.window_id() {
+                            cx.quit();
+                        }
+                    }).detach();
+                }
+                Err(error) => {
+                    eprintln!("{error:#}");
+                    cx.quit();
+                }
             }
         });
     Ok(())

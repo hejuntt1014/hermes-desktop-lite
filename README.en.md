@@ -57,6 +57,32 @@ Both clients used the same profile and restored the same conversation containing
 - **Personalization**: built-in and custom themes, wallpapers and transparency, importable and exportable theme packages
 - **Connection**: a local gateway or a remote one, with an access token or browser sign-in
 
+## Desktop pet
+
+<p align="center">
+  <img src="docs/screenshots/pet-demo.gif" alt="Xiaoke walking up to a window and pushing it aside" width="640">
+  <br><sub>Pushing a window: she walks up to its edge, shoves it aside and drops down. <a href="docs/screenshots/pet-demo.mp4">Screen recording (MP4)</a>: standing on a window, climbing, pushing a window</sub>
+</p>
+
+Lite ships with a desktop pet, Xiaoke (小可酱). She is more than an animated sticker: every pet has its own Hermes conversation as a "brain", so she notices what happens on your computer, chats with you, teaches herself new moves and picks up habits that fit your routine.
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/pet-settings.jpg" alt="Pet settings: needs, affection and desktop games"></td>
+    <td width="50%"><img src="docs/screenshots/pet-habits.jpg" alt="Learned moves and habits"></td>
+  </tr>
+</table>
+
+- **Ready out of the box**: her look and the moves she knows are built into Lite. On a gateway that doesn't have her yet, the Desktop pet settings page offers to install her in one click; from then on she is an ordinary pet on that gateway, visible to other devices and clients
+- **Raising her**: fullness, mood, energy and affection change over time; she reacts to pats, pokes and treats. Finished tasks and playtime drop fish, rice balls, milk, cake and candy
+- **Brain**: her brain is a Hermes conversation on your gateway. The client sends it short reports of what she noticed (tasks finishing or failing, questions waiting for you, the app you're in, you leaving and coming back, optional screenshots) and the brain decides what to say and do. Double-click her to ask a question; drop files on her to have them summarised, translated or reviewed
+- **Self-evolution**: as affection grows, the brain draws new moves for her with the `pet-evolution` skill, or you can ask for one in settings. Moves carry a thin guide line marking where she sits or the wall she holds, and the client uses it to place her exactly on a window edge or the screen edge
+- **Habits**: the brain gives moves trigger rules, such as "stretch after the owner has worked 90 minutes", "push a window at 09:30 on weekdays", "sit with the owner when they've been away 10 minutes late at night". Triggers include random, time of day, leaving and returning, long work stretches, typing, music, switching to an app, battery, CPU, tasks finishing or failing, being petted or fed, and states the brain names itself (`feel`). Rules add to the built-in reactions; you can try, switch off or delete each one in settings
+- **Desktop games**: stand on a window and sit on its edge, climb the screen edges, hang from the top of the screen, hide behind the topmost window and peek out from any side, push windows, duck behind the taskbar, chase the cursor, type along, dance to music, hide during full screen. Each can be switched on or off and previewed
+- **Outfits**: ask for new clothes and the client draws a whole new look from her current body; the moves she knows are redrawn for it in one batch
+- **Several computers**: each computer raises its own pet (needs, affection and brain stay local), while learned moves, outfits and habits sync through a shared record on the gateway; another computer's Lite picks up new moves without a restart
+- **Company**: pomodoro timer, reminders, and a diary she writes every night
+
 ## Mobile
 
 <table>

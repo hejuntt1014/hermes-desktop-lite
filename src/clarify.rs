@@ -11,7 +11,7 @@ use gpui::{
 use gpui_component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
-    input::{InputEvent, Textarea, TextareaState},
+    input::{InputEvent, TextareaState},
 };
 use serde_json::{Value, json};
 
@@ -791,7 +791,7 @@ impl Desktop {
                                         )
                                     }))
                                     .child(div().min_w_0().flex_1().child(
-                                        Textarea::new(&answer.field).small().disabled(busy),
+                                        super::view::text_area(&answer.field).disabled(busy),
                                     )),
                             )
                     },

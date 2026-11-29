@@ -145,7 +145,7 @@ pub(super) enum Choice {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-enum Confirmation {
+pub(super) enum Confirmation {
     Legacy,
     Authority {
         token: String,
@@ -336,7 +336,7 @@ impl ModelControls {
 }
 
 impl Catalog {
-    async fn fetch(gateway: &Gateway, profile: &str, refresh: bool) -> Result<Self> {
+    pub(super) async fn fetch(gateway: &Gateway, profile: &str, refresh: bool) -> Result<Self> {
         Self::from_response(gateway.model_options(profile, refresh).await?)
     }
 
@@ -956,7 +956,7 @@ impl Desktop {
         cx.notify();
     }
 
-    fn change_model_setting(
+    pub(super) fn change_model_setting(
         &mut self,
         key: String,
         choice: Choice,

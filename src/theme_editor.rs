@@ -3,7 +3,7 @@ use gpui::{Context, Div, Entity, Rgba, Subscription, Task, Window, div, prelude:
 use gpui_component::{
     Sizable,
     color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect},
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
 };
 
 use crate::{
@@ -377,7 +377,7 @@ impl Desktop {
                     .items_center()
                     .gap_2()
                     .py_2()
-                    .child(Input::new(&editor.name).small().w(px(184.)))
+                    .child(super::view::text_field(&editor.name).w(px(184.)))
                     .child(div().flex_1())
                     .child(
                         control("cancel-theme-edit", tr("取消")).on_click(
@@ -601,7 +601,7 @@ fn font_field(field: &Entity<InputState>, cx: &mut Context<Desktop>) -> Div {
         .flex()
         .items_center()
         .gap_2()
-        .child(Input::new(&field).small().w(px(154.)))
+        .child(super::view::text_field(&field).w(px(154.)))
         .child(
             control(("reset-theme-font", field.entity_id()), tr("系统字体")).on_click(cx.listener(
                 move |_, _, window, cx| {

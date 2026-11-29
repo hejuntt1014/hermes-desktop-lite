@@ -646,7 +646,7 @@ impl Desktop {
                             .flex_col()
                             .gap_1()
                             .child(muted(tr("档案名称")))
-                            .child(Input::new(&form.name).small().disabled(form.busy)),
+                            .child(crate::app::view::text_field(&form.name).disabled(form.busy)),
                     )
                     .child(
                         div()

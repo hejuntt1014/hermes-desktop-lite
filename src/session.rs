@@ -214,7 +214,7 @@ pub struct Tool {
 }
 
 impl Tool {
-    fn from_payload(value: &Value, done: bool) -> Self {
+    pub(crate) fn from_payload(value: &Value, done: bool) -> Self {
         let name = ["name", "tool_name"]
             .into_iter()
             .find_map(|key| value[key].as_str().filter(|name| !name.is_empty()))

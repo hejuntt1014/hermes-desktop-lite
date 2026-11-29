@@ -9,6 +9,7 @@ import 'gateway.dart';
 import 'model_preferences.dart';
 import 'model_usage.dart';
 import 'models.dart';
+import 'ui_kit.dart';
 
 String compactModelName(String id) {
   final match = RegExp(
@@ -379,29 +380,102 @@ class _ModelPickerState extends State<ModelPicker> {
     if (match.length == 1) pick(model: match.single);
   }
 
+  String effortLabel(String effort) =>
+      context.tr(_compactEffort[effort] ?? effortLabels[effort] ?? effort);
+
+  String summary(ModelChoice? chosen) => [
+    if ((chosen?.id ?? widget.selected) case final id?) compactModelName(id),
+    if (widget.effort case final effort?) effortLabel(effort),
+    if (widget.speed case final speed? when speed != 'normal')
+      context.tr(speedLabels[speed] ?? speed),
+  ].join(' · ');
+
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final chosen = current;
     final configured = editing ?? chosen;
     final canReason = configured?.reasoning != false;
-    final preset = preference(editing);
-    final selectedSpeed =
-        (editing == null ? widget.speed : preset.speed) ?? 'normal';
     final sessionOptions = editing == null ? sessionSpeedOptions : null;
+    final selectedSpeed =
+        (editing == null ? widget.speed : preference(editing).speed) ??
+        'normal';
     final offersFast =
         sessionOptions?.contains('fast') ?? configured?.fast == true;
     final offersUltrafast =
         sessionOptions?.contains('ultrafast') ?? configured?.ultrafast == true;
     final hasSpeed = offersFast || offersUltrafast || selectedSpeed != 'normal';
-    final showReasoning =
-        section == _Section.reasoning && (canReason || hasSpeed);
-    final preferredHeight = showReasoning
-        ? (canReason ? (hasSpeed ? 370.0 : 269.0) : 210.0) +
-              (editing != null || widget.hasDraftEffort ? 54 : 0)
-        : 585.0;
-    final groups = <String, List<ModelChoice>>{};
+    final tunable = canReason || hasSpeed;
+    final showReasoning = section == _Section.reasoning && tunable;
+    final listHeight = math.min(520.0, MediaQuery.sizeOf(context).height * .6);
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      child: GlassSheetFrame(
+        title: landscapeKeyboard ? null : context.tr('模型设置'),
+        subtitle: summary(chosen),
+        actions: [
+          if (catalog?.codex == true)
+            IconButton(
+              tooltip: context.tr("Codex 订阅额度"),
+              onPressed: () => Navigator.of(context).push<void>(
+                MaterialPageRoute(
+                  builder: (_) => CodexUsagePage(
+                    gateway: widget.gateway,
+                    profile: widget.profile,
+                  ),
+                ),
+              ),
+              icon: const Icon(Icons.insights_outlined, size: 20),
+              color: colors.onSurfaceVariant,
+            ),
+          if (!showReasoning)
+            IconButton(
+              tooltip: context.tr('刷新模型'),
+              onPressed: loading ? null : () => load(true),
+              icon: const Icon(Icons.refresh_rounded, size: 20),
+              color: colors.onSurfaceVariant,
+            ),
+        ],
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (tunable && !landscapeKeyboard)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: _SegmentedTabs(
+                  labels: [context.tr('模型'), context.tr('推理与速度')],
+                  index: showReasoning ? 1 : 0,
+                  onChanged: (index) => selectSection(_Section.values[index]),
+                ),
+              ),
+            Flexible(
+              child: AnimatedSize(
+                duration: const Duration(milliseconds: 200),
+                curve: Curves.easeOutCubic,
+                alignment: Alignment.topCenter,
+                child: showReasoning
+                    ? reasoningBody(
+                        canReason: canReason,
+                        canDisable: configured?.canDisableReasoning != false,
+                        hasSpeed: hasSpeed,
+                        offersFast: offersFast,
+                        offersUltrafast: offersUltrafast,
+                        selectedSpeed: selectedSpeed,
+                      )
+                    : SizedBox(height: listHeight, child: modelsBody(chosen)),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget modelsBody(ModelChoice? chosen) {
+    final colors = Theme.of(context).colorScheme;
     final favorites = <ModelChoice>[];
+    final groups = <String, List<ModelChoice>>{};
     final terms = query.split(RegExp(r'\s+'));
     for (final entry in catalog?.models ?? const <ModelChoice>[]) {
       if (!matchesSearch(entry, terms)) continue;
@@ -411,319 +485,330 @@ class _ModelPickerState extends State<ModelPicker> {
         groups.putIfAbsent(entry.provider, () => []).add(entry);
       }
     }
-    return SafeArea(
-      top: false,
-      child: Padding(
-        padding: EdgeInsets.only(
-          bottom: MediaQuery.viewInsetsOf(context).bottom,
+    final sections = [
+      if (favorites.isNotEmpty) (context.tr('收藏'), favorites),
+      for (final models in groups.values) (models.first.providerName, models),
+    ];
+    final border = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(14),
+      borderSide: BorderSide.none,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        TextField(
+          key: const ValueKey('model-search'),
+          controller: search,
+          textInputAction: TextInputAction.search,
+          onSubmitted: submitSearch,
+          onChanged: (text) =>
+              setState(() => query = text.trim().toLowerCase()),
+          style: const TextStyle(fontSize: 15),
+          decoration: InputDecoration(
+            hintText: context.tr('搜索模型或提供商'),
+            isDense: true,
+            filled: true,
+            fillColor: glassGroupColor(context),
+            contentPadding: const EdgeInsets.symmetric(vertical: 11),
+            border: border,
+            enabledBorder: border,
+            focusedBorder: border,
+            prefixIcon: const Icon(Icons.search_rounded, size: 20),
+            suffixIcon: search.text.isEmpty
+                ? null
+                : IconButton(
+                    tooltip: context.tr('清空搜索'),
+                    icon: const Icon(Icons.close_rounded, size: 17),
+                    onPressed: () {
+                      search.clear();
+                      setState(() => query = '');
+                    },
+                  ),
+          ),
         ),
-        child: LayoutBuilder(
-          builder: (context, box) {
-            return AnimatedContainer(
-              duration: const Duration(milliseconds: 190),
-              curve: Curves.easeOutCubic,
-              height: math.min(
-                preferredHeight,
-                math.min(
-                  box.maxHeight,
-                  MediaQuery.sizeOf(context).height * .78,
+        if (loading)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(1),
+              child: const LinearProgressIndicator(minHeight: 2),
+            ),
+          ),
+        if (error != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 8, 10, 0),
+            child: Text(
+              context.tr(error!),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: colors.error, fontSize: 13),
+            ),
+          ),
+        Expanded(
+          child: sections.isEmpty
+              ? (error != null
+                    ? const SizedBox.shrink()
+                    : glassSheetMessage(
+                        context,
+                        context.tr(loading ? '正在读取模型…' : '没有找到模型'),
+                      ))
+              : ListView.builder(
+                  controller: scroll,
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
+                  padding: const EdgeInsets.only(top: 2),
+                  itemCount:
+                      sections.length +
+                      (widget.hasDraftModel && query.isEmpty ? 1 : 0),
+                  itemBuilder: (context, index) {
+                    if (widget.hasDraftModel && query.isEmpty) {
+                      if (index == 0) {
+                        return Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: GlassGroup(
+                            children: [
+                              GlassListRow(
+                                icon: Icons.restart_alt_rounded,
+                                title: context.tr('使用档案默认模型'),
+                                onTap: () => pick(useProfileDefault: true),
+                              ),
+                            ],
+                          ),
+                        );
+                      }
+                      index--;
+                    }
+                    final (heading, models) = sections[index];
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        _PickerHeading(heading),
+                        GlassGroup(
+                          children: [
+                            for (final model in models)
+                              _ModelRow(
+                                key: ValueKey(ModelPreferences.keyFor(model)),
+                                model: model,
+                                selected: isCurrent(model, chosen),
+                                favorite: preference(model).favorite,
+                                showProvider: preference(model).favorite,
+                                onAction: (action) =>
+                                    modelAction(model, action),
+                                onTap: model.available
+                                    ? () => pick(model: model)
+                                    : null,
+                              ),
+                          ],
+                        ),
+                      ],
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget reasoningBody({
+    required bool canReason,
+    required bool canDisable,
+    required bool hasSpeed,
+    required bool offersFast,
+    required bool offersUltrafast,
+    required String selectedSpeed,
+  }) {
+    final preset = preference(editing);
+    final effort = editing == null ? widget.effort : preset.effort;
+    final levels = effortLabels.keys
+        .where((level) => canDisable || level != 'none')
+        .toList();
+    final speeds = [
+      for (final speed in speedLabels.keys)
+        if (speed == 'normal' ||
+            speed == selectedSpeed ||
+            speed == 'fast' && offersFast ||
+            speed == 'ultrafast' && offersUltrafast)
+          speed,
+    ];
+    final footer = [
+      if (editing == null && widget.hasDraftEffort && canReason)
+        GlassListRow(
+          icon: Icons.restart_alt_rounded,
+          title: context.tr('使用档案默认推理'),
+          onTap: () => pick(useProfileEffort: true),
+        ),
+      if (editing case final target?
+          when preset.effort != null || preset.speed != null)
+        GlassListRow(
+          icon: Icons.layers_clear_outlined,
+          title: context.tr('清除模型偏好'),
+          onTap: () => updatePreference(
+            target,
+            (saved) => (favorite: saved.favorite, effort: null, speed: null),
+          ),
+        ),
+    ];
+    return SingleChildScrollView(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (editing case final target?)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+              child: Text(
+                compactModelName(target.id),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
-              child: CustomScrollView(
-                controller: scroll,
-                keyboardDismissBehavior:
-                    ScrollViewKeyboardDismissBehavior.onDrag,
-                slivers: [
-                  SliverList.list(
-                    children: [
-                      if (!landscapeKeyboard) ...[
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(22, 0, 12, 5),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  context.tr('模型设置'),
-                                  style: const TextStyle(
-                                    fontSize: 22,
-                                    fontWeight: FontWeight.w700,
-                                    letterSpacing: -.5,
-                                  ),
-                                ),
-                              ),
-                              if (catalog?.codex == true)
-                                IconButton(
-                                  tooltip: context.tr("Codex 订阅额度"),
-                                  onPressed: () =>
-                                      Navigator.of(context).push<void>(
-                                        MaterialPageRoute(
-                                          builder: (_) => CodexUsagePage(
-                                            gateway: widget.gateway,
-                                            profile: widget.profile,
-                                          ),
-                                        ),
-                                      ),
-                                  icon: const Icon(
-                                    Icons.insights_outlined,
-                                    size: 20,
-                                  ),
-                                  color: colors.onSurfaceVariant,
-                                ),
-                              if (!showReasoning)
-                                IconButton(
-                                  tooltip: context.tr('刷新模型'),
-                                  onPressed: loading ? null : () => load(true),
-                                  icon: const Icon(
-                                    Icons.refresh_rounded,
-                                    size: 20,
-                                  ),
-                                  color: colors.onSurfaceVariant,
-                                ),
-                              IconButton(
-                                tooltip: context.tr('关闭'),
-                                onPressed: () => Navigator.pop(context),
-                                icon: const Icon(Icons.close_rounded, size: 20),
-                                color: colors.onSurfaceVariant,
-                              ),
-                            ],
-                          ),
-                        ),
-                        if (canReason || hasSpeed)
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(22, 0, 22, 14),
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                border: Border(
-                                  bottom: BorderSide(
-                                    color: colors.outlineVariant,
-                                  ),
-                                ),
-                              ),
-                              child: Row(
-                                children: [
-                                  for (final item in _Section.values) ...[
-                                    _PickerTab(
-                                      active: section == item,
-                                      label: item == _Section.models
-                                          ? context.tr('模型')
-                                          : context.tr('推理与速度'),
-                                      onTap: () => selectSection(item),
-                                    ),
-                                    const SizedBox(width: 19),
-                                  ],
-                                ],
-                              ),
-                            ),
-                          ),
-                      ],
-                      if (!showReasoning) ...[
-                        Padding(
-                          key: const ValueKey('model-search'),
-                          padding: const EdgeInsets.fromLTRB(22, 0, 22, 8),
-                          child: TextField(
-                            controller: search,
-                            textInputAction: TextInputAction.search,
-                            onSubmitted: submitSearch,
-                            onChanged: (text) => setState(
-                              () => query = text.trim().toLowerCase(),
-                            ),
-                            decoration: InputDecoration(
-                              hintText: context.tr('搜索模型或提供商'),
-                              isDense: true,
-                              fillColor: Color.alphaBlend(
-                                colors.onSurface.withValues(alpha: .045),
-                                colors.surface,
-                              ),
-                              border: _searchBorder(),
-                              enabledBorder: _searchBorder(),
-                              focusedBorder: _searchBorder(
-                                BorderSide(
-                                  color: colors.primary.withValues(alpha: .55),
-                                ),
-                              ),
-                              prefixIcon: const Icon(
-                                Icons.search_rounded,
-                                size: 20,
-                              ),
-                              suffixIcon: search.text.isEmpty
-                                  ? null
-                                  : IconButton(
-                                      tooltip: context.tr('清空搜索'),
-                                      icon: const Icon(
-                                        Icons.close_rounded,
-                                        size: 17,
-                                      ),
-                                      onPressed: () {
-                                        search.clear();
-                                        setState(() => query = '');
-                                      },
-                                    ),
-                            ),
-                          ),
-                        ),
-                        if (widget.hasDraftModel && query.isEmpty)
-                          Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 18),
-                            child: ListTile(
-                              minTileHeight: 48,
-                              leading: const Icon(
-                                Icons.restart_alt_rounded,
-                                size: 20,
-                              ),
-                              title: Text(context.tr('使用档案默认模型')),
-                              onTap: () => pick(useProfileDefault: true),
-                            ),
-                          ),
-                        if (loading)
-                          const LinearProgressIndicator(minHeight: 2),
-                        if (error != null)
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(20, 8, 20, 6),
-                            child: Text(
-                              context.tr(error!),
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: colors.error,
-                                fontSize: 13,
-                              ),
-                            ),
-                          ),
-                      ],
-                    ],
-                  ),
-                  if (!showReasoning)
-                    if (groups.isEmpty && favorites.isEmpty)
-                      SliverFillRemaining(
-                        hasScrollBody: false,
-                        child: error != null
-                            ? const SizedBox.shrink()
-                            : Center(
-                                child: Text(
-                                  context.tr(loading ? '正在读取模型…' : '没有找到模型'),
-                                  style: TextStyle(color: colors.onSurfaceVariant),
-                                ),
-                              ),
-                      )
-                    else
-                      _groupedModels(groups, favorites, chosen)
-                  else
-                    SliverPadding(
-                      padding: const EdgeInsets.fromLTRB(24, 5, 24, 16),
-                      sliver: SliverList.list(
-                        children: [
-                          if (editing case final target?)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 14),
-                              child: Text(
-                                compactModelName(target.id),
-                                style: Theme.of(context).textTheme.titleMedium,
-                              ),
-                            ),
-                          if (canReason)
-                            _EffortSlider(
-                              key: ValueKey(
-                                configured == null
-                                    ? null
-                                    : ModelPreferences.keyFor(configured),
-                              ),
-                              selected: editing == null
-                                  ? widget.effort
-                                  : preset.effort,
-                              canDisable:
-                                  configured?.canDisableReasoning != false,
-                              onApply: (effort) => setOption(effort: effort),
-                            ),
-                          if (hasSpeed) ...[
-                            if (canReason) ...[
-                              const SizedBox(height: 9),
-                              Divider(height: 1, color: colors.outlineVariant),
-                              const SizedBox(height: 15),
-                            ],
-                            _SpeedOptions(
-                              offersFast: offersFast,
-                              offersUltrafast: offersUltrafast,
-                              selected: selectedSpeed,
-                              activity: editing == null
-                                  ? widget.activity
-                                  : null,
-                              onSelected: (speed) => setOption(speed: speed),
-                            ),
-                          ],
-                          if (editing == null &&
-                              widget.hasDraftEffort &&
-                              canReason)
-                            Align(
-                              alignment: AlignmentDirectional.centerStart,
-                              child: TextButton(
-                                onPressed: () => pick(useProfileEffort: true),
-                                child: Text(context.tr('使用档案默认推理')),
-                              ),
-                            ),
-                          if (editing case final target?
-                              when preset.effort != null ||
-                                  preset.speed != null)
-                            Align(
-                              alignment: AlignmentDirectional.centerStart,
-                              child: TextButton(
-                                onPressed: () => updatePreference(
-                                  target,
-                                  (saved) => (
-                                    favorite: saved.favorite,
-                                    effort: null,
-                                    speed: null,
-                                  ),
-                                ),
-                                child: Text(context.tr('清除模型偏好')),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                ],
+            ),
+          if (canReason)
+            _EffortSlider(
+              key: ValueKey(
+                editing == null ? null : ModelPreferences.keyFor(editing!),
               ),
-            );
-          },
-        ),
+              levels: levels,
+              selected: levels.contains(effort) ? effort : null,
+              label: effortLabel,
+              onApply: (level) => setOption(effort: level),
+            ),
+          if (hasSpeed) ...[
+            if (canReason) const SizedBox(height: 8),
+            speedCard(
+              speeds: speeds,
+              selected: selectedSpeed,
+              activity: editing == null ? widget.activity : null,
+            ),
+          ],
+          if (footer.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            GlassGroup(children: footer),
+          ],
+        ],
       ),
     );
   }
 
-  OutlineInputBorder _searchBorder([BorderSide side = BorderSide.none]) =>
-      OutlineInputBorder(
-        borderRadius: BorderRadius.circular(26),
-        borderSide: side,
+  Widget speedCard({
+    required List<String> speeds,
+    required String selected,
+    required ValueListenable<ModelActivity>? activity,
+  }) {
+    Widget card(ModelActivity activity) {
+      final enabled = !activity.running && !activity.modelPending;
+      return _OptionCard(
+        title: context.tr('响应速度'),
+        note: enabled
+            ? null
+            : context.tr(speedUnavailableReason(activity.running)),
+        child: _ChoiceGrid(
+          semanticLabel: context.tr('响应速度'),
+          columns: speeds.length,
+          options: [
+            for (final speed in speeds)
+              (speed, context.tr(speedLabels[speed]!)),
+          ],
+          selected: selected,
+          onSelected: enabled ? (speed) => setOption(speed: speed) : null,
+        ),
       );
+    }
 
-  Widget _groupedModels(
-    Map<String, List<ModelChoice>> groups,
-    List<ModelChoice> favorites,
-    ModelChoice? chosen,
-  ) {
-    final entries = [
-      if (favorites.isNotEmpty) ...<Object>[context.tr('收藏'), ...favorites],
-      for (final models in groups.values) ...<Object>[
-        models.first.providerName,
-        ...models,
-      ],
-    ];
-    return SliverPadding(
-      padding: const EdgeInsets.fromLTRB(18, 0, 18, 12),
-      sliver: SliverList.builder(
-        itemCount: entries.length,
-        itemBuilder: (_, index) {
-          final entry = entries[index];
-          if (entry is String) return _PickerHeading(entry);
-          final model = entry as ModelChoice;
-          final saved = preference(model);
-          return _ModelTile(
-            key: ValueKey(ModelPreferences.keyFor(model)),
-            model: model,
-            selected: isCurrent(model, chosen),
-            favorite: saved.favorite,
-            showProvider: saved.favorite,
-            onAction: (action) => modelAction(model, action),
-            onTap: model.available ? () => pick(model: model) : null,
+    if (activity == null) return card((running: false, modelPending: false));
+    return ValueListenableBuilder(
+      valueListenable: activity,
+      builder: (context, value, _) => card(value),
+    );
+  }
+}
+
+/// Pill segmented control with a sliding thumb.
+class _SegmentedTabs extends StatelessWidget {
+  const _SegmentedTabs({
+    required this.labels,
+    required this.index,
+    required this.onChanged,
+  });
+
+  final List<String> labels;
+  final int index;
+  final ValueChanged<int> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
+    return Container(
+      height: 38,
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: glassGroupColor(context),
+        borderRadius: BorderRadius.circular(19),
+      ),
+      child: LayoutBuilder(
+        builder: (context, box) {
+          final width = box.maxWidth / labels.length;
+          return Stack(
+            children: [
+              AnimatedPositioned(
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOutCubic,
+                left: width * index,
+                top: 0,
+                bottom: 0,
+                width: width,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: dark
+                        ? Colors.white.withValues(alpha: .14)
+                        : Colors.white,
+                    borderRadius: BorderRadius.circular(16),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: dark ? .3 : .08),
+                        blurRadius: 6,
+                        offset: const Offset(0, 1),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              Row(
+                children: [
+                  for (final (i, label) in labels.indexed)
+                    Expanded(
+                      child: Semantics(
+                        button: true,
+                        selected: i == index,
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => onChanged(i),
+                          child: Center(
+                            child: AnimatedDefaultTextStyle(
+                              duration: const Duration(milliseconds: 160),
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: i == index
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                                color: i == index
+                                    ? colors.onSurface
+                                    : colors.onSurfaceVariant,
+                              ),
+                              child: Text(label),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ],
           );
         },
       ),
@@ -731,57 +816,87 @@ class _ModelPickerState extends State<ModelPicker> {
   }
 }
 
-class _PickerTab extends StatelessWidget {
-  const _PickerTab({
-    required this.active,
-    required this.label,
-    required this.onTap,
+/// Rounded card holding one setting: its title, an optional note on the
+/// right, and the choices below.
+class _OptionCard extends StatelessWidget {
+  const _OptionCard({
+    required this.title,
+    required this.child,
+    this.note,
+    this.trailing,
   });
-  final bool active;
-  final String label;
-  final VoidCallback onTap;
+
+  final String title;
+  final String? note;
+  final Widget child;
+
+  /// Shown on the right of the title when there is no [note].
+  final Widget? trailing;
+
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    return Semantics(
-      selected: active,
-      child: InkWell(
-        onTap: onTap,
-        child: Container(
-          alignment: Alignment.center,
-          constraints: const BoxConstraints(minHeight: 44, minWidth: 48),
-          decoration: BoxDecoration(
-            border: Border(
-              bottom: BorderSide(
-                color: active ? colors.primary : Colors.transparent,
-                width: 2,
-              ),
+    final detail = note;
+    return Material(
+      color: glassGroupColor(context),
+      borderRadius: BorderRadius.circular(20),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                if (detail != null)
+                  Expanded(
+                    child: Text(
+                      detail,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.end,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  )
+                else if (trailing != null) ...[
+                  const Spacer(),
+                  trailing!,
+                ],
+              ],
             ),
-          ),
-          child: Text(
-            label,
-            style: TextStyle(
-              color: active ? colors.onSurface : colors.onSurfaceVariant,
-              fontSize: 14,
-              fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-            ),
-          ),
+            const SizedBox(height: 11),
+            child,
+          ],
         ),
       ),
     );
   }
 }
 
+/// Reasoning effort as a stepped monochrome slider. Dragging only previews;
+/// the 应用 pill that appears beside the value commits it.
 class _EffortSlider extends StatefulWidget {
   const _EffortSlider({
     super.key,
+    required this.levels,
     required this.selected,
-    required this.canDisable,
+    required this.label,
     required this.onApply,
   });
 
+  final List<String> levels;
   final String? selected;
-  final bool canDisable;
+  final String Function(String level) label;
   final ValueChanged<String> onApply;
 
   @override
@@ -797,213 +912,227 @@ class _EffortSliderState extends State<_EffortSlider> {
     if (oldWidget.selected != widget.selected) preview = null;
   }
 
-  String label(String effort) =>
-      context.tr(_compactEffort[effort] ?? effortLabels[effort] ?? effort);
-
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
-    final levels = effortLabels.keys
-        .where((level) => widget.canDisable || level != 'none')
-        .toList();
-    final selected = levels.contains(widget.selected) ? widget.selected : null;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
+    final levels = widget.levels;
     final changed = levels.contains(preview) ? preview : null;
-    final current = changed ?? selected ?? 'medium';
-    final value = levels.indexOf(current);
-    final canApply = changed != null && changed != selected;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                context.tr('推理强度'),
-                style: const TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
-                ),
+    final current = changed ?? widget.selected ?? 'medium';
+    final canApply = changed != null && changed != widget.selected;
+    final value = changed == null && widget.selected == null
+        ? context.tr('跟随默认')
+        : widget.label(current);
+    final hint = TextStyle(fontSize: 11.5, color: colors.onSurfaceVariant);
+    return _OptionCard(
+      title: context.tr('推理强度'),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 150),
+            child: Text(
+              value,
+              key: ValueKey(value),
+              style: TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w700,
+                color: canApply ? colors.onSurface : colors.onSurfaceVariant,
               ),
-            ),
-            DecoratedBox(
-              decoration: BoxDecoration(
-                color: colors.primary.withValues(alpha: .09),
-                borderRadius: BorderRadius.circular(20),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 5,
-                ),
-                child: Text(
-                  changed == null && selected == null
-                      ? context.tr('跟随默认')
-                      : label(current),
-                  style: TextStyle(
-                    color: colors.primary,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-        SliderTheme(
-          data: SliderTheme.of(context).copyWith(
-            trackHeight: 11,
-            trackShape: const RoundedRectSliderTrackShape(),
-            activeTrackColor: colors.primary,
-            inactiveTrackColor: Color.alphaBlend(
-              colors.onSurface.withValues(alpha: .10),
-              colors.surface,
-            ),
-            activeTickMarkColor: colors.onPrimary.withValues(alpha: .70),
-            inactiveTickMarkColor: colors.onSurfaceVariant.withValues(
-              alpha: .42,
-            ),
-            tickMarkShape: const RoundSliderTickMarkShape(tickMarkRadius: 2),
-            thumbColor: Colors.white,
-            thumbShape: const RoundSliderThumbShape(
-              enabledThumbRadius: 12,
-              elevation: 3,
-              pressedElevation: 4,
-            ),
-            overlayColor: colors.primary.withValues(alpha: .10),
-            overlayShape: const RoundSliderOverlayShape(overlayRadius: 19),
-            showValueIndicator: ShowValueIndicator.never,
-          ),
-          child: Semantics(
-            label: context.tr('推理强度'),
-            child: Slider(
-              value: value.toDouble(),
-              min: 0,
-              max: (levels.length - 1).toDouble(),
-              divisions: levels.length - 1,
-              semanticFormatterCallback: (value) =>
-                  label(levels[value.round()]),
-              onChanged: (value) =>
-                  setState(() => preview = levels[value.round()]),
             ),
           ),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                label(levels.first),
-                style: TextStyle(color: colors.onSurfaceVariant, fontSize: 12),
-              ),
-              Text(
-                label(levels.last),
-                style: TextStyle(color: colors.onSurfaceVariant, fontSize: 12),
-              ),
-            ],
+          AnimatedSize(
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOutCubic,
+            child: canApply
+                ? Padding(
+                    padding: const EdgeInsets.only(left: 8),
+                    child: Material(
+                      color: colors.onSurface,
+                      borderRadius: BorderRadius.circular(13),
+                      clipBehavior: Clip.antiAlias,
+                      child: InkWell(
+                        onTap: () => widget.onApply(changed),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 5,
+                          ),
+                          child: Text(
+                            context.tr('应用'),
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: colors.surface,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  )
+                : const SizedBox(height: 26),
           ),
-        ),
-        const SizedBox(height: 5),
-        Align(
-          alignment: Alignment.centerRight,
-          child: TextButton(
-            onPressed: canApply ? () => widget.onApply(changed) : null,
-            style: TextButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              minimumSize: const Size(56, 44),
-              textStyle: const TextStyle(fontWeight: FontWeight.w700),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              trackHeight: 6,
+              trackShape: const RoundedRectSliderTrackShape(),
+              activeTrackColor: colors.onSurface,
+              inactiveTrackColor: colors.onSurface.withValues(
+                alpha: dark ? .16 : .1,
+              ),
+              activeTickMarkColor: colors.surface.withValues(alpha: .7),
+              inactiveTickMarkColor: colors.onSurface.withValues(alpha: .28),
+              tickMarkShape: const RoundSliderTickMarkShape(
+                tickMarkRadius: 1.6,
+              ),
+              thumbColor: dark ? colors.onSurface : Colors.white,
+              thumbShape: const RoundSliderThumbShape(
+                enabledThumbRadius: 11,
+                elevation: 2.5,
+                pressedElevation: 4,
+              ),
+              overlayColor: colors.onSurface.withValues(alpha: .06),
+              overlayShape: const RoundSliderOverlayShape(overlayRadius: 20),
+              showValueIndicator: ShowValueIndicator.never,
             ),
-            child: Text(context.tr('应用')),
+            child: Semantics(
+              label: context.tr('推理强度'),
+              child: Slider(
+                value: levels.indexOf(current).toDouble(),
+                max: (levels.length - 1).toDouble(),
+                divisions: levels.length - 1,
+                semanticFormatterCallback: (value) =>
+                    widget.label(levels[value.round()]),
+                onChanged: (value) =>
+                    setState(() => preview = levels[value.round()]),
+              ),
+            ),
           ),
-        ),
-      ],
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(widget.label(levels.first), style: hint),
+                Text(widget.label(levels.last), style: hint),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
 
-class _SpeedOptions extends StatelessWidget {
-  const _SpeedOptions({
-    required this.offersFast,
-    required this.offersUltrafast,
+/// Equal-width chips in rows of [columns]; the selected one is filled.
+class _ChoiceGrid extends StatelessWidget {
+  const _ChoiceGrid({
+    required this.semanticLabel,
+    required this.columns,
+    required this.options,
     required this.selected,
     required this.onSelected,
-    required this.activity,
   });
 
-  final bool offersFast, offersUltrafast;
-  final String selected;
-  final ValueChanged<String> onSelected;
-  final ValueListenable<ModelActivity>? activity;
+  final String semanticLabel;
+  final int columns;
+  final List<(String, String)> options;
+  final String? selected;
+  final ValueChanged<String>? onSelected;
 
   @override
   Widget build(BuildContext context) {
-    if (activity case final status?) {
-      return ValueListenableBuilder(
-        valueListenable: status,
-        builder: (context, activity, _) => options(context, activity),
-      );
-    }
-    return options(context, (running: false, modelPending: false));
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
+    const gap = 6.0;
+    return Semantics(
+      label: semanticLabel,
+      container: true,
+      child: LayoutBuilder(
+        builder: (context, box) {
+          final width = (box.maxWidth - gap * (columns - 1)) / columns;
+          return Wrap(
+            spacing: gap,
+            runSpacing: gap,
+            children: [
+              for (final (value, label) in options)
+                SizedBox(
+                  width: width,
+                  height: 38,
+                  child: _Choice(
+                    label: label,
+                    selected: value == selected,
+                    idle: dark
+                        ? Colors.white.withValues(alpha: .06)
+                        : Colors.white.withValues(alpha: .85),
+                    colors: colors,
+                    onTap: onSelected == null || value == selected
+                        ? null
+                        : () => onSelected!(value),
+                    enabled: onSelected != null,
+                  ),
+                ),
+            ],
+          );
+        },
+      ),
+    );
   }
+}
 
-  Widget options(BuildContext context, ModelActivity activity) {
-    final colors = Theme.of(context).colorScheme;
-    final enabled = !activity.running && !activity.modelPending;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          context.tr('响应速度'),
-          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
-        ),
-        const SizedBox(height: 9),
-        Wrap(
-          spacing: 6,
-          runSpacing: 4,
-          children: [
-            for (final entry in speedLabels.entries)
-              if (entry.key == 'normal' ||
-                  entry.key == selected ||
-                  entry.key == 'fast' && offersFast ||
-                  entry.key == 'ultrafast' && offersUltrafast)
-                Semantics(
-                  selected: selected == entry.key,
-                  child: TextButton(
-                    onPressed: enabled ? () => onSelected(entry.key) : null,
-                    style: TextButton.styleFrom(
-                      foregroundColor: selected == entry.key
-                          ? colors.primary
-                          : colors.onSurfaceVariant,
-                      disabledForegroundColor: selected == entry.key
-                          ? colors.primary
-                          : colors.onSurfaceVariant.withValues(alpha: .55),
-                      backgroundColor:
-                          (selected == entry.key
-                                  ? colors.primary
-                                  : colors.onSurface)
-                              .withValues(
-                                alpha: selected == entry.key ? .09 : .045,
-                              ),
-                      padding: const EdgeInsets.symmetric(horizontal: 14),
-                      minimumSize: const Size(0, 44),
-                    ),
-                    child: Text(context.tr(entry.value)),
-                  ),
-                ),
-            if (!enabled)
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text(
-                  context.tr(speedUnavailableReason(activity.running)),
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: colors.onSurfaceVariant,
-                  ),
-                ),
+class _Choice extends StatelessWidget {
+  const _Choice({
+    required this.label,
+    required this.selected,
+    required this.idle,
+    required this.colors,
+    required this.onTap,
+    required this.enabled,
+  });
+
+  final String label;
+  final bool selected, enabled;
+  final Color idle;
+  final ColorScheme colors;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final foreground = selected
+        ? colors.surface
+        : enabled
+        ? colors.onSurface
+        : colors.onSurface.withValues(alpha: .35);
+    return Semantics(
+      button: true,
+      selected: selected,
+      child: Material(
+        color: selected ? colors.onSurface : idle,
+        borderRadius: BorderRadius.circular(12),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Center(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                color: foreground,
               ),
-          ],
+            ),
+          ),
         ),
-      ],
+      ),
     );
   }
 }
@@ -1013,7 +1142,7 @@ class _PickerHeading extends StatelessWidget {
   final String title;
   @override
   Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.fromLTRB(9, 15, 9, 4),
+    padding: const EdgeInsets.fromLTRB(12, 14, 12, 6),
     child: Text(
       title,
       maxLines: 1,
@@ -1027,8 +1156,8 @@ class _PickerHeading extends StatelessWidget {
   );
 }
 
-class _ModelTile extends StatelessWidget {
-  const _ModelTile({
+class _ModelRow extends StatelessWidget {
+  const _ModelRow({
     super.key,
     required this.model,
     required this.selected,
@@ -1041,9 +1170,33 @@ class _ModelTile extends StatelessWidget {
   final bool selected, favorite, showProvider;
   final VoidCallback? onTap;
   final ValueChanged<_ModelAction> onAction;
+
+  Future<void> openMenu(BuildContext anchor) async {
+    final action = await showGlassMenu<_ModelAction>(
+      anchor,
+      anchor: globalRectOf(anchor),
+      width: 200,
+      items: [
+        GlassMenuItem(
+          value: _ModelAction.favorite,
+          icon: favorite ? Icons.star_outline_rounded : Icons.star_rounded,
+          label: anchor.tr(favorite ? '取消收藏' : '收藏模型'),
+        ),
+        if (model.reasoning != false || model.fast || model.ultrafast)
+          GlassMenuItem(
+            value: _ModelAction.options,
+            icon: Icons.tune_rounded,
+            label: anchor.tr('推理与速度'),
+          ),
+      ],
+    );
+    if (action != null) onAction(action);
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    final enabled = onTap != null;
     final short = compactModelName(model.id);
     final caption = [
       if (short != model.id) model.id,
@@ -1052,66 +1205,69 @@ class _ModelTile extends StatelessWidget {
     ].join(' · ');
     return Semantics(
       selected: selected,
-      child: Material(
-        color: selected
-            ? colors.primary.withValues(alpha: .07)
-            : Colors.transparent,
-        borderRadius: BorderRadius.circular(12),
-        clipBehavior: Clip.antiAlias,
-        child: ListTile(
-          enabled: onTap != null,
-          dense: true,
-          contentPadding: const EdgeInsets.symmetric(horizontal: 11),
-          minTileHeight: 49,
-          minVerticalPadding: 7,
-          title: Text(
-            short,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 15,
-              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+      child: InkWell(
+        onTap: onTap,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 52),
+          child: Padding(
+            padding: const EdgeInsetsDirectional.fromSTEB(16, 7, 2, 7),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        short,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: selected
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                          color: enabled
+                              ? colors.onSurface
+                              : colors.onSurface.withValues(alpha: .38),
+                        ),
+                      ),
+                      if (caption.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 2),
+                          child: Text(
+                            caption,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                if (selected)
+                  Icon(Icons.check_rounded, color: colors.onSurface, size: 20),
+                Builder(
+                  builder: (anchor) => IconButton(
+                    tooltip: context.strings.format("{short} 选项", {
+                      "short": short,
+                    }),
+                    onPressed: () => openMenu(anchor),
+                    icon: Icon(
+                      favorite ? Icons.star_rounded : Icons.more_horiz_rounded,
+                      size: 20,
+                      color: favorite
+                          ? colors.onSurface
+                          : colors.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
-          subtitle: caption.isEmpty
-              ? null
-              : Text(
-                  caption,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: colors.onSurfaceVariant,
-                  ),
-                ),
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (selected)
-                Icon(Icons.check_rounded, color: colors.primary, size: 19),
-              PopupMenuButton<_ModelAction>(
-                tooltip: context.strings.format("{short} 选项", {"short": short}),
-                icon: Icon(
-                  favorite ? Icons.star_rounded : Icons.more_horiz_rounded,
-                  size: 20,
-                  color: favorite ? colors.primary : colors.onSurfaceVariant,
-                ),
-                onSelected: onAction,
-                itemBuilder: (_) => [
-                  PopupMenuItem(
-                    value: _ModelAction.favorite,
-                    child: Text(context.tr(favorite ? '取消收藏' : '收藏模型')),
-                  ),
-                  if (model.reasoning != false || model.fast || model.ultrafast)
-                    PopupMenuItem(
-                      value: _ModelAction.options,
-                      child: Text(context.tr('推理与速度')),
-                    ),
-                ],
-              ),
-            ],
-          ),
-          onTap: onTap,
         ),
       ),
     );

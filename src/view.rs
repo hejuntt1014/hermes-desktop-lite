@@ -101,6 +101,35 @@ pub(super) fn control(
         .child(label.into())
 }
 
+/// Form text field: a comfortable height, soft corners and the surface
+/// colour, so forms read as forms instead of thin outlined strips. Focus is
+/// shown by the theme's accent border (the outer ring is off app-wide).
+pub(super) fn text_field(
+    state: &gpui::Entity<gpui_component::input::InputState>,
+) -> gpui_component::input::Input {
+    gpui_component::input::Input::new(state)
+        .h(px(FIELD_HEIGHT))
+        .px(px(10.))
+        .rounded(px(FIELD_RADIUS))
+        .text_size(px(13.))
+        .bg(rgb(SURFACE))
+}
+
+/// Multi-line counterpart of [`text_field`].
+pub(super) fn text_area(
+    state: &gpui::Entity<gpui_component::input::TextareaState>,
+) -> gpui_component::input::Textarea {
+    Textarea::new(state)
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(FIELD_RADIUS))
+        .text_size(px(13.))
+        .bg(rgb(SURFACE))
+}
+
+const FIELD_HEIGHT: f32 = 34.;
+const FIELD_RADIUS: f32 = 8.;
+
 pub(super) fn primary(id: &'static str, label: &'static str, enabled: bool) -> gpui::Stateful<Div> {
     control(id, label)
         .px_3()
@@ -469,6 +498,11 @@ impl Render for Desktop {
             .then(|| self.turn_rail_element())
             .flatten();
         let composer = showing_chat.then(|| self.composer_panel(window, cx));
+        let pet_layer = if showing_chat {
+            self.pet_in_window(cx)
+        } else {
+            Vec::new()
+        };
         div()
             .id("desktop")
             .relative()
@@ -698,7 +732,8 @@ impl Render for Desktop {
                                             .open
                                             .then(|| self.transcript_find_bar(window, cx)),
                                     )
-                            }),
+                            })
+                            .children(pet_layer),
                     ),
             )
             .child(self.status_bar(cx))
@@ -717,6 +752,8 @@ impl Render for Desktop {
             .children(question_overlay)
             .children(self.rewrite_overlay(window, cx))
             .children(self.queue_editor_panel(window, cx))
+            .children(self.pet_generator_overlay(window, cx))
+            .children(self.pet_persona_overlay(window, cx))
             .children(
                 (self.has_linux_client_chrome(window)
                     && !window.is_maximized()
@@ -738,11 +775,7 @@ impl Desktop {
             (
                 tr("文件"),
                 icons::FOLDER_OPEN,
-                if self.files.collection.open {
-                    self.session_files_element(cx)
-                } else {
-                    self.files_element(window, cx)
-                },
+                self.files_element(window, cx),
             )
         } else if self.review.open {
             (
@@ -801,7 +834,29 @@ impl Desktop {
                                 .border_b_1()
                                 .border_color(rgb(LINE))
                                 .bg(rgb(0xfafbfd))
-                                .child(svg_symbol(glyph, 15., MUTED))
+                                .when(!self.files.open, |bar| {
+                                    bar.child(svg_symbol(glyph, 15., MUTED))
+                                })
+                                .when(self.files.open, |bar| {
+                                    bar.child(
+                                        icon_button(
+                                            "toggle-file-list",
+                                            icons::SIDEBAR_LEFT,
+                                            if self.files.visible.sidebar_collapsed {
+                                                tr("展开文件列表")
+                                            } else {
+                                                tr("收起文件列表")
+                                            },
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.files.visible.sidebar_collapsed =
+                                                    !this.files.visible.sidebar_collapsed;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                })
                                 .when(self.files.open, |bar| {
                                     bar.children(
                                         [(true, tr("本次会话")), (false, tr("工作区"))]
@@ -816,13 +871,12 @@ impl Desktop {
                                                         },
                                                     )
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if collection {
-                                                            this.show_session_files(cx)
-                                                        } else {
-                                                            this.files.collection =
-                                                                Default::default();
-                                                            this.refresh_files_scope(cx);
-                                                            cx.notify()
+                                                        if collection != this.files.collection.open
+                                                        {
+                                                            this.set_file_tab(collection, cx);
+                                                        } else if this.files.visible.sidebar_collapsed {
+                                                            this.files.visible.sidebar_collapsed = false;
+                                                            cx.notify();
                                                         }
                                                     }))
                                             }),
@@ -1135,6 +1189,36 @@ impl Desktop {
             })
     }
 
+    fn attachment_download_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::settings::AttachmentDownload;
+        use gpui_component::menu::DropdownMenu;
+
+        let weak = cx.entity().downgrade();
+        let mode = self.settings.attachment_download;
+        let label = match mode {
+            AttachmentDownload::Auto => tr("下载 · 自动"),
+            AttachmentDownload::Manual => tr("下载 · 手动"),
+        };
+        Button::new("status-attachment-download")
+            .ghost()
+            .compact()
+            .h(px(20.))
+            .tooltip(tr("附件下载方式"))
+            .child(status_item(icons::DOWNLOAD, label, MUTED))
+            .dropdown_menu_with_anchor(gpui::Anchor::BottomLeft, move |menu, _, _| {
+                [(AttachmentDownload::Auto, tr("收到后自动下载")), (AttachmentDownload::Manual, tr("按需下载"))]
+                    .into_iter().fold(menu, |menu, (item, label)| {
+                        menu.item(tab_view::menu_item(&weak, label,
+                            if item == mode { icons::TASK_CHECK } else { icons::DOWNLOAD }, true,
+                            move |this, _, cx| {
+                                this.settings.attachment_download = item;
+                                this.persist(cx);
+                                cx.notify();
+                            }))
+                    })
+            })
+    }
+
     fn status_bar(&self, cx: &mut Context<Self>) -> Div {
         let host = self.gateway.as_ref().map_or_else(
             || tr("网关连接").to_owned(),
@@ -1186,6 +1270,7 @@ impl Desktop {
                     .on_click(cx.listener(|this, _, window, cx| this.open_files(window, cx)))
             }))
             .child(self.attachment_transport_menu(cx))
+            .child(self.attachment_download_menu(cx))
             .child(div().min_w_0().flex_1())
             .children(self.context_indicator(cx))
             .children(self.codex_quota(cx))
@@ -1732,11 +1817,7 @@ impl Desktop {
                             .child(label)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.following = true;
-                                this.turn_rail.jumped = None;
-                                this.reading_moved(cx);
-                                this.sync_list();
-                                cx.notify();
+                                this.follow_latest(cx);
                             })),
                     )
             }))
@@ -2903,27 +2984,30 @@ fn background_result_row(
         })
 }
 
+pub(super) fn download_edge(percent: Option<f32>) -> Div {
+    div().absolute().bottom_0().left_0().right_0().h(px(2.)).overflow_hidden()
+        .child(gpui_component::progress::Progress::new("attachment-download-edge")
+            .with_size(px(2.)).color(ink(ACCENT)).accessibility_label(tr("下载中"))
+            .value(percent.unwrap_or_default()).loading(percent.is_none()))
+}
+
 fn remote_file_card(
     index: usize,
     label: &str,
     path: &str,
     fragment: Option<&str>,
     desktop: &gpui::Entity<Desktop>,
-    app: &gpui::App,
+    app: &mut gpui::App,
 ) -> gpui::Stateful<Div> {
     let state = desktop.read(app);
     let Some(session) = state.selected.clone().filter(|_| gateway_path(path, true)) else {
         return file_chip(label.to_owned().into()).id(("message-file", index));
     };
     let (saving, status) = state.conversation_download_status(&session, path);
+    use super::attachment_cache::{Source, Stage};
     use super::workspace_files::DownloadStatus;
-    let download_label = match status {
-        Some(DownloadStatus::Saved(_)) => tr("已保存"),
-        Some(DownloadStatus::Failed(_)) => tr("重试下载"),
-        _ if saving => tr("下载中"),
-        _ => tr("下载"),
-    };
     let download_tip = status.map(DownloadStatus::label);
+    let saving_progress = match status { Some(DownloadStatus::Saving(_, percent)) => Some(*percent), _ => None };
     let path = path.to_owned();
     let fragment = fragment.map(str::to_owned);
     let tip: SharedString = match &fragment {
@@ -2931,6 +3015,8 @@ fn remote_file_card(
         None => path.clone(),
     }
     .into();
+    #[cfg(windows)]
+    let tip: SharedString = format!("{tip} · {}", tr("拖到其他应用")).into();
     let download_owner = desktop.downgrade();
     let preview_owner = download_owner.clone();
     let download_session = session.clone();
@@ -2943,7 +3029,33 @@ fn remote_file_card(
     } else {
         icons::FILE_TEXT
     };
-    div()
+    let drag_file = Source::File(path.clone().into());
+    let scope = state.active_workspace_scope();
+    let cached = scope.as_ref().and_then(|scope| state.cached_attachment(scope, drag_file.clone()));
+    let ready = cached.as_ref().and_then(|status| match &*status.borrow() {
+        Stage::Ready(file) => Some(file.clone()),
+        _ => None,
+    });
+    let cached_progress = cached.as_ref().and_then(|status| match &*status.borrow() {
+        Stage::Preparing { percent, .. } => Some(*percent),
+        _ => None,
+    });
+    let downloading = saving || cached_progress.is_some();
+    let (download_label, download_icon) = match (downloading, ready.is_some()) {
+        (true, true) => (tr("保存中…"), icons::SAVE),
+        (true, false) => (tr("下载中"), icons::DOWNLOAD),
+        (false, true) => (tr("另存为"), icons::SAVE),
+        (false, false) => (tr("下载"), icons::DOWNLOAD),
+    };
+    let progress = saving_progress.or(cached_progress);
+    let (size, fetch_size) = scope.as_ref().map_or((None, false), |scope| state.attachment_file_metadata(scope, &path));
+    if fetch_size && let Some(scope) = scope {
+        let owner = desktop.downgrade();
+        let path = path.clone();
+        app.defer(move |app| { let _ = owner.update(app, |view, cx| view.read_attachment_size(scope, path, cx)); });
+    }
+    let card = div()
+        .relative().overflow_hidden()
         .id(("message-file", index))
         .w_full()
         .max_w(px(615.))
@@ -2975,7 +3087,6 @@ fn remote_file_card(
                 .child(
                     div()
                         .id("attachment-name")
-                        .flex_1()
                         .min_w_0()
                         .truncate()
                         .text_size(px(12.))
@@ -2983,19 +3094,25 @@ fn remote_file_card(
                         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                         .child(label.to_owned()),
                 )
+                .children(size.map(|size| div().flex_none().text_size(px(10.)).text_color(ink(MUTED))
+                    .child(crate::upload_progress::size_label(size))))
+                .child(div().flex_1())
                 .child(
-                    attachment_action("download-attachment", download_label)
-                        .w(px(75.))
+                    attachment_action(
+                        "download-attachment",
+                        download_label,
+                        download_icon,
+                        !downloading,
+                    )
+                        .min_w(px(75.))
                         .justify_center()
-                        .child(svg_symbol(icons::DOWNLOAD, 13., MUTED))
                         .child(download_label)
                         .when_some(download_tip, |button, tip| {
                             button.tooltip(move |window, cx| {
                                 Tooltip::new(tip.clone()).build(window, cx)
                             })
                         })
-                        .when(saving, |button| button.opacity(0.55))
-                        .when(!saving, |button| {
+                        .when(!downloading, |button| {
                             button.on_click(move |_, _, cx| {
                                 cx.stop_propagation();
                                 let _ = download_owner.update(cx, |this, cx| {
@@ -3009,8 +3126,8 @@ fn remote_file_card(
                         }),
                 )
                 .child(
-                    attachment_action("preview-attachment", tr("打开预览"))
-                        .child(tr("打开预览"))
+                    attachment_action("preview-attachment", tr("预览"), icons::EYE, true)
+                        .child(tr("预览"))
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             let _ = preview_owner.update(cx, |this, cx| {
@@ -3023,11 +3140,39 @@ fn remote_file_card(
                                 );
                             });
                         }),
-                ),
-        )
+                )
+                .children(ready.map(|file| {
+                    let owner = desktop.downgrade();
+                    let label = tr("打开所在文件夹");
+                    attachment_action("reveal-cached-attachment", label, icons::FOLDER_OPEN, true)
+                        .w(px(28.))
+                        .px_0()
+                        .justify_center()
+                        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            if file.path.is_file() {
+                                cx.reveal_path(&file.path);
+                            } else {
+                                let _ = owner.update(cx, |this, cx| {
+                                    this.banner = Some(tr("缓存文件已不存在").into());
+                                    cx.notify();
+                                });
+                            }
+                        })
+                })),
+        );
+    #[cfg(windows)]
+    let card = super::chat_drag::attach(card, desktop, drag_file, app);
+    card.children(progress.map(download_edge))
 }
 
-fn attachment_action(id: &'static str, label: &'static str) -> gpui::Stateful<Div> {
+fn attachment_action(
+    id: &'static str,
+    label: &'static str,
+    icon: &'static str,
+    enabled: bool,
+) -> gpui::Stateful<Div> {
     div()
         .id(id)
         .aria_label(label)
@@ -3043,8 +3188,11 @@ fn attachment_action(id: &'static str, label: &'static str) -> gpui::Stateful<Di
         .bg(rgba(0xffffff82))
         .text_size(px(11.))
         .text_color(ink(MUTED))
-        .cursor_pointer()
-        .hover(|button| button.bg(rgb(0xe9eff8)).text_color(ink(INK)))
+        .child(svg_symbol(icon, 13., MUTED))
+        .when(enabled, |button| {
+            button.cursor_pointer().hover(|button| button.bg(rgb(0xe9eff8)).text_color(ink(INK)))
+        })
+        .when(!enabled, |button| button.opacity(0.55).cursor_default())
 }
 
 fn reply_body(

@@ -5,6 +5,7 @@ use gpui::{AssetSource, SharedString};
 pub const FORK: &str = "tabler/git-fork.svg";
 pub const COPY: &str = "tabler/copy.svg";
 pub const DOWNLOAD: &str = "tabler/download.svg";
+pub const SAVE: &str = "tabler/device-floppy.svg";
 pub const ZOOM_IN: &str = "tabler/zoom-in.svg";
 pub const ZOOM_OUT: &str = "tabler/zoom-out.svg";
 pub const QUESTION: &str = "tabler/message-question.svg";
@@ -75,14 +76,19 @@ pub const TASK_CHECK: &str = "status/task-check.svg";
 pub const PROFILE_CARD: &str = "status/profile-card.svg";
 pub const SESSION_PALETTE: &str = "status/session-palette.svg";
 pub const NO_COLOR: &str = "status/no-color.svg";
+pub const PET: &str = "status/pet-paw.svg";
+pub const PET_FISH: &str = "status/pet-fish.svg";
 const LICENSE: &str = "tabler/LICENSE";
 
 const ASSETS: &[(&str, &[u8])] = &[
+    (SAVE, include_bytes!("../assets/tabler/device-floppy.svg")),
     (
         "icons/chevron-right.svg",
         include_bytes!("../assets/codicon/chevron-right.svg"),
     ),
     (NO_COLOR, include_bytes!("../assets/status/no-color.svg")),
+    (PET, include_bytes!("../assets/status/pet-paw.svg")),
+    (PET_FISH, include_bytes!("../assets/status/pet-fish.svg")),
     (
         SESSION_PALETTE,
         include_bytes!("../assets/status/session-palette.svg"),

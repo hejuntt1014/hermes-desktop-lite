@@ -31,6 +31,7 @@ pub(super) enum SettingsPage {
     Layout,
     Connection,
     Shortcuts,
+    Pet,
 }
 
 impl SettingsPage {
@@ -42,6 +43,7 @@ impl SettingsPage {
             Self::Layout => tr("窗口与布局"),
             Self::Connection => tr("网关连接"),
             Self::Shortcuts => tr("键盘快捷键"),
+            Self::Pet => tr("桌面宠物"),
         }
     }
 
@@ -53,6 +55,7 @@ impl SettingsPage {
             Self::Layout => icons::SIDEBAR_LEFT,
             Self::Connection => icons::WORLD,
             Self::Shortcuts => icons::TERMINAL,
+            Self::Pet => icons::PET,
         }
     }
 }
@@ -125,6 +128,9 @@ impl Desktop {
             self.refresh_wallpaper_gallery(cx);
         } else {
             self.cancel_theme_edit(cx);
+        }
+        if page == SettingsPage::Pet {
+            self.pet_gallery_opened(cx);
         }
         self.settings_view.page = page;
         self.settings_view.focus.focus(window, cx);
@@ -244,6 +250,7 @@ impl Desktop {
                     SettingsPage::Appearance,
                     SettingsPage::Chat,
                     SettingsPage::Layout,
+                    SettingsPage::Pet,
                     SettingsPage::Connection,
                     SettingsPage::Shortcuts,
                 ]
@@ -283,6 +290,7 @@ impl Desktop {
             SettingsPage::Layout => self.layout_preferences(cx),
             SettingsPage::Connection => self.connection_preferences(cx),
             SettingsPage::Shortcuts => shortcuts(),
+            SettingsPage::Pet => self.pet_preferences(cx),
         };
         let heading = div()
             .h(px(43.))
@@ -665,7 +673,7 @@ pub(super) fn setting_row(
         .child(div().flex_none().child(control))
 }
 
-fn segments<T>(
+pub(super) fn segments<T>(
     id: &'static str,
     options: impl IntoIterator<Item = (T, &'static str)>,
     selected: T,

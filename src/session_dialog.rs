@@ -3,7 +3,6 @@ use crate::theme::{ink, rgba};
 use crate::i18n::text as tr;
 
 use gpui::{Context, Div, EntityInputHandler, FocusHandle, Stateful, Window, div, prelude::*, px};
-use gpui_component::{Sizable, input::Input};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -236,7 +235,7 @@ impl Desktop {
             .flex()
             .flex_col()
             .gap_3()
-            .child(Input::new(&self.rename).small().disabled(waiting))
+            .child(super::view::text_field(&self.rename).disabled(waiting))
             .children(dialog.error.clone().map(|error| {
                 div()
                     .text_size(px(11.))

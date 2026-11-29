@@ -167,16 +167,8 @@ extension _ChatModels on _ChatPageState {
     if (!canChangeModel || modelStatus != null) return false;
     final controls = modelControls;
     final link = linkRevision;
-    FocusManager.instance.primaryFocus?.unfocus();
-    final selected = await showModalBottomSheet<ModelPickerResult>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      backgroundColor: Theme.of(context).colorScheme.surface,
-      barrierColor: Colors.black.withValues(alpha: .26),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(30)),
-      ),
+    final selected = await showGlassSheet<ModelPickerResult>(
+      context,
       builder: (_) => ModelPicker(
         gateway: widget.gateway,
         profile: widget.profile,

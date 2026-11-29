@@ -9,7 +9,6 @@ use gpui::{
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
-    input::Input,
     popover::Popover,
 };
 use serde_json::{Value, json};
@@ -489,7 +488,7 @@ impl Desktop {
                         })
                     });
             form = form
-                .child(field(tr("远程 URL"), Input::new(&self.address)))
+                .child(field(tr("远程 URL"), super::view::text_field(&self.address)))
                 .child(
                     div()
                         .flex()
@@ -519,7 +518,7 @@ impl Desktop {
                         ),
                 )
                 .when(auth == RemoteAuth::Token, |form| {
-                    form.child(field(tr("访问令牌"), Input::new(&self.token)))
+                    form.child(field(tr("访问令牌"), super::view::text_field(&self.token)))
                         .child(note(tr("留空时沿用此 URL 已保存的令牌。")))
                 })
                 .when(auth == RemoteAuth::Password, |form| {

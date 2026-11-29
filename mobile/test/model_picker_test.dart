@@ -1,7 +1,25 @@
+import 'package:flutter/foundation.dart' show SynchronousFuture;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hermes_mobile/gateway.dart';
+import 'package:hermes_mobile/mobile_locale.dart';
 import 'package:hermes_mobile/model_picker.dart';
 import 'package:material_ui/material_ui.dart';
+
+/// App strings in Chinese, the language these labels are written in, while
+/// Material keeps its built-in English localizations.
+class _ChineseStrings extends LocalizationsDelegate<MobileStrings> {
+  const _ChineseStrings();
+
+  @override
+  bool isSupported(Locale locale) => true;
+
+  @override
+  Future<MobileStrings> load(Locale locale) =>
+      SynchronousFuture(const MobileStrings(Locale('zh')));
+
+  @override
+  bool shouldReload(_ChineseStrings old) => false;
+}
 
 class _CatalogGateway extends Gateway {
   _CatalogGateway() : super('http://127.0.0.1:9119', '');
@@ -49,6 +67,11 @@ void main() {
       ModelPickerResult? result;
       await tester.pumpWidget(
         MaterialApp(
+          builder: (context, child) => Localizations.override(
+            context: context,
+            delegates: const [_ChineseStrings()],
+            child: child,
+          ),
           home: Scaffold(
             body: Builder(
               builder: (context) => ModelControl(
@@ -86,7 +109,8 @@ void main() {
       expect(find.text('Ultrafast'), findsOneWidget);
       final slider = find.byType(Slider);
       expect(tester.widget<Slider>(slider).value, 2);
-      final track = tester.getRect(slider).deflate(19);
+      expect(find.text('应用'), findsNothing);
+      final track = tester.getRect(slider).deflate(20);
       await tester.tapAt(
         Offset(track.left + track.width * 4 / 7, track.center.dy),
       );

@@ -20,7 +20,10 @@ pub(super) struct WorkspaceScope {
 
 impl Desktop {
     pub(super) fn active_workspace_scope(&self) -> Option<WorkspaceScope> {
-        let session = self.selected.as_deref().unwrap_or_default();
+        self.workspace_scope_for(self.selected.as_deref().unwrap_or_default())
+    }
+
+    pub(super) fn workspace_scope_for(&self, session: &str) -> Option<WorkspaceScope> {
         let info = self.sessions.get(session);
         if !session.is_empty()
             && info.is_none_or(|session| session.cwd.is_empty() && !session.attached)

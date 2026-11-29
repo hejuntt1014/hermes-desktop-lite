@@ -26,7 +26,7 @@ use tokio::{
 use crate::{
     icons,
     media::{
-        ChatImage, ImageIdentity, ImageSource, is_image_file, load_image, load_local_image,
+        ChatImage, ImageIdentity, ImageSource, PreviewSize, is_image_file, load_image, load_local_image,
         save_image, save_local_image,
     },
 };
@@ -126,6 +126,7 @@ pub(super) struct MediaView {
     requests: Arc<Semaphore>,
     lightbox: Option<Lightbox>,
     downloading: Option<ImageKey>,
+    download_progress: Option<Option<f32>>,
     download_error: Option<(ImageKey, SharedString)>,
 }
 
@@ -137,6 +138,7 @@ impl Default for MediaView {
             requests: Arc::new(Semaphore::new(3)),
             lightbox: None,
             downloading: None,
+            download_progress: None,
             download_error: None,
         }
     }
@@ -250,6 +252,8 @@ impl<'a> TranscriptImages<'a> {
             };
             let group = gallery.clone();
             let name = image.name.clone();
+            #[cfg(windows)]
+            let name = format!("{name} · {}", tr("拖到其他应用"));
             let preview_open = entity.read(app).media.is_open();
             let (width, height) = preview
                 .as_ref()
@@ -282,7 +286,7 @@ impl<'a> TranscriptImages<'a> {
                         desktop.open_image(source.clone(), gallery, window, cx);
                     });
                 });
-            strip = strip.child(match preview {
+            let card = match preview {
                 Some(preview) => {
                     let weak = entity.downgrade();
                     let source = PreviewSource::Chat(key.clone(), image.clone());
@@ -342,7 +346,22 @@ impl<'a> TranscriptImages<'a> {
                             tr("正在加载图片…").into()
                         }),
                 ),
-            });
+            };
+            let media = &entity.read(app).media;
+            let saving = (media.downloading.as_ref() == Some(&ImageKey::Chat(key.clone())))
+                .then_some(media.download_progress).flatten();
+            use super::attachment_cache::{Source, Stage};
+            let source = Source::Image(image.clone());
+            let desktop = entity.read(app);
+            let cached = desktop.workspace_scope_for(self.session)
+                .and_then(|scope| desktop.cached_attachment(&scope, source.clone()));
+            let progress = saving.or_else(|| cached.as_ref().and_then(|status| match &*status.borrow() {
+                Stage::Preparing { percent, .. } => Some(*percent),
+                _ => None,
+            }));
+            #[cfg(windows)]
+            let card = super::chat_drag::attach(card, entity, source, app);
+            strip = strip.child(card.children(progress.map(|percent| super::view::download_edge(percent))));
         }
         Some(strip)
     }
@@ -360,7 +379,7 @@ impl Desktop {
             let source = path.clone();
             let job = self
                 .runtime
-                .spawn_blocking(move || load_local_image(&source, false));
+                .spawn_blocking(move || load_local_image(&source, PreviewSize::Draft));
             let source = path.clone();
             let task = cx.spawn(async move |view, cx| {
                 let result = job.await;
@@ -385,12 +404,20 @@ impl Desktop {
             return;
         }
         let requests = self.media.requests.clone();
+        let cached = self.workspace_scope_for(&key.session).and_then(|scope|
+            self.cached_attachment(&scope, super::attachment_cache::Source::Image(image.clone())));
         let fetch = self.runtime.spawn({
             let session = key.session.clone();
             let profile = key.profile.clone();
             async move {
                 let _slot = requests.acquire().await?;
-                load_image(gateway, session, profile, image, false).await
+                let size = PreviewSize::Transcript;
+                if let Some(status) = cached
+                    && let Some(file) = super::attachment_cache::ready_attachment(status, |_| {}).await
+                {
+                    return tokio::task::spawn_blocking(move || load_local_image(&file.path, size)).await?;
+                }
+                load_image(gateway, session, profile, image, size).await
             }
         });
         let stored_key = key.clone();
@@ -416,13 +443,11 @@ impl Desktop {
         }
     }
 
-    pub(super) fn collection_image(
+    pub(super) fn download_chat_image(
         &mut self,
         session: String,
         profile: String,
         image: ChatImage,
-        download: bool,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let source = PreviewSource::Chat(
@@ -433,11 +458,7 @@ impl Desktop {
             },
             image,
         );
-        if download {
-            self.download_image(source, cx)
-        } else {
-            self.open_image(source, None, window, cx)
-        }
+        self.download_image(source, cx)
     }
 
     fn open_image(
@@ -467,7 +488,7 @@ impl Desktop {
                 let image = image.clone();
                 let fetch = self.runtime.spawn(async move {
                     let _slot = requests.acquire().await?;
-                    load_image(gateway, session, profile, image, true).await
+                    load_image(gateway, session, profile, image, PreviewSize::Expanded).await
                 });
                 (preview, fetch)
             }
@@ -476,7 +497,7 @@ impl Desktop {
                 let path = path.clone();
                 let fetch = self
                     .runtime
-                    .spawn_blocking(move || load_local_image(&path, true));
+                    .spawn_blocking(move || load_local_image(&path, PreviewSize::Expanded));
                 (preview, fetch)
             }
         };
@@ -623,6 +644,11 @@ impl Desktop {
         let destination = cx.prompt_for_new_path(&directory, Some(&filename));
         let runtime = self.runtime.clone();
         let key = source.key();
+        let cached = match &source {
+            PreviewSource::Chat(key, image) => self.workspace_scope_for(&key.session)
+                .and_then(|scope| self.cached_attachment(&scope, super::attachment_cache::Source::Image(image.clone()))),
+            PreviewSource::Draft(_) => None,
+        };
         self.media.downloading = Some(key.clone());
         self.media.download_error = None;
         cx.spawn(async move |view, cx| {
@@ -630,17 +656,40 @@ impl Desktop {
                 let Some(path) = destination.await.context(tr("保存对话框已关闭"))?? else {
                     return Ok::<_, anyhow::Error>(());
                 };
-                runtime
-                    .spawn(async move {
-                        match source {
-                            PreviewSource::Chat(key, image) => {
-                                let gateway = gateway.context(tr("网关未连接"))?;
+                let (updates, mut progress) = tokio::sync::watch::channel(None);
+                let _ = view.update(cx, |desktop, cx| {
+                    desktop.media.download_progress = Some(None);
+                    cx.notify();
+                });
+                let save = runtime.spawn(async move {
+                    if let Some(status) = cached
+                        && let Some(file) = super::attachment_cache::ready_attachment(status, |percent| { updates.send_replace(percent); }).await
+                    {
+                        return super::attachment_cache::copy_attachment(&file.path, path).await;
+                    }
+                    match source {
+                        PreviewSource::Chat(key, image) => {
+                            let gateway = gateway.context(tr("网关未连接"))?;
+                            if let ImageSource::Gateway(remote) = &image.source {
+                                gateway.save_workspace_file_progress(remote, &key.session, &key.profile, path,
+                                    |bytes, total| crate::gateway::report_download_progress(&updates, bytes, total)).await
+                            } else {
                                 save_image(gateway, key.session, key.profile, image, path).await
                             }
-                            PreviewSource::Draft(local) => save_local_image(local, path).await,
                         }
-                    })
-                    .await?
+                        PreviewSource::Draft(local) => save_local_image(local, path).await,
+                    }
+                });
+                while progress.changed().await.is_ok() {
+                    let percent = *progress.borrow_and_update();
+                    let _ = view.update(cx, |desktop, cx| {
+                        if desktop.media.downloading.as_ref() == Some(&key) {
+                            desktop.media.download_progress = Some(percent);
+                            cx.notify();
+                        }
+                    });
+                }
+                save.await?
             }
             .await;
             let _ = view.update(cx, |desktop, cx| {
@@ -648,6 +697,7 @@ impl Desktop {
                     return;
                 }
                 desktop.media.downloading = None;
+                desktop.media.download_progress = None;
                 if let Err(error) = result {
                     let message: SharedString = crate::i18n::format_text!(
                         "保存图片失败 · {error}",

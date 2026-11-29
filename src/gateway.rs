@@ -14,12 +14,28 @@ use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{runtime::Handle, sync::mpsc, time};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
     tungstenite::{Error as WebSocketError, Message, client::IntoClientRequest},
 };
 use url::Url;
+
+pub(crate) fn download_percentage(bytes: u64, total: Option<u64>) -> Option<f32> {
+    total.filter(|n| *n > 0).map(|n| (bytes as f64 * 100. / n as f64).clamp(0., 100.).floor() as f32)
+}
+
+pub(crate) fn report_download_progress(
+    updates: &tokio::sync::watch::Sender<Option<f32>>, bytes: u64, total: Option<u64>,
+) {
+    let percent = download_percentage(bytes, total);
+    updates.send_if_modified(|old| {
+        if *old == percent { return false; }
+        *old = percent;
+        true
+    });
+}
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const SIDEBAR_HIDDEN_SOURCES: &str = "acp,cron,kanban,oneshot,subagent,tool";
@@ -130,6 +146,7 @@ pub struct Gateway {
     pub(crate) oauth: Arc<Mutex<Option<Tokens>>>,
     pub(crate) renew: Arc<Mutex<()>>,
     local: Option<Arc<LocalTickets>>,
+    pub(crate) attachment_cache_origin: [u8; 32],
     session_edits: Arc<Mutex<HashMap<(String, String), SessionEdits>>>,
 }
 
@@ -179,6 +196,18 @@ impl Gateway {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(TIMEOUT)
             .build()?;
+        let mut cache_origin = Sha256::new();
+        if local.is_some() {
+            cache_origin.update(b"local");
+        } else {
+            cache_origin.update(match auth {
+                RemoteAuth::Password => b"password\0".as_slice(),
+                RemoteAuth::Token => b"token\0".as_slice(),
+            });
+            cache_origin.update(url.as_str());
+            cache_origin.update([0]);
+            cache_origin.update(token.as_bytes());
+        }
         Ok(Self {
             url,
             token,
@@ -187,6 +216,7 @@ impl Gateway {
             oauth: Default::default(),
             renew: Default::default(),
             local,
+            attachment_cache_origin: cache_origin.finalize().into(),
             session_edits: Default::default(),
         })
     }
@@ -266,6 +296,7 @@ impl Gateway {
 
     async fn workspace_file_response(
         &self,
+        method: reqwest::Method,
         path: &str,
         session: &str,
         profile: &str,
@@ -282,13 +313,19 @@ impl Gateway {
         if !profile.is_empty() {
             query.push(("profile", profile));
         }
-        let request = client.get(self.endpoint("api/fs/download")).query(&query);
+        let request = client.request(method, self.endpoint("api/fs/download")).query(&query);
         self
             .authorize(request, Some(profile))
             .await?
             .send()
             .await
             .map_err(|error| error.without_url().into())
+    }
+
+    pub(crate) async fn workspace_file_size(&self, path: &str, session: &str, profile: &str) -> Option<u64> {
+        let response = self.workspace_file_response(reqwest::Method::HEAD, path, session, profile).await.ok()?;
+        (response.status() == StatusCode::OK).then_some(())?;
+        response.headers().get(reqwest::header::CONTENT_LENGTH)?.to_str().ok()?.parse().ok()
     }
 
     pub(crate) async fn save_workspace_file(
@@ -298,7 +335,14 @@ impl Gateway {
         profile: &str,
         destination: PathBuf,
     ) -> Result<()> {
-        let mut response = self.workspace_file_response(path, session, profile).await?;
+        self.save_workspace_file_progress(path, session, profile, destination, |_, _| {}).await
+    }
+
+    pub(crate) async fn save_workspace_file_progress(
+        &self, path: &str, session: &str, profile: &str, destination: PathBuf,
+        mut progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<()> {
+        let mut response = self.workspace_file_response(reqwest::Method::GET, path, session, profile).await?;
         if response.status() != StatusCode::OK {
             bail!(crate::i18n::format_text!(
                 "下载失败（HTTP {}）",
@@ -307,6 +351,7 @@ impl Gateway {
             ));
         }
         let total = response.content_length();
+        progress(0, total);
         let directory = destination
             .parent()
             .context(tr("没有可用的保存目录"))?
@@ -328,6 +373,7 @@ impl Gateway {
         {
             file.write_all(&chunk).await?;
             received += chunk.len() as u64;
+            progress(received, total);
         }
         if total.is_some_and(|size| received != size) {
             bail!(tr("下载不完整，请重试"));
@@ -352,7 +398,7 @@ impl Gateway {
         limit: usize,
         mut progress: impl FnMut(usize, Option<u64>),
     ) -> Result<Vec<u8>> {
-        let mut response = self.workspace_file_response(path, session, profile).await?;
+        let mut response = self.workspace_file_response(reqwest::Method::GET, path, session, profile).await?;
         if response.status() != StatusCode::OK {
             bail!(crate::i18n::format_text!(
                 "无法读取文件（HTTP {}）",
@@ -506,6 +552,72 @@ impl Gateway {
         }
         let payload: Payload = serde_json::from_slice(&bytes).context(tr("无效的图片响应"))?;
         Ok(payload.data_url.into())
+    }
+
+    /// A small text file on the gateway host; None when it doesn't exist.
+    pub(crate) async fn read_text(&self, path: &str, profile: &str) -> Result<Option<String>> {
+        let mut query = vec![("path", path.to_owned())];
+        if !profile.is_empty() {
+            query.push(("profile", profile.to_owned()));
+        }
+        let response = self.api_request(reqwest::Method::GET, "api/fs/read-data-url", &query, None).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            bail!("HTTP {}", response.status().as_u16());
+        }
+        #[derive(serde::Deserialize)]
+        struct Payload {
+            #[serde(rename = "dataUrl")]
+            data_url: String,
+        }
+        let payload: Payload = response.json().await.map_err(|error| error.without_url())?;
+        let bytes = crate::pet::data_uri_bytes(&payload.data_url).context("bad data URL")?;
+        Ok(Some(String::from_utf8(bytes).context("not UTF-8 text")?))
+    }
+
+    /// Create or replace a small text file on the gateway host (its folder
+    /// must exist).
+    pub(crate) async fn write_text(&self, path: &str, content: &str, profile: &str) -> Result<()> {
+        let mut query = Vec::new();
+        if !profile.is_empty() {
+            query.push(("profile", profile.to_owned()));
+        }
+        let response = self
+            .api_request(reqwest::Method::POST, "api/fs/write-text", &query, Some(json!({"path": path, "content": content})))
+            .await?;
+        if !response.status().is_success() {
+            bail!("HTTP {}", response.status().as_u16());
+        }
+        Ok(())
+    }
+
+    /// Create or replace a file on the gateway host, making its folders.
+    pub(crate) async fn write_file(&self, path: &str, bytes: &[u8], profile: &str) -> Result<()> {
+        let boundary = format!("hermes-lite-{}", uuid::Uuid::new_v4());
+        let mut body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\n{path}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"upload\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let mut query = Vec::new();
+        if !profile.is_empty() {
+            query.push(("profile", profile.to_owned()));
+        }
+        let response = self
+            .api_request_builder(reqwest::Method::POST, "api/files/upload-stream", &query, None)
+            .await?
+            .timeout(std::time::Duration::from_secs(300))
+            .header(reqwest::header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| error.without_url())?;
+        let result = Self::api_response(response).await?;
+        anyhow::ensure!(result["ok"] == true, "upload not confirmed");
+        Ok(())
     }
 
     pub async fn patch_session(&self, id: &str, profile: &str, payload: Value) -> Result<Value> {
@@ -1190,7 +1302,12 @@ impl Gateway {
                         time::timeout(TIMEOUT, writer.send(Message::Text(frame.to_string().into()))).await??;
                     }
                     if let Some(id) = frame["id"].as_u64().filter(|_| frame["method"].is_string()) {
-                        let seconds = if matches!(frame["method"].as_str(), Some("approval.respond" | "clarify.respond")) { 300 } else { 120 };
+                        let seconds = match frame["method"].as_str() {
+                            Some("approval.respond" | "clarify.respond") => 300,
+                            // Image generation fans out many model calls; progress events keep the UI live.
+                            Some("pet.generate" | "pet.hatch") => 900,
+                            _ => 120,
+                        };
                         deadlines.insert(id, time::Instant::now() + Duration::from_secs(seconds));
                     }
                 }

@@ -9,7 +9,7 @@ use gpui::{
 use gpui_component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
-    input::{InputEvent, Textarea, TextareaState},
+    input::{InputEvent, TextareaState},
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -195,6 +195,7 @@ impl Desktop {
         }
         if self.selected.as_deref() == Some(key) {
             self.restore_draft(window, cx);
+            self.follow_latest(cx);
         }
         cx.notify();
     }
@@ -627,8 +628,7 @@ impl Desktop {
                                 .child(tr("编辑排队消息")),
                         )
                         .child(
-                            Textarea::new(&editor.input)
-                                .small()
+                            super::view::text_area(&editor.input)
                                 .disabled(editor.replacement.is_some()),
                         )
                         .when(!editor.attachments.is_empty(), |panel| {
