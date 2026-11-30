@@ -169,6 +169,18 @@ fn drawing_key(look: &str, name: &str, at: i64) -> String {
     format!("{}@{at}", move_key(look, name))
 }
 
+/// When a guided move started carrying its guide line (unix seconds);
+/// None for moves without one.
+fn guide_since(name: &str) -> Option<i64> {
+    match name {
+        "sit" => Some(1_795_966_000),
+        "push" | "climb" | "hang" => Some(1_795_970_600),
+        "peek" => Some(1_795_977_500),
+        "pull" => Some(0),
+        _ => None,
+    }
+}
+
 fn moves_dir(slug: &str) -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("HermesDesktopLite").join("pet-moves").join(slug))
 }
@@ -227,6 +239,10 @@ impl Desktop {
         if self.pet.brain.pump.is_some() {
             return;
         }
+        if self.settings.display.pet.souls.get(&self.pet_slug()).is_some_and(|soul| soul.brain_born) {
+            self.pet_want_all_poses();
+        }
+        self.pet_queue_all_looks();
         self.pet.brain.pump = Some(cx.spawn_in(window, async move |view, cx| {
             loop {
                 cx.background_executor().timer(PUMP).await;
@@ -482,6 +498,16 @@ impl Desktop {
         self.pet.brain.persona_dirty = false;
         self.persist(cx);
         self.pet_brain_send(key, text, files, cx);
+        // A new pet learns all her desktop moves straight away, one per turn,
+        // instead of meeting each one the first time a game needs it.
+        self.pet_want_all_poses();
+    }
+
+    /// Queue every desktop move she doesn't know yet.
+    fn pet_want_all_poses(&mut self) {
+        for (name, ..) in crate::pet_life::POSES {
+            self.pet_want_pose(name);
+        }
     }
 
     /// A level the brain hasn't heard about yet: tell it, and invite an
@@ -1211,13 +1237,7 @@ impl Desktop {
     /// A move drawn before it carried its guide line (sitting, pushing,
     /// peeking, climbing, hanging) can't line up with a window edge: learn it once more.
     pub(super) fn pet_want_reseat(&mut self, name: &str) {
-        // When each pose started carrying its guide line.
-        let since: i64 = match name {
-            "sit" => 1_795_966_000,
-            "push" | "climb" | "hang" => 1_795_970_600,
-            "peek" => 1_795_977_500,
-            _ => return,
-        };
+        let Some(since) = guide_since(name) else { return };
         let prefs = &self.settings.display.pet.brain;
         if !prefs.enabled || !prefs.evolve {
             return;
@@ -1284,6 +1304,41 @@ impl Desktop {
         self.pet.brain.poses.push_back(Wanted::Redraw { action, look: look.to_owned() });
     }
 
+    /// Every look of this pet should know every move she knows, drawn with
+    /// its guide line where the move has one: queue what's missing or was
+    /// drawn before guide lines existed, for each look (worn or not). Each
+    /// is redrawn from her newest drawing of that move.
+    pub(super) fn pet_queue_all_looks(&mut self) {
+        let slug = self.pet_slug();
+        let Some(soul) = self.settings.display.pet.souls.get(&slug) else { return };
+        let mut looks = vec![slug.clone()];
+        looks.extend(soul.outfits.iter().map(|outfit| outfit.slug.clone()));
+        let learned = soul.learned.clone();
+        let mut newest: BTreeMap<String, LearnedAction> = BTreeMap::new();
+        for action in &learned {
+            if newest.get(&action.name).is_none_or(|known| known.learned_at < action.learned_at) {
+                newest.insert(action.name.clone(), action.clone());
+            }
+        }
+        for look in looks {
+            for (name, template) in &newest {
+                let mine = learned
+                    .iter()
+                    .filter(|action| action.name == *name && self.pet_move_look(action) == look)
+                    .map(|action| action.learned_at)
+                    .max();
+                let stale = match (mine, guide_since(name)) {
+                    (None, _) => true,
+                    (Some(at), Some(since)) => at < since,
+                    (Some(_), None) => false,
+                };
+                if stale {
+                    self.pet_want_redraw(template.clone(), &look);
+                }
+            }
+        }
+    }
+
     fn pet_brain_redraw(&mut self, actions: &[LearnedAction], look: &str, cx: &mut Context<Self>) -> bool {
         let soul = self.pet_slug();
         if actions.is_empty() {
@@ -1297,21 +1352,26 @@ impl Desktop {
             .iter()
             .map(|action| {
                 let (name, label, frames, image) = (&action.name, &action.label, action.frames, &action.image);
+                // Moves placed by a guide line must carry it, drawn exactly as specified.
+                let guide = guide_since(name)
+                    .and(crate::pet_life::pose(name))
+                    .map(|pose| if is_english() { format!(" Guide line required: {}.", pose.3) } else { format!(" 必须画辅助线：{}。", pose.3) })
+                    .unwrap_or_default();
                 if is_english() {
-                    format!("- \"{label}\": name `{name}`, {frames} frames, old drawing {image}, save as pets/{look}/actions/{name}.png")
+                    format!("- \"{label}\": name `{name}`, {frames} frames, old drawing {image}, save as pets/{look}/actions/{name}.png.{guide}")
                 } else {
-                    format!("- 「{label}」：name `{name}`，{frames} 帧，旧版动作图 {image}，存成 pets/{look}/actions/{name}.png")
+                    format!("- 「{label}」：name `{name}`，{frames} 帧，旧版动作图 {image}，存成 pets/{look}/actions/{name}.png。{guide}")
                 }
             })
             .collect::<Vec<_>>()
             .join("\n");
         let text = if is_english() {
             format!(
-                "Your owner put you in another look (slug `{look}`). Redraw these moves you already know for this look, each with the same motion as its old drawing but the body as you look now (reference: the first cell of $HERMES_HOME/pets/{look}/spritesheet.webp; crop it once and reuse it):\n{list}\nUse the pet-evolution skill for each; you may run the image generations in parallel. When done, put every finished move in one <pet> block as a list: \"learned\": [{{...}}, {{...}}], each with \"look\": \"{look}\" and its \"learned_at\", after recording each in $HERMES_HOME/pets/{soul}/lite-shared.json (skill step 5); leave out any that failed. This doesn't count against any limit and needs no announcement."
+                "Your look `{look}` needs these moves you already know (missing, or drawn before they had guide lines). Redraw them for this look, each with the same motion as its old drawing but the body as you look now (reference: the first cell of $HERMES_HOME/pets/{look}/spritesheet.webp; crop it once and reuse it):\n{list}\nUse the pet-evolution skill for each; you may run the image generations in parallel. When done, put every finished move in one <pet> block as a list: \"learned\": [{{...}}, {{...}}], each with \"look\": \"{look}\" and its \"learned_at\", after recording each in $HERMES_HOME/pets/{soul}/lite-shared.json (skill step 5); leave out any that failed. This doesn't count against any limit and needs no announcement."
             )
         } else {
             format!(
-                "主人给你换了造型（slug `{look}`）。请为这套造型重画下面这些你已经会的动作，每个动作和旧版一样，身体照你现在的样子画（参考 $HERMES_HOME/pets/{look}/spritesheet.webp 的第一格，裁一次参考图就能反复用）：\n{list}\n每个都按 pet-evolution 技能做，生图可以并行。全部做完后在一个 <pet> 块里用列表报告：\"learned\": [{{...}}, {{...}}]，每项都带上 \"look\": \"{look}\" 和它的 \"learned_at\"，并且每个都按技能第 5 步记到 $HERMES_HOME/pets/{soul}/lite-shared.json；没画成的就不要写进去。这次不占次数上限，也不用跟主人说。"
+                "你的造型 `{look}` 还缺下面这些你已经会的动作（或者是在有辅助线之前画的）。请为这套造型重画，每个动作和旧版一样，身体照你现在的样子画（参考 $HERMES_HOME/pets/{look}/spritesheet.webp 的第一格，裁一次参考图就能反复用）：\n{list}\n每个都按 pet-evolution 技能做，生图可以并行。全部做完后在一个 <pet> 块里用列表报告：\"learned\": [{{...}}, {{...}}]，每项都带上 \"look\": \"{look}\" 和它的 \"learned_at\"，并且每个都按技能第 5 步记到 $HERMES_HOME/pets/{soul}/lite-shared.json；没画成的就不要写进去。这次不占次数上限，也不用跟主人说。"
             )
         };
         self.pet_brain_send(&key, text, Vec::new(), cx);

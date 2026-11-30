@@ -73,6 +73,11 @@ Lite ships with a desktop pet, Xiaoke (小可酱). She is more than an animated 
   </tr>
 </table>
 
+<p align="center">
+  <img src="docs/screenshots/pet-games.jpg" alt="Playing gomoku with Xiaoke in a speech-bubble window above her head" width="100%">
+  <br><sub>Mini games open in a speech bubble above her, and she chats while you play</sub>
+</p>
+
 - **Ready out of the box**: her look and the moves she knows are built into Lite. On a gateway that doesn't have her yet, the Desktop pet settings page offers to install her in one click; from then on she is an ordinary pet on that gateway, visible to other devices and clients
 - **Raising her**: fullness, mood, energy and affection change over time; she reacts to pats, pokes and treats. Finished tasks and playtime drop fish, rice balls, milk, cake and candy
 - **Brain**: her brain is a Hermes conversation on your gateway. The client sends it short reports of what she noticed (tasks finishing or failing, questions waiting for you, the app you're in, you leaving and coming back, optional screenshots) and the brain decides what to say and do. Double-click her to ask a question; drop files on her to have them summarised, translated or reviewed
