@@ -68,6 +68,11 @@ fn card(title: &'static str, note: Option<SharedString>) -> Div {
 
 /// One row inside a card: title, optional description, control on the right.
 fn row(title: &'static str, description: Option<&'static str>, control: impl IntoElement, divider: bool) -> Div {
+    row_with(title, description.map(SharedString::from), control, divider)
+}
+
+/// A row whose description is worked out at run time.
+fn row_with(title: &'static str, description: Option<SharedString>, control: impl IntoElement, divider: bool) -> Div {
     div()
         .min_h(px(52.))
         .py_2()
@@ -445,6 +450,23 @@ impl Desktop {
                 true,
             ));
         }
+        let hd_note: SharedString = match (&self.pet.hd.working, &self.pet.hd.failed) {
+            _ if !prefs.hd => tr("用本机的小模型把宠物重画得更清楚。喜欢原来像素风的可以关掉。").into(),
+            (Some(_), _) => tr("正在高清化，大约一分钟，期间先显示原图……").into(),
+            (None, Some((_, error))) => format!("{}{error}", tr("这只宠物没能高清化：")).into(),
+            _ => tr("用本机的小模型把宠物重画得更清楚，每只宠物只处理一次。喜欢原来像素风的可以关掉。").into(),
+        };
+        look = look.child(row_with(
+            tr("高清显示"),
+            Some(hd_note),
+            Switch::new("pet-hd").small().checked(prefs.hd).on_click(cx.listener(|this, checked: &bool, window, cx| {
+                this.settings.display.pet.hd = *checked;
+                this.persist(cx);
+                this.pet_decode(window, cx);
+                cx.notify();
+            })),
+            true,
+        ));
         cards.push(look.into_any_element());
         cards.push(
             card(tr("行为"), None)

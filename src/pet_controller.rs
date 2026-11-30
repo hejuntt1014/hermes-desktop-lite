@@ -116,6 +116,8 @@ struct Mark {
 struct ArtKey {
     revision: String,
     device_scale: u32,
+    /// Drawn from the redrawn (高清) sheet.
+    sharp: bool,
     /// Each move by name and the drawing it holds: a redrawn move with the
     /// same name is new bytes, so the sheet is rebuilt.
     moves: Vec<(String, usize)>,
@@ -134,6 +136,7 @@ pub(super) struct PetRuntime {
     meta_pending: bool,
     info_pending: bool,
     mine_checked: Option<Instant>,
+    pub hd: Sharpened,
     pub signals: Signals,
     beat: Option<(Beat, Instant)>,
     marks: HashMap<String, Mark>,
@@ -168,6 +171,17 @@ pub(super) struct PetRuntime {
     pub games: super::pet_game_view::Games,
     /// A clarify being answered step by step on the pet's card.
     pub ask: Option<super::pet_question::AskDraft>,
+}
+
+/// The 高清 copy of the sheet on screen, redrawn in the background.
+#[derive(Default)]
+pub(super) struct Sharpened {
+    /// `slug@revision` of the sheet and its redrawn copy, once ready.
+    ready: Option<(String, Arc<Vec<u8>>)>,
+    /// The sheet being redrawn now.
+    pub working: Option<String>,
+    /// A sheet that could not be redrawn, and why (tried again next launch).
+    pub failed: Option<(String, String)>,
 }
 
 #[derive(Default)]
@@ -536,6 +550,44 @@ impl Desktop {
         self.pet_decode(window, cx);
     }
 
+    /// The redrawn sheet when 高清 is on and it's ready. Otherwise it is
+    /// redrawn in the background (or read from the disk cache) while the
+    /// original shows, and the art is rebuilt once it's done.
+    fn pet_sharp_sheet(&mut self, sheet: &Arc<Vec<u8>>, window: &mut Window, cx: &mut Context<Self>) -> Option<Arc<Vec<u8>>> {
+        if !self.settings.display.pet.hd {
+            return None;
+        }
+        let key = format!("{}@{}", self.pet.meta.slug, self.pet.meta.revision);
+        let hd = &mut self.pet.hd;
+        if let Some((ready, bytes)) = &hd.ready
+            && *ready == key
+        {
+            return Some(bytes.clone());
+        }
+        if hd.working.is_some() || hd.failed.as_ref().is_some_and(|(failed, _)| *failed == key) {
+            return None;
+        }
+        let dir = crate::settings::Settings::config_dir().ok()?.join("pet-hd");
+        hd.working = Some(key.clone());
+        let (sheet, frame) = (sheet.clone(), (self.pet.layout.frame_w, self.pet.layout.frame_h));
+        let job = self.runtime.spawn_blocking(move || crate::pet_hd::sharpen(&dir, &sheet, frame));
+        cx.spawn_in(window, async move |view, cx| {
+            let result = job.await.map_err(anyhow::Error::from).and_then(|result| result);
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.pet.hd.working = None;
+                match result {
+                    Ok(bytes) => this.pet.hd.ready = Some((key, Arc::new(bytes))),
+                    Err(error) => this.pet.hd.failed = Some((key, format!("{error:#}"))),
+                }
+                // Shows it, or starts on the sheet that came up meanwhile.
+                this.pet_decode(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        None
+    }
+
     /// Device scale the art should be resampled for (pet scale × display DPI).
     fn pet_device_scale(&self, window: &Window) -> u32 {
         (self.pet.meta.scale * window.scale_factor() * 1000.).round() as u32
@@ -546,7 +598,9 @@ impl Desktop {
             return;
         };
         let moves = self.pet_move_strips();
+        let sharp = self.pet_sharp_sheet(&sheet, window, cx);
         let key = ArtKey {
+            sharp: sharp.is_some(),
             revision: self.pet.meta.revision.clone(),
             device_scale: self.pet_device_scale(window),
             moves: moves.iter().map(|(name, bytes, _)| (name.clone(), Arc::as_ptr(bytes) as usize)).collect(),
@@ -554,7 +608,10 @@ impl Desktop {
         if self.pet.art_key.as_ref() == Some(&key) && self.pet.art.is_some() {
             return;
         }
-        let layout = self.pet.layout.clone();
+        let (sheet, layout) = match sharp {
+            Some(sharp) => (sharp, self.pet.layout.scaled(crate::pet_hd::FACTOR)),
+            None => (sheet, self.pet.layout.clone()),
+        };
         // The frame's on-screen box in device pixels, rounded the way the
         // box itself is, so the texture maps onto it one to one.
         let (w, h) = self.pet.size();

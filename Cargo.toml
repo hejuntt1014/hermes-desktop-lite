@@ -52,6 +52,10 @@ x11rb = "0.13"
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["wayland", "x11"] }
 
 [target.'cfg(windows)'.dependencies]
+# Pet 高清 (src/pet_hd.rs): Microsoft's ONNX Runtime DLL, embedded by build.rs
+# and loaded at run time (it uses the dynamic C runtime, Lite the static one).
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-17"] }
+miniz_oxide = "0.8"
 libwebrtc = "=0.3.55"
 jsonc-parser = { version = "0.34", features = ["serde"] }
 windows = { version = "0.61.3", features = ["Data_Xml_Dom", "UI_Notifications", "Foundation", "Media_Control", "Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
@@ -73,7 +77,12 @@ windows-sys = { version = "0.61", features = [
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0.12"
+miniz_oxide = "0.8"
+sha2 = "0.11"
+ureq = "3"
 
 [target.'cfg(not(windows))'.dependencies]
+# Pet 高清 (src/pet_hd.rs): ONNX Runtime linked statically, CPU only.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "api-17"] }
 sonora = "0.3"
 webrtc = "0.14"

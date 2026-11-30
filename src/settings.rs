@@ -118,6 +118,9 @@ pub struct PetPreferences {
     pub placement: PetPlacement,
     pub roam: bool,
     pub bubbles: bool,
+    /// Draw the pet from a sheet redrawn at twice the size by the local
+    /// super-resolution model (off: the original, for pixel-art fans).
+    pub hd: bool,
     /// Pet's top-left as a fraction of the conversation pane.
     pub window_spot: Option<[f32; 2]>,
     /// Pet window's top-left in screen coordinates.
@@ -182,6 +185,7 @@ impl Default for PetPreferences {
             placement: PetPlacement::Window,
             roam: true,
             bubbles: true,
+            hd: true,
             window_spot: None,
             desktop_spot: None,
             souls: Default::default(),

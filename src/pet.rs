@@ -14,6 +14,11 @@ use image::{Frame, imageops::FilterType};
 use serde_json::Value;
 
 pub const FRAME_W: u32 = 192;
+/// Largest texture side the GPU backends take (wgpu's default on Linux).
+#[cfg(target_os = "linux")]
+const MAX_TEXTURE: u32 = 8192;
+#[cfg(not(target_os = "linux"))]
+const MAX_TEXTURE: u32 = 16384;
 pub const FRAME_H: u32 = 208;
 pub const LOOP_MS: u32 = 1100;
 pub const DEFAULT_SCALE: f32 = 0.33;
@@ -220,6 +225,11 @@ impl SheetLayout {
         }
     }
 
+    /// The same sheet with every cell `factor` times larger (a redrawn copy).
+    pub fn scaled(&self, factor: u32) -> Self {
+        Self { frame_w: self.frame_w * factor, frame_h: self.frame_h * factor, ..self.clone() }
+    }
+
     pub fn row_index(&self, name: &str) -> Option<usize> {
         self.rows.iter().position(|row| row == name)
     }
@@ -415,81 +425,81 @@ impl PetArt {
     /// Decode the sheet with learned moves appended as extra rows below it.
     /// `moves` are `(name, strip image bytes, expected frames)`; returns each
     /// move that could be fitted as `(name, row, frames)`. `cell` is one
-    /// frame's size on screen in device pixels: the sheet is resampled to it
-    /// (never past the source), so a frame draws pixel for pixel.
+    /// frame's size on screen in device pixels: everything is resampled to it
+    /// (never past the sheet's own cell), so a frame draws pixel for pixel.
     pub fn decode_with_moves(
         bytes: &[u8],
         layout: &SheetLayout,
         cell: (u32, u32),
         moves: &[(String, Arc<Vec<u8>>, u32)],
     ) -> Result<(Self, Vec<(String, usize, u32)>)> {
+        use image::imageops;
+
         let format = image::guess_format(bytes).context("unknown spritesheet format")?;
-        let mut sheet = crate::media::decode_raster(bytes, format)?;
-        let mut cols = (sheet.width() / layout.frame_w).max(1);
-        let mut rows = (sheet.height() / layout.frame_h).max(1);
-        let mut fitted = Vec::new();
-        let mut guides = std::collections::HashMap::new();
-        if !moves.is_empty() {
-            let base = sheet.crop_imm(0, 0, cols * layout.frame_w, rows * layout.frame_h).into_rgba8();
-            let idle = layout.state_row(PetState::Idle) as u32;
-            let idle_cell = image::imageops::crop_imm(&base, 0, idle * layout.frame_h, layout.frame_w, layout.frame_h).to_image();
-            let footing = crate::pet_moves::footing(&idle_cell, layout.frame_w, layout.frame_h);
-            let strips: Vec<(String, image::RgbaImage)> = moves
-                .iter()
-                .filter_map(|(name, bytes, frames)| {
-                    crate::pet_moves::fit_strip(bytes, layout.frame_w, layout.frame_h, *frames, footing)
-                        .ok()
-                        .map(|(strip, guide)| {
-                            guides.insert(name.clone(), guide);
-                            (name.clone(), strip)
-                        })
-                })
-                .collect();
-            if !strips.is_empty() {
-                // Every move also gets a mirrored row ("name~") so it can face
-                // either way: each cell flips on its own, frames keep order.
-                let strips: Vec<(String, image::RgbaImage)> = strips
-                    .into_iter()
-                    .flat_map(|(name, strip)| {
-                        let mut mirrored = strip.clone();
-                        for cell in 0..strip.width() / layout.frame_w {
-                            let flipped = image::imageops::flip_horizontal(
-                                &image::imageops::crop_imm(&strip, cell * layout.frame_w, 0, layout.frame_w, layout.frame_h).to_image(),
-                            );
-                            image::imageops::replace(&mut mirrored, &flipped, i64::from(cell * layout.frame_w), 0);
-                        }
-                        [(name.clone(), strip), (format!("{name}~"), mirrored)]
-                    })
-                    .collect();
-                let width = strips.iter().map(|(_, strip)| strip.width()).fold(base.width(), u32::max);
-                let mut combined = image::RgbaImage::new(width, base.height() + strips.len() as u32 * layout.frame_h);
-                image::imageops::overlay(&mut combined, &base, 0, 0);
-                for (index, (name, strip)) in strips.into_iter().enumerate() {
-                    let row = rows as usize + index;
-                    image::imageops::overlay(&mut combined, &strip, 0, i64::from(row as u32 * layout.frame_h));
-                    fitted.push((name, row, strip.width() / layout.frame_w));
-                }
-                cols = width / layout.frame_w;
-                rows += fitted.len() as u32;
-                sheet = image::DynamicImage::ImageRgba8(combined);
-            }
-        }
-        // Never upsample past the source: the GPU scales up cleanly enough.
-        let (cell_w, cell_h) = if cell.0 >= layout.frame_w || cell.1 >= layout.frame_h {
-            (layout.frame_w, layout.frame_h)
+        let sheet = crate::media::decode_raster(bytes, format)?.into_rgba8();
+        let (frame_w, frame_h) = (layout.frame_w, layout.frame_h);
+        let base_cols = (sheet.width() / frame_w).max(1);
+        let base_rows = (sheet.height() / frame_h).max(1);
+        // Never upsample past the sheet (the GPU scales up cleanly enough),
+        // and keep the whole texture, a mirrored row per move included,
+        // within what the GPU takes.
+        let (mut cell_w, mut cell_h) = if cell.0 >= frame_w || cell.1 >= frame_h {
+            (frame_w, frame_h)
         } else {
             (cell.0.max(1), cell.1.max(1))
         };
-        let cropped = sheet.crop_imm(0, 0, cols * layout.frame_w, rows * layout.frame_h);
-        let mut pixels = if cell_w == layout.frame_w && cell_h == layout.frame_h {
-            cropped.into_rgba8()
+        let most_cols = if moves.is_empty() { base_cols } else { base_cols.max(crate::pet_moves::MAX_FRAMES as u32) };
+        let most_rows = base_rows + 2 * moves.len() as u32;
+        let fit = (MAX_TEXTURE as f32 / (most_rows * cell_h) as f32).min(MAX_TEXTURE as f32 / (most_cols * cell_w) as f32);
+        if fit < 1. {
+            cell_w = ((cell_w as f32 * fit) as u32).max(1);
+            cell_h = ((cell_h as f32 * fit) as u32).max(1);
+        }
+        let base = imageops::crop_imm(&sheet, 0, 0, base_cols * frame_w, base_rows * frame_h).to_image();
+        let base = if (cell_w, cell_h) == (frame_w, frame_h) {
+            base
         } else {
-            cropped
-                .resize_exact(cols * cell_w, rows * cell_h, FilterType::CatmullRom)
-                .into_rgba8()
+            imageops::resize(&base, base_cols * cell_w, base_rows * cell_h, FilterType::CatmullRom)
         };
+        let mut fitted = Vec::new();
+        let mut guides = std::collections::HashMap::new();
+        // Moves are cut from their own (large) drawings straight to the cell,
+        // standing like her idle pose does at that size.
+        let idle = layout.state_row(PetState::Idle) as u32;
+        let footing = {
+            let idle_cell = imageops::crop_imm(&sheet, 0, idle * frame_h, frame_w, frame_h).to_image();
+            let (height, foot) = crate::pet_moves::footing(&idle_cell, frame_w, frame_h);
+            let size = |value: u32| (value as f32 * cell_h as f32 / frame_h as f32).round() as u32;
+            (size(height), size(foot))
+        };
+        let strips: Vec<(String, image::RgbaImage)> = moves
+            .iter()
+            .filter_map(|(name, bytes, frames)| {
+                let (strip, guide) = crate::pet_moves::fit_strip(bytes, cell_w, cell_h, *frames, footing).ok()?;
+                guides.insert(name.clone(), guide);
+                // Every move also gets a mirrored row ("name~") so it can face
+                // either way: each cell flips on its own, frames keep order.
+                let mut mirrored = strip.clone();
+                for index in 0..strip.width() / cell_w {
+                    let flipped = imageops::flip_horizontal(&imageops::crop_imm(&strip, index * cell_w, 0, cell_w, cell_h).to_image());
+                    imageops::replace(&mut mirrored, &flipped, i64::from(index * cell_w), 0);
+                }
+                Some([(name.clone(), strip), (format!("{name}~"), mirrored)])
+            })
+            .flatten()
+            .collect();
+        let width = strips.iter().map(|(_, strip)| strip.width()).fold(base.width(), u32::max);
+        let mut pixels = image::RgbaImage::new(width, base.height() + strips.len() as u32 * cell_h);
+        imageops::replace(&mut pixels, &base, 0, 0);
+        for (index, (name, strip)) in strips.into_iter().enumerate() {
+            let row = base_rows as usize + index;
+            imageops::replace(&mut pixels, &strip, 0, i64::from(row as u32 * cell_h));
+            fitted.push((name, row, strip.width() / cell_w));
+        }
+        let cols = width / cell_w;
+        let rows = base_rows + fitted.len() as u32;
         let alpha: Vec<u8> = pixels.pixels().map(|pixel| pixel.0[3]).collect();
-        let idle = layout.state_row(PetState::Idle);
+        let idle = idle as usize;
         let (foot_gap, body_half) = body_metrics(&alpha, (cols * cell_w) as usize, cell_w, cell_h, idle as u32);
         let blink = blink_frame(
             &pixels,

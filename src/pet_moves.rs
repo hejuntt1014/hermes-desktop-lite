@@ -8,7 +8,7 @@ use image::{Rgba, RgbaImage, imageops};
 
 /// Pixels with less alpha than this count as background.
 const SOLID: u8 = 40;
-const MAX_FRAMES: usize = 12;
+pub const MAX_FRAMES: usize = 12;
 
 /// Opaque bounds `(left, top, right, bottom)` (exclusive) of a region.
 fn bounds(image: &RgbaImage, x0: u32, x1: u32) -> Option<(u32, u32, u32, u32)> {
