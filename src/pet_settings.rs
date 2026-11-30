@@ -598,7 +598,7 @@ impl Desktop {
         learned.retain(|action| seen.insert(action.name.clone()));
         let mut moves = card(
             tr("学会的动作"),
-            Some(if learned.is_empty() { tr("它会在好感升级时自己学新动作").into() } else { tr("点一下让它做给你看").into() }),
+            Some(if learned.is_empty() { tr("它会在好感升级时自己学新动作").into() } else { tr("点一下让它做给你看，画得不对就右键让它重画").into() }),
         );
         let mut chips = div().py_3().flex().flex_wrap().gap_2();
         for (index, (key, zh, en)) in [
@@ -622,10 +622,19 @@ impl Desktop {
         for (index, action) in learned.iter().enumerate() {
             let (name, label) = (action.name.clone(), action.label.clone());
             let ready = self.pet.move_rows.contains_key(&name);
-            let chip = if ready {
+            let chip = if self.pet_move_pending(&name) {
+                pending_chip(("pet-move", index), label).into_any_element()
+            } else if ready {
+                let redo = name.clone();
                 chip(("pet-move", index), format!("✨ {label}"), true)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.pet_perform(&name, &label, cx);
+                        cx.notify();
+                    }))
+                    // Right-click: this look's drawing came out wrong, draw it again.
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, _, _, cx| {
+                        this.pet_redraw_now(&redo, cx);
+                        this.pet_repaint(cx);
                         cx.notify();
                     }))
                     .into_any_element()

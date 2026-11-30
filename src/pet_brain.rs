@@ -1339,6 +1339,32 @@ impl Desktop {
         }
     }
 
+    /// The owner asks for one move to be drawn again for the look on screen
+    /// (Settings → right-click a move). The template is that move as drawn
+    /// for another look when there is one, since this look's came out wrong.
+    pub(super) fn pet_redraw_now(&mut self, name: &str, cx: &mut Context<Self>) {
+        let look = self.pet_look();
+        let learned = self.settings.display.pet.souls.get(&self.pet_slug()).map(|soul| soul.learned.clone()).unwrap_or_default();
+        let newest = |others: bool| {
+            learned
+                .iter()
+                .filter(|action| action.name == name && (self.pet_move_look(action) != look) == others)
+                .max_by_key(|action| action.learned_at)
+                .cloned()
+        };
+        let Some(template) = newest(true).or_else(|| newest(false)) else { return };
+        let label = template.label.clone();
+        let started = self.pet_brain_redraw(std::slice::from_ref(&template), &look, cx);
+        if !started {
+            self.pet.brain.poses.push_front(Wanted::Redraw { action: template, look });
+        }
+        self.pet_say(
+            if is_english() { format!("OK, I'll redraw “{label}”~") } else { format!("好，我重画「{label}」～") },
+            None,
+            BubbleKind::Info,
+        );
+    }
+
     fn pet_brain_redraw(&mut self, actions: &[LearnedAction], look: &str, cx: &mut Context<Self>) -> bool {
         let soul = self.pet_slug();
         if actions.is_empty() {
@@ -1355,7 +1381,13 @@ impl Desktop {
                 // Moves placed by a guide line must carry it, drawn exactly as specified.
                 let guide = guide_since(name)
                     .and(crate::pet_life::pose(name))
-                    .map(|pose| if is_english() { format!(" Guide line required: {}.", pose.3) } else { format!(" 必须画辅助线：{}。", pose.3) })
+                    .map(|pose| {
+                        if is_english() {
+                            format!(" Guide line required: {}. Where the old drawing doesn't match this description, follow the description.", pose.3)
+                        } else {
+                            format!(" 必须画辅助线：{}。旧版和这段描述不一致的地方，以描述为准。", pose.3)
+                        }
+                    })
                     .unwrap_or_default();
                 if is_english() {
                     format!("- \"{label}\": name `{name}`, {frames} frames, old drawing {image}, save as pets/{look}/actions/{name}.png.{guide}")

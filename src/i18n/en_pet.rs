@@ -252,6 +252,7 @@ pub(super) fn translate(source: &str) -> &str {
         "正在启动它的小脑袋……" => "Waking up its little brain…",
         "正在思考…" => "Thinking…",
         "点一下让它做给你看" => "Tap one to see it",
+        "点一下让它做给你看，画得不对就右键让它重画" => "Tap one to see it; right-click one that came out wrong to have it redrawn",
         "睡着了 Zz" => "Asleep Zz",
         "空闲时偶尔散步，有任务时停下来工作，睡着时不动。" => "Strolls now and then when idle; stops to work, stays put while asleep.",
         "窗口标题和应用名；密码管理器、无痕窗口永远看不到。" => "Window title and app; password managers and private windows are never seen.",
