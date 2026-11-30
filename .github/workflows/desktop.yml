@@ -69,7 +69,8 @@ jobs:
             'assets/phosphor/LICENSE', 'assets/fonts/OFL-BodoniModa.txt',
             'assets/voice/LICENSE-livekit', 'assets/voice/LICENSE-webrtc.md',
             'assets/pet/hd/LICENSE-realesrgan', 'assets/pet/hd/LICENSE-onnxruntime',
-            'assets/pet/hd/ThirdPartyNotices-onnxruntime.txt'
+            'assets/pet/hd/ThirdPartyNotices-onnxruntime.txt',
+            'assets/pet/smooth/LICENSE-rife', 'assets/pet/smooth/LICENSE-vs-rife'
           )
           $gap = [Environment]::NewLine + [Environment]::NewLine
           $sections = foreach ($path in $notices) {

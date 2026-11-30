@@ -471,6 +471,28 @@ impl Desktop {
             })),
             true,
         ));
+        let smooth_note: SharedString = match self.pet_smooth_status() {
+            super::pet_sharpen::Status::Working(Some(done)) => {
+                format_text!("正在补帧 {}%，期间先按原来的帧播放……", "Adding in-between frames {}% — the original frames play meanwhile…", (done * 100.).round() as u32).into()
+            }
+            super::pet_sharpen::Status::Working(None) => tr("正在补帧，期间先按原来的帧播放……").into(),
+            super::pet_sharpen::Status::Showing => tr("✓ 动作已经补帧。每只宠物只处理一次，之后直接用本机缓存。").into(),
+            super::pet_sharpen::Status::Failed(error) => format!("{}{error}", tr("这只宠物没能补帧：")).into(),
+            super::pet_sharpen::Status::Off | super::pet_sharpen::Status::Waiting => {
+                tr("用本机的小模型在每两帧之间补画过渡帧，走路和动作更顺。每只宠物只处理一次。").into()
+            }
+        };
+        look = look.child(row_with(
+            tr("补帧动画"),
+            Some(smooth_note),
+            Switch::new("pet-smooth").small().checked(prefs.smooth).on_click(cx.listener(|this, checked: &bool, window, cx| {
+                this.settings.display.pet.smooth = *checked;
+                this.persist(cx);
+                this.pet_decode(window, cx);
+                cx.notify();
+            })),
+            true,
+        ));
         cards.push(look.into_any_element());
         cards.push(
             card(tr("行为"), None)

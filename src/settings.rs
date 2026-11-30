@@ -121,6 +121,9 @@ pub struct PetPreferences {
     /// Draw the pet from a sheet redrawn at twice the size by the local
     /// super-resolution model (off: the original, for pixel-art fans).
     pub hd: bool,
+    /// Play her moves with in-between frames drawn by the local frame
+    /// interpolation model, about three times as many a second.
+    pub smooth: bool,
     /// Pet's top-left as a fraction of the conversation pane.
     pub window_spot: Option<[f32; 2]>,
     /// Pet window's top-left in screen coordinates.
@@ -186,6 +189,7 @@ impl Default for PetPreferences {
             roam: true,
             bubbles: true,
             hd: true,
+            smooth: true,
             window_spot: None,
             desktop_spot: None,
             souls: Default::default(),

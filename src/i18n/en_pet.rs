@@ -47,6 +47,15 @@ pub(super) fn translate(source: &str) -> &str {
         "用本机的小模型把宠物重画得更清楚，每只宠物只处理一次。喜欢原来像素风的可以关掉。" => {
             "Redraws the pet sharper with a small on-device model, once per pet. Turn it off if you like the original pixel look."
         }
+        "补帧动画" => "Smooth motion",
+        "正在补帧，期间先按原来的帧播放……" => "Adding in-between frames — the original frames play meanwhile…",
+        "✓ 动作已经补帧。每只宠物只处理一次，之后直接用本机缓存。" => {
+            "✓ Her moves have in-between frames. Each pet is done once, then read from this device's cache."
+        }
+        "这只宠物没能补帧：" => "Couldn't add in-between frames for this pet: ",
+        "用本机的小模型在每两帧之间补画过渡帧，走路和动作更顺。每只宠物只处理一次。" => {
+            "Draws in-between frames with a small on-device model so walks and moves flow. Done once per pet."
+        }
         "也可以按住 Ctrl 在宠物上滚动滚轮调整。会同步到其他客户端。" => {
             "You can also Ctrl+scroll over the pet. Syncs to other clients."
         }

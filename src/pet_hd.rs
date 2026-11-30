@@ -68,27 +68,32 @@ impl Progress {
         (total > 0).then(|| self.done.load(Ordering::Relaxed) as f32 / total as f32)
     }
 
-    fn start(&self, total: u32) {
+    pub(crate) fn start(&self, total: u32) {
         self.done.store(0, Ordering::Relaxed);
         self.total.store(total, Ordering::Relaxed);
     }
 
-    fn step(&self) {
+    pub(crate) fn step(&self) {
         self.done.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 /// Where the redrawn copy of `sheet` lives (or will).
 pub fn cache_path(dir: &Path, sheet: &[u8]) -> PathBuf {
-    let digest = Sha256::digest(sheet);
+    versioned_path(dir, sheet, VERSION)
+}
+
+/// `dir/<content hash>.<version>.webp`.
+pub(crate) fn versioned_path(dir: &Path, source: &[u8], version: &str) -> PathBuf {
+    let digest = Sha256::digest(source);
     let name: String = digest.iter().take(16).map(|byte| format!("{byte:02x}")).collect();
-    dir.join(format!("{name}.{VERSION}.webp"))
+    dir.join(format!("{name}.{version}.webp"))
 }
 
 /// The redrawn sheet (lossless WebP): from the disk cache, or drawn now and cached.
 /// Slow (tens of seconds): call it off the UI thread.
 pub fn sharpen(dir: &Path, sheet: &[u8], frame: (u32, u32), progress: &Progress) -> Result<Vec<u8>> {
-    cached(dir, sheet, || upscale_sheet(dir, sheet, frame, progress))
+    cached(dir, sheet, VERSION, || upscale_sheet(sheet, frame, progress))
 }
 
 /// A learned move's strip redrawn at twice the size when its poses are drawn
@@ -101,8 +106,8 @@ pub fn sharpen_move(dir: &Path, strip: &[u8], progress: &Progress) -> Result<Opt
     if pose_height(&image) >= SMALL_POSE {
         return Ok(None);
     }
-    cached(dir, strip, || {
-        let mut session = session(dir)?;
+    cached(dir, strip, VERSION, || {
+        let mut session = session()?;
         encode(&upscale_tiled(&mut session, &image, progress)?)
     })
     .map(Some)
@@ -124,8 +129,9 @@ fn pose_height(strip: &RgbaImage) -> u32 {
     heights.get(heights.len() * 95 / 100).copied().unwrap_or(0)
 }
 
-fn cached(dir: &Path, source: &[u8], draw: impl FnOnce() -> Result<Vec<u8>>) -> Result<Vec<u8>> {
-    let path = cache_path(dir, source);
+/// `source` redrawn by `draw`, or read back from `dir` when it was before.
+pub(crate) fn cached(dir: &Path, source: &[u8], version: &str, draw: impl FnOnce() -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+    let path = versioned_path(dir, source, version);
     if let Ok(bytes) = std::fs::read(&path) {
         return Ok(bytes);
     }
@@ -135,15 +141,15 @@ fn cached(dir: &Path, source: &[u8], draw: impl FnOnce() -> Result<Vec<u8>>) -> 
     let partial = path.with_extension("part");
     std::fs::write(&partial, &bytes)?;
     std::fs::rename(&partial, &path)?;
-    prune(dir);
+    prune(dir, version);
     Ok(bytes)
 }
 
 /// Keep the newest `KEEP` redraws; ones made by an older model or finish
 /// are never read again, so they go at once.
-fn prune(dir: &Path) {
+fn prune(dir: &Path, version: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let current = format!(".{VERSION}.webp");
+    let current = format!(".{version}.webp");
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
         .filter_map(|entry| {
             let entry = entry.ok()?;
@@ -163,10 +169,15 @@ fn prune(dir: &Path) {
 }
 
 /// The process's one ONNX Runtime environment (a second can't be made).
-fn environment(dir: &Path) -> Result<Environment> {
+/// On Windows its DLL is written under `pet-hd`, whoever starts it first.
+fn environment() -> Result<Environment> {
     static ENVIRONMENT: OnceLock<Result<Environment, String>> = OnceLock::new();
     ENVIRONMENT
-        .get_or_init(|| start(dir).map_err(|error| format!("{error:#}")))
+        .get_or_init(|| {
+            crate::settings::Settings::config_dir()
+                .and_then(|dir| start(&dir.join("pet-hd")))
+                .map_err(|error| format!("{error:#}"))
+        })
         .clone()
         .map_err(|error| anyhow!("ONNX Runtime didn't start: {error}"))
 }
@@ -190,15 +201,20 @@ fn start(_: &Path) -> Result<Environment> {
     Ok(ort::init().with_name("hermes-lite-pet-hd").build()?)
 }
 
-fn session(dir: &Path) -> Result<Session> {
-    let environment = environment(dir)?;
-    Session::builder(&environment)
-        .and_then(|builder| Ok(builder.with_optimization_level(GraphOptimizationLevel::Level3)?.with_intra_threads(THREADS)?))
-        .and_then(|mut builder| builder.commit_from_memory(MODEL))
-        .map_err(|error| anyhow!("could not load the sharpening model: {error}"))
+fn session() -> Result<Session> {
+    load(MODEL).context("could not load the sharpening model")
 }
 
-fn encode(image: &RgbaImage) -> Result<Vec<u8>> {
+/// A background session (`THREADS` threads) for one of the bundled models.
+pub(crate) fn load(model: &[u8]) -> Result<Session> {
+    let environment = environment()?;
+    Session::builder(&environment)
+        .and_then(|builder| Ok(builder.with_optimization_level(GraphOptimizationLevel::Level3)?.with_intra_threads(THREADS)?))
+        .and_then(|mut builder| builder.commit_from_memory(model))
+        .map_err(|error| anyhow!("{error}"))
+}
+
+pub(crate) fn encode(image: &RgbaImage) -> Result<Vec<u8>> {
     let mut webp = Vec::new();
     image.write_to(&mut Cursor::new(&mut webp), ImageFormat::WebP)?;
     Ok(webp)
@@ -229,13 +245,13 @@ fn upscale_tiled(session: &mut Session, image: &RgbaImage, progress: &Progress) 
     Ok(out)
 }
 
-fn upscale_sheet(dir: &Path, bytes: &[u8], (frame_w, frame_h): (u32, u32), progress: &Progress) -> Result<Vec<u8>> {
+fn upscale_sheet(bytes: &[u8], (frame_w, frame_h): (u32, u32), progress: &Progress) -> Result<Vec<u8>> {
     let mut sheet = image::load_from_memory(bytes).context("unreadable pet sheet")?.into_rgba8();
     // Before the model sees them, or it spreads the specks into her.
     crate::pet::clear_key_fringe(&mut sheet);
     let (cols, rows) = (sheet.width() / frame_w, sheet.height() / frame_h);
     anyhow::ensure!(cols > 0 && rows > 0, "the pet sheet is smaller than one frame");
-    let mut session = session(dir)?;
+    let mut session = session()?;
     progress.start(cols * rows);
     let mut out = RgbaImage::new(cols * frame_w * FACTOR, rows * frame_h * FACTOR);
     for row in 0..rows {
@@ -258,7 +274,7 @@ fn upscale_sheet(dir: &Path, bytes: &[u8], (frame_w, frame_h): (u32, u32), progr
 }
 
 /// Painted bounds `(left, top, right, bottom)` (exclusive) of a cell.
-fn painted(cell: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
+pub(crate) fn painted(cell: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
     let (mut left, mut top, mut right, mut bottom) = (u32::MAX, u32::MAX, 0, 0);
     for (x, y, pixel) in cell.enumerate_pixels() {
         if pixel.0[3] > CLEAR {
