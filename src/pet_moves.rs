@@ -359,6 +359,9 @@ pub struct Guides {
     /// The wall's edge from the cell's left, as a fraction of the cell width
     /// (for the move as drawn, facing right).
     pub edge: Option<f32>,
+    /// Where she is painted across the cell, `(left, right)` as fractions of
+    /// its width (the median over the frames, as drawn).
+    pub span: Option<(f32, f32)>,
 }
 
 /// Cut a strip of poses into `cell_w`×`cell_h` frames, scaled so the
@@ -432,7 +435,23 @@ pub fn fit_strip(bytes: &[u8], cell_w: u32, cell_h: u32, expected: u32, (height,
         .collect();
     placed.sort_by(f32::total_cmp);
     let edge = placed.get(placed.len() / 2).copied();
-    Ok((row, Guides { seat, edge }))
+    let (mut lefts, mut rights): (Vec<f32>, Vec<f32>) = (0..crops.len() as u32)
+        .filter_map(|index| {
+            let (mut left, mut right) = (cell_w, 0);
+            for y in 0..cell_h {
+                for x in 0..cell_w {
+                    if row.get_pixel(index * cell_w + x, y).0[3] > SOLID {
+                        (left, right) = (left.min(x), right.max(x + 1));
+                    }
+                }
+            }
+            (left < right).then(|| (left as f32 / cell_w as f32, right as f32 / cell_w as f32))
+        })
+        .unzip();
+    lefts.sort_by(f32::total_cmp);
+    rights.sort_by(f32::total_cmp);
+    let span = lefts.get(lefts.len() / 2).zip(rights.get(rights.len() / 2)).map(|(left, right)| (*left, *right));
+    Ok((row, Guides { seat, edge, span }))
 }
 
 #[cfg(test)]

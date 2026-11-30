@@ -31,11 +31,18 @@ const PUSH_SPEED: f32 = 55.;
 const DIZZY: Duration = Duration::from_millis(2300);
 /// The cursor counts as resting after this long without moving.
 /// Peeking rhythm, seconds: duck behind first, then each head-out cycle,
-/// then come out. `PEEK_SHOW` is how much of her shows at the peak.
+/// then come out. `PEEK_SHOW` is how much of her height shows at the peak
+/// of a peek over the taskbar.
 const PEEK_DUCK: f32 = 0.45;
 const PEEK_CYCLE: f32 = 2.6;
 const PEEK_EXIT: f32 = 0.5;
 const PEEK_SHOW: f32 = 0.4;
+
+/// How much of her (a share of her width) the `round`th head-out of a peek
+/// shows: 20–60%, different every time. `seed` varies it between peeks.
+fn peek_share(round: u32, seed: f32) -> f32 {
+    0.2 + 0.4 * ((round as f32 + 1.) * 0.618_034 + seed * 0.013).fract()
+}
 /// Sitting on a window's top edge: how far below the edge her feet hang, as
 /// a share of her painted height (the seat sits on the edge, legs dangle
 /// in front of the window).
@@ -502,10 +509,7 @@ impl Desktop {
                     });
                     let x_out = edge + out * (metrics.half + 2.);
                     let x_hidden = edge - out * (metrics.half * 1.3 + 4.);
-                    // Without a drawing whose head crosses the corner line: show
-                    // only her outer third.
-                    let drawn = self.pet_edge_x("peek", left_edge, edge, metrics);
-                    let x_peek = drawn.unwrap_or(edge - out * metrics.half * 0.4);
+                    let drawn = self.pet_has_peek();
                     let peek_y = (rect.top + drop).min(rect.bottom).max(rect.top + metrics.h - metrics.gap);
                     let speed = pet_roam::WALK_SPEED * metrics.scale;
                     let walk = ((x_out - x_hidden).abs() / speed).max(PEEK_DUCK);
@@ -531,9 +535,9 @@ impl Desktop {
                         // Facing into the hiding place, then back out.
                         return Some(self.pet_run_pose(if going_in { out > 0. } else { out < 0. }));
                     }
-                    let mut pose = self.pet_pose(if drawn.is_some() { "peek" } else { "" }, left_edge, PetState::Idle);
+                    let mut pose = self.pet_pose(if drawn { "peek" } else { "" }, left_edge, PetState::Idle);
                     pose.moving = true;
-                    if drawn.is_none() {
+                    if !drawn {
                         // No usable peek drawing: her standing frame, eyes open.
                         pose.hold = Some(self.pet.art.as_ref().and_then(|art| art.blink).map_or(0, |(open, _)| open));
                     }
@@ -546,6 +550,12 @@ impl Desktop {
                         return Some(pose);
                     }
                     let phase = ((elapsed - up_end) % PEEK_CYCLE) / PEEK_CYCLE;
+                    let share = peek_share(((elapsed - up_end) / PEEK_CYCLE) as u32, drop);
+                    // Her peek drawing leans her head out; her standing frame
+                    // shows the same share of her width.
+                    let x_peek = self
+                        .pet_peek_x(left_edge, edge, share, metrics)
+                        .unwrap_or(edge + out * metrics.half * (2. * share - 1.));
                     let lean = if phase < 0.18 {
                         ease(phase / 0.18)
                     } else if phase < 0.62 {
@@ -625,13 +635,8 @@ impl Desktop {
                         let edge = if left { rect.left } else { rect.right };
                         let out = if left { -1. } else { 1. };
                         let y = (rect.top + drop).min(rect.bottom);
-                        let drawn = self.pet_edge_x("peek", left, edge, metrics);
                         let clip = if left { Clip { right: edge, ..Clip::ALL } } else { Clip { left: edge, ..Clip::ALL } };
-                        let hide = (edge - out * (half * 1.3 + 4.), y);
-                        match drawn {
-                            Some(x) => (hide, (x, y), clip, true),
-                            None => (hide, (edge + out * (half * 1.3 + 4.), y), clip, false),
-                        }
+                        ((edge - out * (half * 1.3 + 4.), y), (edge + out * (half * 1.3 + 4.), y), clip, false)
                     }
                     Spot::Top { along } => {
                         let x = rect.left + along;
@@ -690,7 +695,7 @@ impl Desktop {
                         0.
                     };
                     let pose = match spot {
-                        Spot::Side { left, .. } if self.pet_edge_x("peek", left, 0., metrics).is_some() => {
+                        Spot::Side { left, .. } if self.pet_has_peek() => {
                             let mut pose = self.pet_pose("peek", left, PetState::Idle);
                             pose.moving = true;
                             pose
@@ -702,10 +707,18 @@ impl Desktop {
                         }
                         _ => stand,
                     };
-                    // How much of her each peek shows: 20–60%, different every time.
-                    let round = ((elapsed - there) / PEEK_CYCLE) as u32;
-                    let share = 0.2 + 0.4 * ((round as f32 + 1.) * 0.618_034 + entry * 0.013).fract();
-                    let reach = if fixed { show } else { lerp(hide, show, share) };
+                    let share = peek_share(((elapsed - there) / PEEK_CYCLE) as u32, entry);
+                    // Her peek drawing is placed by her outline: that share of
+                    // her width out past the edge, her head first.
+                    let drawn = match spot {
+                        Spot::Side { left, .. } => self.pet_peek_x(left, if left { rect.left } else { rect.right }, share, metrics),
+                        _ => None,
+                    };
+                    let reach = match drawn {
+                        Some(x) => (x, show.1),
+                        None if fixed => show,
+                        None => lerp(hide, show, share),
+                    };
                     (lerp(hide, reach, out), clip, pose)
                 } else if elapsed < rise {
                     (lerp(hide, sunk, (elapsed - back) / travel), Clip::NONE, stand)
@@ -835,6 +848,22 @@ impl Desktop {
     fn pet_edge_x(&self, name: &str, left: bool, wall: f32, metrics: Metrics) -> Option<f32> {
         let guide = self.pet.art.as_ref()?.guides.get(name)?;
         let edge = guide.edge?;
+        let edge = if left { 1. - edge } else { edge };
+        Some(wall + metrics.w / 2. - edge * metrics.w)
+    }
+
+    /// Whether she has a peek drawing to peek with.
+    fn pet_has_peek(&self) -> bool {
+        self.pet.art.as_ref().and_then(|art| art.guides.get("peek")).is_some_and(|guide| guide.span.is_some())
+    }
+
+    /// Where she stands to peek out past `wall` in her peek drawing: the
+    /// side she leans out on (her head and hand) shows, `share` of her
+    /// width, and the rest is behind the window. Taken from her outline, so
+    /// it fits any drawing. `left`: out of a left edge (the mirrored move).
+    fn pet_peek_x(&self, left: bool, wall: f32, share: f32, metrics: Metrics) -> Option<f32> {
+        let (from, to) = self.pet.art.as_ref()?.guides.get("peek")?.span?;
+        let edge = to - share * (to - from);
         let edge = if left { 1. - edge } else { edge };
         Some(wall + metrics.w / 2. - edge * metrics.w)
     }
@@ -1097,7 +1126,7 @@ impl Desktop {
                 world.ground = None;
                 if matches!(spot, Spot::Side { .. }) {
                     self.pet_want_pose("peek");
-                    self.pet_want_guide("peek");
+                    self.pet_want_reseat("peek");
                 }
             }
             Next::Climb { wall, right, top, onto } => {
@@ -1109,7 +1138,7 @@ impl Desktop {
             Next::Peek { target, left_edge } => {
                 self.pet_want_pose("peek");
                 if self.pet.move_rows.contains_key("peek") {
-                    self.pet_want_guide("peek");
+                    self.pet_want_reseat("peek");
                 }
                 let world = &mut self.pet.world;
                 let cycles = 2 + (world.rng.next() * 2.) as u32;

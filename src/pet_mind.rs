@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::pet_life::{LearnedAction, Persona, Vitals, level_name, personality_text};
 
 /// Bumped whenever `assets/pet/SKILL.md` changes, so the brain reinstalls it.
-pub const SKILL_VERSION: u32 = 11;
+pub const SKILL_VERSION: u32 = 12;
 pub const SKILL_MD: &str = include_str!("../assets/pet/SKILL.md");
 
 /// Longest line the pet will say in a bubble.

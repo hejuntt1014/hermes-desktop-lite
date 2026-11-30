@@ -191,13 +191,15 @@ fn drawing_key(look: &str, name: &str, at: i64) -> String {
     format!("{}@{at}", move_key(look, name))
 }
 
-/// When a guided move started carrying its guide line (unix seconds);
-/// None for moves without one.
-fn guide_since(name: &str) -> Option<i64> {
+/// When a move's current description (`pet_life::POSES`) took effect, for
+/// moves whose earlier drawings no longer fit how the client uses them (unix
+/// seconds): older drawings are redrawn from it. None: any drawing will do.
+fn drawn_since(name: &str) -> Option<i64> {
     match name {
         "sit" => Some(1_795_966_000),
         "push" | "climb" | "hang" => Some(1_795_970_600),
-        "peek" => Some(1_795_977_500),
+        // No guide line any more: she leans out, placed by her outline.
+        "peek" => Some(1_796_047_200),
         "pull" => Some(0),
         _ => None,
     }
@@ -1317,7 +1319,7 @@ impl Desktop {
     /// A move drawn before it carried its guide line (sitting, pushing,
     /// peeking, climbing, hanging) can't line up with a window edge: learn it once more.
     pub(super) fn pet_want_reseat(&mut self, name: &str) {
-        let Some(since) = guide_since(name) else { return };
+        let Some(since) = drawn_since(name) else { return };
         let look = self.pet_look();
         let Some(soul) = self.settings.display.pet.souls.get(&self.pet_slug()) else { return };
         let stale = soul.learned.iter()
@@ -1342,7 +1344,7 @@ impl Desktop {
                     (look == self.pet_slug() || soul.outfits.iter().any(|outfit| outfit.slug == look))
                         && (*manual || !soul.learned.iter().any(|action| {
                             action.name == name && self.pet_move_look(action) == look
-                                && guide_since(name).is_none_or(|since| action.learned_at >= since)
+                                && drawn_since(name).is_none_or(|since| action.learned_at >= since)
                         }))
                 })
             }
@@ -1426,7 +1428,7 @@ impl Desktop {
                     .filter(|action| action.name == *name && self.pet_move_look(action) == look)
                     .map(|action| action.learned_at)
                     .max();
-                let stale = match (mine, guide_since(name)) {
+                let stale = match (mine, drawn_since(name)) {
                     (None, _) => true,
                     (Some(at), Some(since)) => at < since,
                     (Some(_), None) => false,
@@ -1478,14 +1480,15 @@ impl Desktop {
             .iter()
             .map(|action| {
                 let (name, label, frames, image) = (&action.name, &action.label, action.frames, &action.image);
-                // Moves placed by a guide line must carry it, drawn exactly as specified.
-                let guide = guide_since(name)
+                // Moves the client places a particular way (some by a guide
+                // line) must be drawn exactly as described.
+                let guide = drawn_since(name)
                     .and(crate::pet_life::pose(name))
                     .map(|pose| {
                         if is_english() {
-                            format!(" Guide line required: {}. Where the old drawing doesn't match this description, follow the description.", pose.3)
+                            format!(" Draw it exactly as described: {}. Where the old drawing doesn't match this description, follow the description.", pose.3)
                         } else {
-                            format!(" 必须画辅助线：{}。旧版和这段描述不一致的地方，以描述为准。", pose.3)
+                            format!(" 必须严格按这段描述画：{}。旧版和这段描述不一致的地方，以描述为准。", pose.3)
                         }
                     })
                     .unwrap_or_default();

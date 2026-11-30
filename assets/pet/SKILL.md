@@ -1,7 +1,7 @@
 ---
 name: pet-evolution
 description: "Teach your own desktop pet body a new animated move."
-version: 11.0.0
+version: 12.0.0
 author: Hermes Desktop Lite
 license: MIT
 metadata:
@@ -44,7 +44,7 @@ When you are done, the client picks the move up from your `<pet>` reply.
    > in one row with clear empty space between frames. Transparent background. No
    > text, no grid, no frame borders, no ground, no shadows.
 
-   If the move asks for magenta guide lines (sitting, hanging, climbing, pushing, peeking),
+   If the move asks for magenta guide lines (sitting, hanging, climbing, pushing, pulling),
    draw them exactly as asked: thin straight #FF00FF hairlines about 3 px wide (one
    horizontal line across the whole image, or one vertical line per frame), and nothing
    in their place: no wall, bar, box or shelf. The client lines them up with screen and
