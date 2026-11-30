@@ -13,7 +13,7 @@ use std::{
 
 use gpui::AnimationExt as _;
 use gpui::{
-    AnyElement, App, AppContext, Bounds, ClickEvent, Context, Div, DispatchPhase, Entity,
+    AnyElement, App, AppContext, Bounds, ObjectFit, ClickEvent, Context, Div, DispatchPhase, Entity,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     Render, ScrollEvent, SharedString, Stateful, Subscription, Task, WeakEntity, Window,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, canvas,
@@ -1396,6 +1396,10 @@ impl Render for PetOverlay {
 // -------------------------------------------------------------------------
 
 /// One frame of a sheet: a clipped window onto the single sheet texture.
+/// The texture is stretched exactly over the whole grid: the default
+/// "contain" would keep its own aspect ratio, and the tiny difference from
+/// the rounded on-screen cell adds up over dozens of rows (learned moves sit
+/// below the sheet) until a neighbouring row's feet show above her head.
 pub(super) fn sprite_cell(art: &pet::PetArt, row: usize, frame: u32, w: f32, h: f32) -> Div {
     let col = frame.min(art.cols.saturating_sub(1));
     let row = (row as u32).min(art.rows.saturating_sub(1));
@@ -1411,7 +1415,8 @@ pub(super) fn sprite_cell(art: &pet::PetArt, row: usize, frame: u32, w: f32, h: 
                 .left(px(-(col as f32) * w))
                 .top(px(-(row as f32) * h))
                 .w(px(w * art.cols as f32))
-                .h(px(h * art.rows as f32)),
+                .h(px(h * art.rows as f32))
+                .object_fit(ObjectFit::Fill),
         )
 }
 

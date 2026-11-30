@@ -555,9 +555,13 @@ impl Desktop {
             return;
         }
         let layout = self.pet.layout.clone();
-        let scale = key.device_scale as f32 / 1000.;
+        // The frame's on-screen box in device pixels, rounded the way the
+        // box itself is, so the texture maps onto it one to one.
+        let (w, h) = self.pet.size();
+        let dpi = window.scale_factor();
+        let cell = ((w * dpi).round() as u32, (h * dpi).round() as u32);
         let task = cx.background_executor().spawn(async move {
-            PetArt::decode_with_moves(&sheet, &layout, scale, &moves)
+            PetArt::decode_with_moves(&sheet, &layout, cell, &moves)
         });
         self.pet.decoding = Some(cx.spawn_in(window, async move |view, cx| {
             let result = task.await;

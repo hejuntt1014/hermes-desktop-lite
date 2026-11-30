@@ -408,16 +408,19 @@ fn blink_frame(sheet: &image::RgbaImage, row: u32, frames: u32, cell_w: u32, cel
 
 impl PetArt {
     pub fn decode(bytes: &[u8], layout: &SheetLayout, device_scale: f32) -> Result<Self> {
-        Ok(Self::decode_with_moves(bytes, layout, device_scale, &[])?.0)
+        let cell = |side: u32| (side as f32 * device_scale).round() as u32;
+        Ok(Self::decode_with_moves(bytes, layout, (cell(layout.frame_w), cell(layout.frame_h)), &[])?.0)
     }
 
     /// Decode the sheet with learned moves appended as extra rows below it.
     /// `moves` are `(name, strip image bytes, expected frames)`; returns each
-    /// move that could be fitted as `(name, row, frames)`.
+    /// move that could be fitted as `(name, row, frames)`. `cell` is one
+    /// frame's size on screen in device pixels: the sheet is resampled to it
+    /// (never past the source), so a frame draws pixel for pixel.
     pub fn decode_with_moves(
         bytes: &[u8],
         layout: &SheetLayout,
-        device_scale: f32,
+        cell: (u32, u32),
         moves: &[(String, Arc<Vec<u8>>, u32)],
     ) -> Result<(Self, Vec<(String, usize, u32)>)> {
         let format = image::guess_format(bytes).context("unknown spritesheet format")?;
@@ -472,9 +475,11 @@ impl PetArt {
             }
         }
         // Never upsample past the source: the GPU scales up cleanly enough.
-        let scale = device_scale.clamp(0.05, 1.0);
-        let cell_w = ((layout.frame_w as f32 * scale).round() as u32).max(1);
-        let cell_h = ((layout.frame_h as f32 * scale).round() as u32).max(1);
+        let (cell_w, cell_h) = if cell.0 >= layout.frame_w || cell.1 >= layout.frame_h {
+            (layout.frame_w, layout.frame_h)
+        } else {
+            (cell.0.max(1), cell.1.max(1))
+        };
         let cropped = sheet.crop_imm(0, 0, cols * layout.frame_w, rows * layout.frame_h);
         let mut pixels = if cell_w == layout.frame_w && cell_h == layout.frame_h {
             cropped.into_rgba8()
