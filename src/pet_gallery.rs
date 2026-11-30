@@ -148,8 +148,11 @@ impl Desktop {
         }
         gallery.unsupported = false;
         gallery.loaded = true;
-        gallery.enabled = response["enabled"] == true;
-        gallery.active = string(response, "active").to_owned();
+        // The gateway names the pet the last client picked; this device may
+        // show its own.
+        let mine = &self.settings.display.pet.mine;
+        gallery.enabled = response["enabled"] == true || !mine.is_empty();
+        gallery.active = if mine.is_empty() { string(response, "active").to_owned() } else { mine.clone() };
         gallery.pets = response["pets"]
             .as_array()
             .into_iter()

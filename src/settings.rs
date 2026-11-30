@@ -131,6 +131,11 @@ pub struct PetPreferences {
     pub pets_root: String,
     /// The owner said no to (or removed) the bundled 小可酱: stop offering her.
     pub bundle_removed: bool,
+    /// The pet (or look) this device chose. The gateway keeps one active pet
+    /// for every client, so another computer picking its own pet must not
+    /// swap this one. Empty: follow the gateway.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mine: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pet_gateway: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -146,6 +151,7 @@ struct PetGatewayState {
     outfit_of: BTreeMap<String, String>,
     pets_root: String,
     bundle_removed: bool,
+    mine: String,
 }
 
 impl PetPreferences {
@@ -163,6 +169,7 @@ impl PetPreferences {
             outfit_of: std::mem::replace(&mut self.outfit_of, next.outfit_of),
             pets_root: std::mem::replace(&mut self.pets_root, next.pets_root),
             bundle_removed: std::mem::replace(&mut self.bundle_removed, next.bundle_removed),
+            mine: std::mem::replace(&mut self.mine, next.mine),
         });
         true
     }
@@ -181,6 +188,7 @@ impl Default for PetPreferences {
             outfit_of: Default::default(),
             pets_root: String::new(),
             bundle_removed: false,
+            mine: String::new(),
             pet_gateway: None,
             other_pet_gateways: BTreeMap::new(),
             brain: Default::default(),

@@ -27,6 +27,9 @@ use super::{Call, Desktop, rpc_error};
 /// How often the cheap metadata probe runs, so a pet changed from the TUI or
 /// another client shows up here too.
 const META_POLL: Duration = Duration::from_secs(45);
+/// While this device shows its own pet instead of the gateway's active one,
+/// how often to make sure that pet still exists on the gateway.
+const MINE_CHECK: Duration = Duration::from_secs(120);
 const BEAT: Duration = Duration::from_millis(1800);
 const BUBBLE: Duration = Duration::from_secs(7);
 /// ~60 Hz: Windows timers round to 15.6 ms, so 33 ms ticks land unevenly
@@ -130,6 +133,7 @@ pub(super) struct PetRuntime {
     decoding: Option<Task<()>>,
     meta_pending: bool,
     info_pending: bool,
+    mine_checked: Option<Instant>,
     pub signals: Signals,
     beat: Option<(Beat, Instant)>,
     marks: HashMap<String, Mark>,
@@ -344,6 +348,8 @@ impl Desktop {
                     Some(error) => self.pet.error = Some(rpc_error(error).into()),
                     None => {
                         self.pet.error = None;
+                        self.settings.display.pet.mine = slug.clone();
+                        self.persist(cx);
                         self.pet.gallery.active = slug;
                         self.pet.gallery.enabled = true;
                         self.pet_say(
@@ -362,6 +368,8 @@ impl Desktop {
                     self.pet.error = Some(rpc_error(error).into());
                 } else {
                     self.pet.gallery.enabled = false;
+                    self.settings.display.pet.mine.clear();
+                    self.persist(cx);
                 }
                 self.pet_refresh_meta();
             }
@@ -397,7 +405,62 @@ impl Desktop {
         cx.notify();
     }
 
+    /// The gateway keeps one active pet for every client. When another
+    /// computer picks a different pet (or turns the gateway's pet off), keep
+    /// showing the one this device chose, from the sheet cached here.
+    fn pet_own_meta(&mut self, gateway: PetMeta, cx: &mut Context<Self>) -> PetMeta {
+        let mine = self.settings.display.pet.mine.clone();
+        if mine.is_empty() || (gateway.enabled && gateway.slug == mine) {
+            if mine.is_empty() && gateway.enabled && !gateway.slug.is_empty() {
+                self.settings.display.pet.mine = gateway.slug.clone();
+                self.persist(cx);
+            }
+            return gateway;
+        }
+        let Some(cached) = self.pet_cache_dir("pet-sheets").and_then(|dir| sheet_cache::payload(&dir, &mine)) else {
+            // Never drawn on this device: the gateway's pet is all there is.
+            self.settings.display.pet.mine = if gateway.enabled { gateway.slug.clone() } else { String::new() };
+            self.persist(cx);
+            return gateway;
+        };
+        self.pet_check_mine(&mine, cx);
+        let mut meta = PetMeta::parse(&cached);
+        meta.enabled = true;
+        meta.slug = mine;
+        if gateway.enabled {
+            meta.scale = gateway.scale;
+        } else if self.pet.meta.enabled {
+            meta.scale = self.pet.meta.scale;
+        }
+        meta
+    }
+
+    /// This device's pet, shown from the cache, may have been deleted on the
+    /// gateway (here or elsewhere): then follow the gateway again.
+    fn pet_check_mine(&mut self, mine: &str, cx: &mut Context<Self>) {
+        if self.pet.mine_checked.is_some_and(|at| at.elapsed() < MINE_CHECK) {
+            return;
+        }
+        let Some(gateway) = self.gateway.clone() else { return };
+        self.pet.mine_checked = Some(Instant::now());
+        let path = format!("{}/{mine}/pet.json", self.pet_pets_root());
+        let (mine, epoch) = (mine.to_owned(), self.pet.connection_epoch);
+        let job = self.runtime.spawn(async move { gateway.read_text(&path, PET_PROFILE).await });
+        cx.spawn(async move |view, cx| {
+            let Ok(Ok(None)) = job.await else { return };
+            let _ = view.update(cx, |this, cx| {
+                if this.pet.connection_epoch == epoch && this.settings.display.pet.mine == mine {
+                    this.settings.display.pet.mine.clear();
+                    this.persist(cx);
+                    this.pet_refresh_meta();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn pet_apply_meta(&mut self, meta: PetMeta, window: &mut Window, cx: &mut Context<Self>) {
+        let meta = self.pet_own_meta(meta, cx);
         let resolve = !self.pet.share.meta_loaded || meta.slug != self.pet.meta.slug || meta.enabled != self.pet.meta.enabled;
         self.pet.share.meta_loaded = true;
         let changed = meta.slug != self.pet.meta.slug || meta.revision != self.pet.meta.revision;
@@ -408,26 +471,24 @@ impl Desktop {
             self.pet.sheet = None;
             self.pet.art_key = None;
         } else if changed || self.pet.sheet.is_none() {
-            if meta.slug != self.pet.meta.slug {
-                // Another sheet (another pet or outfit): use the copy cached on
-                // this device, or download it whole (the revision we'd send
-                // describes the new pet, not the bytes we hold).
-                self.pet.sheet = None;
-                if let Some((payload, bytes)) = self.pet_cache_dir("pet-sheets")
-                    .and_then(|dir| sheet_cache::load(&dir, &meta.slug, &meta.revision))
-                {
-                    self.pet.layout = SheetLayout::parse(&payload);
-                    self.pet.sheet = Some(Arc::new(bytes));
-                    self.pet.meta = meta;
-                    self.pet.frame = 0;
-                    if resolve {
-                        self.pet_share_sync(cx);
-                    }
-                    self.pet_decode(window, cx);
-                    self.pet_sync_clock(cx);
-                    self.pet_sync_overlay(cx);
-                    return;
+            // Another sheet (another pet, outfit or redrawing): use the copy
+            // cached on this device, or download it whole (the revision we'd
+            // send describes the new sheet, not the bytes we hold).
+            self.pet.sheet = None;
+            if let Some((payload, bytes)) = self.pet_cache_dir("pet-sheets")
+                .and_then(|dir| sheet_cache::load(&dir, &meta.slug, &meta.revision))
+            {
+                self.pet.layout = SheetLayout::parse(&payload);
+                self.pet.sheet = Some(Arc::new(bytes));
+                self.pet.meta = meta;
+                self.pet.frame = 0;
+                if resolve {
+                    self.pet_share_sync(cx);
                 }
+                self.pet_decode(window, cx);
+                self.pet_sync_clock(cx);
+                self.pet_sync_overlay(cx);
+                return;
             }
             self.pet.meta = meta;
             self.pet_fetch_info();
@@ -448,6 +509,17 @@ impl Desktop {
         if !payload.meta.enabled {
             self.pet_apply_meta(payload.meta, window, cx);
             return;
+        }
+        let mine = &self.settings.display.pet.mine;
+        if !mine.is_empty() && *mine != payload.meta.slug {
+            // Another computer switched the gateway's pet while this sheet
+            // was on its way: stay with this device's own when it's cached.
+            if self.pet_cache_dir("pet-sheets").and_then(|dir| sheet_cache::payload(&dir, mine)).is_some() {
+                self.pet_refresh_meta();
+                return;
+            }
+            self.settings.display.pet.mine = payload.meta.slug.clone();
+            self.persist(cx);
         }
         self.pet.layout = payload.layout;
         let look_changed = self.pet.meta.slug != payload.meta.slug;
@@ -1061,6 +1133,15 @@ mod sheet_cache {
         let name = safe(slug);
         let _ = std::fs::write(dir.join(format!("{name}.bin")), bytes);
         let _ = std::fs::write(dir.join(format!("{name}.json")), payload.to_string());
+    }
+
+    /// The cached payload alone, whatever its revision, when the image is there too.
+    pub fn payload(dir: &Path, slug: &str) -> Option<Value> {
+        let name = safe(slug);
+        if !dir.join(format!("{name}.bin")).is_file() {
+            return None;
+        }
+        serde_json::from_slice(&std::fs::read(dir.join(format!("{name}.json"))).ok()?).ok()
     }
 
     /// The cached payload (without the image) and bytes, if the revision matches.

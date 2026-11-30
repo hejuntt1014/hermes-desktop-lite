@@ -273,6 +273,9 @@ impl Desktop {
             OutfitStep::Wear => {
                 if let Some(error) = error {
                     self.pet.error = Some(rpc_error(error).into());
+                } else if let Some((slug, _)) = &self.pet.wardrobe.switching {
+                    self.settings.display.pet.mine = slug.clone();
+                    self.persist(cx);
                 }
                 self.pet_refresh_meta();
             }
