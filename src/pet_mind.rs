@@ -165,6 +165,10 @@ pub struct Report<'a> {
     pub diary: bool,
     /// Her habits, when they changed since she last heard them.
     pub habits: Option<String>,
+    /// The games she can invite to, when that changed.
+    pub games: Option<String>,
+    /// Handing over the game-making skill (attached).
+    pub games_skill: Option<String>,
 }
 
 pub fn report_message(report: &Report, lang: Lang) -> String {
@@ -264,6 +268,14 @@ Your habits (rules) now:
 "));
         text.push_str(habits);
     }
+    if let Some(games) = &report.games {
+        text.push_str(lang.pick("\n\n你会玩的游戏（可以用 game 字段邀请主人）：", "\n\nGames you can invite your owner to (game field): "));
+        text.push_str(games);
+    }
+    if let Some(brief) = &report.games_skill {
+        text.push_str("\n\n");
+        text.push_str(brief);
+    }
     if report.diary {
         text.push_str(lang.pick(
             "\n\n今晚请在 <pet> 块里加 diary 字段，写今天的日记。",
@@ -278,7 +290,7 @@ Your habits (rules) now:
 }
 
 /// Bumped when the reply contract grows; older brains get the addendum.
-pub const CONTRACT_VERSION: u32 = 5;
+pub const CONTRACT_VERSION: u32 = 6;
 
 /// Fields added to the `<pet>` block after the first version.
 pub fn contract_addendum(lang: Lang) -> String {
@@ -302,6 +314,9 @@ pub fn contract_addendum(lang: Lang) -> String {
         + "
 "
         + crate::pet_rules::contract(lang.english)
+        + "
+"
+        + crate::pet_games::contract(lang.english)
 }
 
 /// A question the owner typed into the pet's quick-ask box.
@@ -363,6 +378,10 @@ pub struct Reply {
     pub rules: Vec<crate::pet_rules::MoveRule>,
     /// A state the brain says it is in now, in its own words.
     pub feel: Option<String>,
+    /// The owner is invited to play a game.
+    pub game: Option<crate::pet_games::Invite>,
+    /// The answer to a game's question (`pet.ask`).
+    pub game_reply: Option<Value>,
     /// The reply carried a `<pet>` block at all.
     pub structured: bool,
 }
@@ -384,7 +403,7 @@ fn bare_block(text: &str) -> Option<&str> {
         .map(|(start, _)| &text[start..=end])
         .find(|candidate| {
             serde_json::from_str::<Value>(candidate).is_ok_and(|value| {
-                ["say", "emote", "silent", "learned", "outfit", "wear", "rules", "feel"].iter().any(|key| value.get(key).is_some())
+                ["say", "emote", "silent", "learned", "outfit", "wear", "rules", "feel", "game", "game_reply"].iter().any(|key| value.get(key).is_some())
             })
         })
 }
@@ -465,6 +484,7 @@ pub fn parse_reply(text: &str, now: i64) -> Reply {
     };
     reply.rules = rules.into_iter().filter_map(|rule| crate::pet_rules::MoveRule::from_brain(rule, now)).collect();
     reply.feel = value["feel"].as_str().map(crate::pet_rules::feeling).filter(|feel| !feel.is_empty());
+    reply.game_reply = Some(value["game_reply"].clone()).filter(|answer| !answer.is_null());
     // Habits and states ride along even on a quiet reply.
     if value["silent"] == true {
         return reply;
@@ -491,6 +511,7 @@ pub fn parse_reply(text: &str, now: i64) -> Reply {
             image: Some(text("image", 1024)).filter(|image| !image.is_empty()),
         });
     }
+    reply.game = crate::pet_games::invite(&value["game"]);
     reply.wear = value["wear"].as_str().map(|wear| wear.trim().chars().take(32).collect::<String>()).filter(|wear| !wear.is_empty());
     reply.diary = value["diary"]
         .as_str()
@@ -614,6 +635,8 @@ mod tests {
                 addendum: None,
                 diary: true,
                 habits: None,
+                games: None,
+                games_skill: None,
             },
             ZH,
         );

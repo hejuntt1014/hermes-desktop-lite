@@ -38,6 +38,11 @@ const MUTED: u32 = 0x68768b;
 const TITLE: u32 = 0x29374a;
 
 /// A titled group of settings rows.
+/// A small filled button for list rows (indexed ids).
+fn primary_small(id: impl Into<gpui::ElementId>, label: &'static str) -> Stateful<Div> {
+    control(id, label).h(px(26.)).px_3().bg(crate::theme::primary()).text_color(ink(0xffffff))
+}
+
 fn card(title: &'static str, note: Option<SharedString>) -> Div {
     div()
         .mt_3()
@@ -692,6 +697,7 @@ impl Desktop {
         }
         cards.push(moves.into_any_element());
         cards.push(self.pet_habits_card(&learned, cx).into_any_element());
+        cards.push(self.pet_games_card(cx).into_any_element());
         if let Some(wardrobe) = self.pet_wardrobe_card(cx) {
             cards.push(wardrobe.into_any_element());
         }
@@ -815,6 +821,147 @@ impl Desktop {
             );
         }
         habits
+    }
+
+    /// Games to play with her, and asking her to make a new one.
+    fn pet_games_card(&self, cx: &mut Context<Self>) -> Div {
+        let english = is_english();
+        let soul = self.settings.display.pet.souls.get(&self.pet_slug());
+        let mut games = card(tr("小游戏"), Some(tr("和她一起玩；告诉她想玩什么，她会自己做出来").into())).child(row(
+            tr("让她邀请我玩"),
+            Some(tr("她觉得合适的时候会在头顶问你，点「好呀」才开始")),
+            Switch::new("pet-games-invite").small().checked(self.settings.display.pet.play.invite_games).on_click(cx.listener(
+                |this, checked: &bool, _, cx| {
+                    this.settings.display.pet.play.invite_games = *checked;
+                    this.persist(cx);
+                    cx.notify();
+                },
+            )),
+            false,
+        ));
+        for (index, game) in self.pet.games.catalog.iter().enumerate() {
+            let record = soul.and_then(|soul| soul.games.get(&game.id)).cloned().unwrap_or_default();
+            let (open_id, remove_id) = (game.id.clone(), game.id.clone());
+            let playing = self.pet.games.session.as_ref().is_some_and(|session| session.game.id == game.id);
+            let mut line = div()
+                .py_2()
+                .border_t_1()
+                .border_color(rgb(0xf0f3f8))
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().w(px(28.)).flex_none().text_size(px(22.)).child(game.icon.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_size(px(12.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(ink(TITLE))
+                                .child(game.name(english).to_owned())
+                                .when(!game.builtin, |name| {
+                                    name.child(
+                                        div()
+                                            .px(px(5.))
+                                            .rounded(px(4.))
+                                            .bg(rgb(0xf3edff))
+                                            .text_size(px(10.))
+                                            .text_color(ink(0x7c5cc4))
+                                            .child(tr("她做的")),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(ink(MUTED))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(format!("{} · {}", game.about(english), record.line(english))),
+                        ),
+                )
+                ;
+            let mut buttons = div().w(px(112.)).flex_none().flex().items_center().justify_end().gap_1().child(
+                primary_small(("pet-game-open", index), if playing { tr("在玩") } else { tr("开始") }).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.pet_game_open(&open_id, cx);
+                        cx.notify();
+                    },
+                )),
+            );
+            // Built-ins can't be deleted: an empty slot keeps the column even.
+            buttons = if game.builtin {
+                buttons.child(div().w(px(40.)).flex_none())
+            } else {
+                buttons.child(
+                    div()
+                        .w(px(40.))
+                        .flex_none()
+                        .flex()
+                        .justify_center()
+                        .id(("pet-game-remove", index))
+                        .px_2()
+                        .rounded(px(6.))
+                        .text_size(px(11.))
+                        .text_color(ink(MUTED))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(0xfdecec)).text_color(ink(0xdc2626)))
+                        .child(tr("删除"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.pet_game_delete(&remove_id, cx))),
+                )
+            };
+            line = line.child(buttons);
+            games = games.child(line);
+        }
+        let footer = div().py_2().border_t_1().border_color(rgb(0xf0f3f8)).flex().items_center().gap_2();
+        let footer = if self.pet.games.making.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(15 * 60)) {
+            footer.child(div().text_size(px(11.5)).text_color(ink(MUTED)).child(tr("她正在做新游戏，做好了会来邀请你～")))
+        } else if let Some(idea) = self.pet.games.idea.clone() {
+            footer
+                .child(div().flex_1().child(super::view::text_field(&idea)))
+                .child(primary_small("pet-game-make", tr("让她做")).on_click(cx.listener(|this, _, _, cx| {
+                    this.pet_game_make(cx);
+                    cx.notify();
+                })))
+                .child(control("pet-game-make-cancel", tr("取消")).on_click(cx.listener(|this, _, _, cx| {
+                    this.pet.games.idea = None;
+                    cx.notify();
+                })))
+        } else {
+            footer.child(
+                control("pet-game-new", tr("+ 让她做一个新游戏")).text_color(ink(0x2563eb)).on_click(cx.listener(|this, _, window, cx| {
+                    let idea = cx.new(|cx| {
+                        gpui_component::input::InputState::new(window, cx).placeholder(tr("想玩什么？比如：井字棋、猜谜、记忆翻牌（留空让她自己想）"))
+                    });
+                    idea.update(cx, |input, cx| input.focus(window, cx));
+                    this.pet.games.idea = Some(idea);
+                    cx.notify();
+                })),
+            )
+        };
+        games.child(footer)
+    }
+
+    /// Send the typed idea to her brain.
+    fn pet_game_make(&mut self, cx: &mut Context<Self>) {
+        let idea = self.pet.games.idea.as_ref().map(|input| input.read(cx).value().to_string()).unwrap_or_default();
+        let known: Vec<String> = self.pet.games.catalog.iter().map(|game| game.id.clone()).collect();
+        let text = crate::pet_games::make_request(&idea, &self.pet_slug(), &known, is_english());
+        if self.pet_brain_tell(text, cx) {
+            self.pet.games.idea = None;
+            self.pet.games.making = Some(std::time::Instant::now());
+            self.pet.games.sync.soon();
+            self.pet_say(tr("好！我去做个新游戏～").to_owned(), None, super::pet_controller::BubbleKind::Info);
+        } else {
+            self.pet_say(tr("我现在有点忙，等会儿再让我做吧").to_owned(), None, super::pet_controller::BubbleKind::Info);
+        }
+        self.pet_repaint(cx);
     }
 
     /// The owner changed a habit here: it spreads to the other devices, and

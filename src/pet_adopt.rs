@@ -21,6 +21,23 @@ use crate::{
     theme::{ink, rgb},
 };
 
+/// The backend version this pet system is built and tested against; older
+/// ones may lack parts of it (installing, file sync, games).
+pub(super) const TESTED_BACKEND: &str = "0.23.2";
+
+/// Whether a backend version ("v0.21.4", "0.23.2-dev") is older than the
+/// tested one; None when it can't be read.
+pub(super) fn backend_older(version: &str) -> Option<bool> {
+    let parse = |text: &str| -> Option<Vec<u64>> {
+        let core = text.trim().trim_start_matches(['v', 'V']).split(['-', '+', ' ']).next()?;
+        core.split('.').map(|part| part.parse().ok()).collect()
+    };
+    let (have, want) = (parse(version)?, parse(TESTED_BACKEND)?);
+    let at = |list: &[u64], index: usize| list.get(index).copied().unwrap_or(0);
+    let order = (0..have.len().max(want.len())).map(|index| at(&have, index).cmp(&at(&want, index))).find(|order| order.is_ne());
+    Some(order == Some(std::cmp::Ordering::Less))
+}
+
 #[derive(Default)]
 pub(super) struct Adopt {
     /// Copying her files now.
@@ -83,7 +100,16 @@ impl Desktop {
         self.pet.adopt.busy = false;
         self.pet.gallery.busy = None;
         if let Err(error) = result {
-            self.pet.error = Some(format!("{}{error}", tr("没能把小可酱装到网关上：")).into());
+            let hint = match self.gateway_version.as_deref().and_then(backend_older) {
+                Some(true) => crate::i18n::format_text!(
+                    "（后端是 v{}，比 v{} 旧，升级 Hermes 后再试）",
+                    " (the backend is v{}, older than v{}; upgrade Hermes and try again)",
+                    self.gateway_version.as_deref().unwrap_or_default().trim_start_matches('v'),
+                    TESTED_BACKEND
+                ),
+                _ => String::new(),
+            };
+            self.pet.error = Some(format!("{}{error}{hint}", tr("没能把小可酱装到网关上：")).into());
             cx.notify();
             return;
         }
@@ -117,6 +143,29 @@ impl Desktop {
     /// The pet page, when the gateway hasn't got her: offer to install her.
     pub(super) fn pet_adopt_offer(&self, cx: &mut Context<Self>) -> Option<Div> {
         let gallery = &self.pet.gallery;
+        let version = self.gateway_version.as_deref().map(|version| version.trim_start_matches('v').to_owned());
+        if gallery.unsupported {
+            return Some(
+                div()
+                    .mt_3()
+                    .px_3()
+                    .py_3()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(0xfecaca))
+                    .bg(rgb(0xfef2f2))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_size(px(13.)).text_color(ink(0x991b1b)).child(tr("这个网关还不支持桌面宠物")))
+                    .child(div().text_size(px(11.5)).text_color(ink(0x68768b)).child(crate::i18n::format_text!(
+                        "它的后端（{}）还没有宠物功能。把 Hermes 升级到 v{} 或更新，再回到这里就能装上小可酱。",
+                        "Its backend ({}) has no pet features yet. Upgrade Hermes to v{} or newer, then come back here to install Xiaoke.",
+                        version.clone().map_or_else(|| tr("版本未知").to_owned(), |version| format!("v{version}")),
+                        TESTED_BACKEND
+                    ))),
+            );
+        }
         let missing = gallery.loaded && gallery.pets.iter().any(|entry| entry.bundled);
         if !missing || self.settings.display.pet.bundle_removed {
             return None;
@@ -142,7 +191,15 @@ impl Desktop {
                         .flex_col()
                         .gap_1()
                         .child(div().text_size(px(13.)).text_color(ink(0x9a3412)).child(tr("这个网关上还没有小可酱")))
-                        .child(div().text_size(px(11.5)).text_color(ink(0x68768b)).child(tr("她随 Lite 自带，连同已经学会的动作。装上后其他设备和客户端也能看到她。"))),
+                        .child(div().text_size(px(11.5)).text_color(ink(0x68768b)).child(tr("她随 Lite 自带，连同已经学会的动作。装上后其他设备和客户端也能看到她。")))
+                        .children(version.filter(|version| backend_older(version) == Some(true)).map(|version| {
+                            div().text_size(px(11.5)).text_color(ink(0xb45309)).child(crate::i18n::format_text!(
+                                "注意：这个网关的后端是 v{}，比 v{} 旧，有些功能（安装、动作同步、小游戏）可能用不了。可以先试着装上。",
+                                "Note: this gateway's backend is v{}, older than v{}; some parts (installing, syncing moves, games) may not work. You can still try.",
+                                version,
+                                TESTED_BACKEND
+                            ))
+                        })),
                 )
                 .child(
                     primary("pet-adopt-install", if busy { tr("正在安装…") } else { tr("装上她") }, !busy)

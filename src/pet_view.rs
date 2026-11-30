@@ -84,6 +84,11 @@ pub(super) enum PetAction {
     /// What to do with dropped files (index into the file card's choices).
     FileAsk(usize),
     FileCancel,
+    /// Say yes to her game invitation (index into its choices).
+    GameAccept(usize),
+    GameDecline,
+    /// Menu: ask her to play.
+    Games,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -194,6 +199,8 @@ impl Desktop {
             || self.pet.persona.open
             || self.pet.generate.open
             || !self.pet.fun.files.is_empty()
+            || self.pet.games.invite.is_some()
+            || self.pet.games.session.as_ref().is_some_and(|session| !session.collapsed)
     }
 
     pub(super) fn pet_overlay_active(&self) -> bool {
@@ -287,6 +294,12 @@ impl Desktop {
             }
             PetAction::FileAsk(what) => self.pet_files_ask(what, cx),
             PetAction::FileCancel => self.pet_files_cancel(),
+            PetAction::GameAccept(index) => self.pet_game_accept(index, cx),
+            PetAction::GameDecline => self.pet_game_decline(),
+            PetAction::Games => {
+                self.pet.view.menu = false;
+                self.pet_game_offer();
+            }
         }
         // The click that triggered this action is still recorded as "pressed
         // since last poll". If this action shrinks the window (menu → quick
@@ -574,6 +587,7 @@ impl Desktop {
         } else {
             match self.pet_question() {
                 Some(question) => Some(pop(question_card(&question, &on), self.pet.view.pops).into_any_element()),
+                None if self.pet.games.invite.is_some() => self.pet.games.invite.as_ref().map(|invite| pop(invite_card(invite, self.pet.meta.name(), &on), self.pet.view.pops).into_any_element()),
                 None => self
                     .pet
                     .bubble
@@ -879,7 +893,7 @@ impl Desktop {
         let buttons = if self.pet.view.actions { ACTION_ROOM } else { 0. };
         if self.pet.view.menu {
             MENU_ROOM
-        } else if self.pet_question().is_some() || !self.pet.fun.files.is_empty() {
+        } else if self.pet_question().is_some() || !self.pet.fun.files.is_empty() || self.pet.games.invite.is_some() {
             QUESTION_ROOM + buttons
         } else if self.pet.view.quick.is_some() {
             QUICK_ROOM
@@ -1018,6 +1032,7 @@ impl Desktop {
                 .map(|quick| quick.input.clone()),
             bubble: self.pet.bubble.clone(),
             question: self.pet_question(),
+            invite: self.pet.games.invite.clone(),
             prefs: self.settings.display.pet.clone(),
             name: self.pet.meta.name().to_owned(),
             scale: self.pet.meta.scale,
@@ -1051,6 +1066,7 @@ pub(super) struct OverlayFrame {
     quick: Option<Entity<InputState>>,
     bubble: Option<Bubble>,
     question: Option<super::pet_question::PetQuestion>,
+    invite: Option<super::pet_game_view::Invite>,
     prefs: PetPreferences,
     name: String,
     scale: f32,
@@ -1157,7 +1173,7 @@ impl OverlayFrame {
         // as far as they must to stay on screen near an edge. A speech bubble
         // is usually narrow, so it stays right above her head.
         let card_w = match &self.bubble {
-            Some(bubble) if !self.menu && self.quick.is_none() && self.files.is_empty() && self.question.is_none() => bubble_width(&bubble.text),
+            Some(bubble) if !self.menu && self.quick.is_none() && self.files.is_empty() && self.question.is_none() && self.invite.is_none() => bubble_width(&bubble.text),
             _ => OVERLAY_MIN_W,
         }
         .min(self.win_w);
@@ -1191,6 +1207,8 @@ impl OverlayFrame {
             root = root.child(region.child(with_tail_shift(shift, || pop(files_card(&self.files, &on), self.pops))));
         } else if let Some(question) = &self.question {
             root = root.child(region.child(with_tail_shift(shift, || pop(question_card(question, &on), self.pops))));
+        } else if let Some(invite) = &self.invite {
+            root = root.child(region.child(with_tail_shift(shift, || pop(invite_card(invite, &self.name, &on), self.pops))));
         } else if let Some(bubble) = &self.bubble {
             root = root.child(region.child(with_tail_shift(shift, || pop(bubble_card(bubble, &on), self.pops))));
         }
@@ -1279,6 +1297,7 @@ impl Desktop {
         let overlay = self.pet.view.overlay.as_ref()?;
         let cursor = native::cursor()?;
         let overlay_h = overlay.window_size[1] / overlay.scale;
+        let overlay_w = overlay.window_size[0] / overlay.scale;
         let local = point(
             (cursor.0 as f32 - overlay.window_origin[0]) / overlay.scale,
             (cursor.1 as f32 - overlay.window_origin[1]) / overlay.scale,
@@ -1297,14 +1316,29 @@ impl Desktop {
             || !self.pet.fun.files.is_empty()
             || self.pet.view.actions
             || self.pet.view.quick.is_some()
-            || self.pet.bubble.is_some();
+            || self.pet.bubble.is_some()
+            || self.pet.games.invite.is_some();
         let band = self.pet_card_room();
         let (w, h) = self.pet.size();
         let cards_under = cards_below(origin.y, h, overlay_h, self.pet.view.actions);
+        // The card's real span: centred on her, slid back on screen near an
+        // edge (the same rule the window draws it with).
+        let lone_bubble = !self.pet.view.menu
+            && self.pet.view.quick.is_none()
+            && self.pet.fun.files.is_empty()
+            && self.pet_question().is_none()
+            && self.pet.games.invite.is_none();
+        let card_w = match &self.pet.bubble {
+            Some(bubble) if lone_bubble => bubble_width(&bubble.text),
+            _ => OVERLAY_MIN_W,
+        }
+        .min(overlay_w);
+        let card_left = (origin.x + w / 2. - card_w / 2.).clamp(0., (overlay_w - card_w).max(0.));
         let interactive = inside
             && ((card_open
                 && if cards_under { local.y >= origin.y + h && local.y < origin.y + h + band } else { local.y < origin.y && local.y >= origin.y - band }
-                && (local.x - (origin.x + w / 2.)).abs() <= OVERLAY_MIN_W / 2.)
+                && local.x >= card_left
+                && local.x < card_left + card_w)
                 || self.pet.art.as_ref().is_some_and(|art| {
                     // Not the part hidden behind a window while she peeks.
                     let (x, y) = (local.x - origin.x, local.y - origin.y);
@@ -1822,6 +1856,7 @@ fn menu_card(
                         .justify_center()
                         .gap_1()
                         .flex_wrap()
+                        .child(link("pet-menu-games", tr("一起玩"), PetAction::Games))
                         .child(link("pet-menu-persona", tr("设定"), PetAction::Persona))
                         .when(prefs.brain.enabled, |links| links.child(link("pet-menu-brain", tr("聊聊天"), PetAction::Brain)))
                         .child(link("pet-menu-gallery", tr("换宠物"), PetAction::Gallery))
@@ -2565,6 +2600,81 @@ fn question_card(
                                 .on_click(on_click(&on(PetAction::OpenQuestion))),
                         ),
                 ),
+        )
+        .child(soft_tail())
+}
+
+/// She asks the owner to play: a game (or a few to pick from) and "not now".
+fn invite_card(invite: &super::pet_game_view::Invite, name: &str, on: &impl Fn(PetAction) -> Listener) -> Stateful<Div> {
+    let mut choices = div().flex().flex_wrap().gap(px(6.));
+    for (index, (label, _)) in invite.choices.iter().enumerate() {
+        choices = choices.child(
+            div()
+                .id(("pet-game-choice", index))
+                .px(px(12.))
+                .py(px(5.))
+                .rounded_full()
+                .bg(fixed(if index == 0 { 0xffd49a } else { PEACH }))
+                .text_color(fixed(COCOA))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .hover(|style| style.bg(fixed(0xffc078)))
+                .child(label.clone())
+                .on_click(on_click(&on(PetAction::GameAccept(index)))),
+        );
+    }
+    choices = choices.child(
+        div()
+            .id("pet-game-decline")
+            .px(px(12.))
+            .py(px(5.))
+            .rounded_full()
+            .text_color(fixed(COCOA_SOFT))
+            .cursor_pointer()
+            .hover(|style| style.bg(fixed(PEACH)).text_color(fixed(COCOA)))
+            .child(tr("不了"))
+            .on_click(on_click(&on(PetAction::GameDecline))),
+    );
+    div()
+        .id("pet-game-invite")
+        .occlude()
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(
+            panel()
+                .w(px(268.))
+                .p(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().text_size(px(15.)).child("🎮"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(fixed(CORAL))
+                                .text_ellipsis()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(crate::i18n::format_text!("「{}」想和你玩", "{} wants to play", name)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .line_height(px(19.))
+                        .text_color(fixed(COCOA))
+                        .child(invite.text.clone()),
+                )
+                .child(choices),
         )
         .child(soft_tail())
 }

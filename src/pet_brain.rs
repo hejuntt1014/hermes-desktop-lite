@@ -75,6 +75,8 @@ pub(super) struct Brain {
     owner_turn: bool,
     /// The pending turn answers the owner's quick-ask question.
     asking: bool,
+    /// The pending turn answers a game's question (`pet.ask`).
+    pub game_asking: bool,
     persona_dirty: bool,
     attach_failures: u32,
     focus: Option<Focus>,
@@ -130,6 +132,7 @@ impl Brain {
         self.owner_turn = false;
         self.inbox.clear();
         self.asking = false;
+        self.game_asking = false;
         self.persona_dirty = false;
     }
 }
@@ -250,6 +253,7 @@ impl Desktop {
         self.pet_outfit_pending(cx);
         self.pet_share_tick(cx);
         self.pet_habits_tick();
+        self.pet_games_tick(cx);
         if !self.pet_brain_ready() {
             return;
         }
@@ -441,6 +445,14 @@ impl Desktop {
         Some(path)
     }
 
+    fn pet_games_skill_file() -> Option<PathBuf> {
+        let dir = std::env::temp_dir().join("hermes-pet-skill");
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = dir.join("pet-games-SKILL.md");
+        std::fs::write(&path, crate::pet_games::SKILL_MD).ok()?;
+        Some(path)
+    }
+
     fn pet_brain_birth(&mut self, key: &str, cx: &mut Context<Self>) {
         let prefs = self.settings.display.pet.brain.clone();
         let slug = self.pet_look();
@@ -553,6 +565,14 @@ impl Desktop {
             summary => summary,
         };
         let habits = (habits_now != soul.rules_told).then(|| habits_now.clone());
+        let games_now = self.pet_games_catalog();
+        let games = (!games_now.is_empty() && games_now != soul.games_told).then(|| games_now.clone());
+        let games_skill_stale = soul.games_skill < crate::pet_games::SKILL_VERSION;
+        let mut games_skill = None;
+        if games_skill_stale && let Some(path) = Self::pet_games_skill_file() {
+            files.push(path);
+            games_skill = Some(crate::pet_games::skill_brief(&self.pet_slug(), is_english()));
+        }
         let diary = {
             use chrono::Timelike;
             chrono::Local::now().hour() >= 21
@@ -579,6 +599,8 @@ impl Desktop {
                 addendum,
                 diary,
                 habits,
+                games,
+                games_skill: games_skill.clone(),
             },
             lang(),
         );
@@ -586,6 +608,10 @@ impl Desktop {
             let soul = self.pet_soul();
             soul.contract = pet_mind::CONTRACT_VERSION;
             soul.rules_told = habits_now;
+            soul.games_told = games_now;
+            if games_skill.is_some() {
+                soul.games_skill = crate::pet_games::SKILL_VERSION;
+            }
             if diary {
                 soul.diary_asked = today;
             }
@@ -611,6 +637,39 @@ impl Desktop {
         self.pet.brain.asking = true;
         self.pet_brain_send(&key, pet_mind::ask_message(question, lang()), files, cx);
         true
+    }
+
+    /// Tell the brain something on the owner's behalf; its reply is read
+    /// like any other. False when it can't take a message right now.
+    pub(super) fn pet_brain_tell(&mut self, text: String, cx: &mut Context<Self>) -> bool {
+        let Some(key) = self.pet_brain_idle() else { return false };
+        self.pet_brain_send(&key, text, Vec::new(), cx);
+        true
+    }
+
+    /// A game asks the brain something; false when it can't answer now.
+    pub(super) fn pet_brain_game_ask(&mut self, text: String, cx: &mut Context<Self>) -> bool {
+        let Some(key) = self.pet_brain_idle() else { return false };
+        self.pet.brain.game_asking = true;
+        self.pet_brain_send(&key, text, Vec::new(), cx);
+        true
+    }
+
+    /// The games she can invite to, as the brain should hear them.
+    fn pet_games_catalog(&self) -> String {
+        let english = is_english();
+        let soul = self.settings.display.pet.souls.get(&self.pet_slug());
+        let games: Vec<(String, String, String)> = self
+            .pet
+            .games
+            .catalog
+            .iter()
+            .map(|game| {
+                let record = soul.and_then(|soul| soul.games.get(&game.id)).cloned().unwrap_or_default();
+                (game.id.clone(), game.name(english).to_owned(), record.line(english))
+            })
+            .collect();
+        crate::pet_games::catalog(&games, english)
     }
 
     /// The brain conversation, when it can take a message right now.
@@ -680,6 +739,9 @@ impl Desktop {
         if let Some(feel) = reply.feel.clone() {
             self.pet_feel(feel);
         }
+        if let Some(invite) = reply.game.clone() {
+            self.pet_game_invite(invite, true);
+        }
     }
 
     fn pet_brain_answered(&mut self, key: &str, payload: &Value, cx: &mut Context<Self>) {
@@ -735,7 +797,27 @@ impl Desktop {
         self.pet_teach_settled(&learned);
         let owner_turn = std::mem::take(&mut self.pet.brain.owner_turn) || self.pet.brain.waiting.is_none();
         let asked = std::mem::take(&mut self.pet.brain.asking);
+        let game_asked = std::mem::take(&mut self.pet.brain.game_asking);
         self.pet.brain.waiting = None;
+        if game_asked {
+            let answer = string(payload, "text");
+            let reply = pet_mind::parse_reply(answer, unix_now());
+            let fallback = || {
+                let plain = answer.trim();
+                (!plain.is_empty() && !plain.contains("<pet>")).then(|| Value::from(plain.chars().take(2000).collect::<String>()))
+            };
+            self.pet_game_answer(reply.game_reply.clone().or_else(|| reply.say.clone().map(Value::from)).or_else(fallback));
+            if let Some(emote) = &reply.emote {
+                self.pet_play_emote(emote);
+            }
+            if reply.game_reply.is_some()
+                && let Some(say) = reply.say
+            {
+                self.pet_say(say, None, BubbleKind::Info);
+            }
+            self.pet_repaint(cx);
+            return;
+        }
         if asked {
             self.pet_brain_answered(key, payload, cx);
             return;

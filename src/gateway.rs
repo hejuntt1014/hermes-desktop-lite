@@ -82,6 +82,14 @@ pub(crate) fn managed_upload_unavailable(error: &anyhow::Error) -> bool {
     ))
 }
 
+/// The gateway answered that the file or folder doesn't exist (a missing
+/// API endpoint is something else).
+pub(crate) fn is_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<HttpFailure>()
+        .is_some_and(|failure| matches!(failure.status, StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST) && !failure.missing_endpoint())
+}
+
 pub(crate) fn missing_stored_session(error: &anyhow::Error) -> bool {
     error.downcast_ref::<HttpFailure>().is_some_and(|failure| {
         failure.status == StatusCode::NOT_FOUND

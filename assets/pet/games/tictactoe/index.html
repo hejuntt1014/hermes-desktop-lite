@@ -1,0 +1,285 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Tic-tac-toe</title><style>
+  :root { --accent:#7c6bd6; --soft:#ece9fb; --ink:#2c2a3d; }
+  html, body { margin:0; height:100%; overflow:hidden; background:transparent;
+    font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", sans-serif; }
+  body { color: var(--ink); display:flex; align-items:center; justify-content:center; }
+  #app { width:100%; height:100%; display:flex; flex-direction:column; align-items:center;
+    justify-content:space-between; padding:14px 16px 12px; box-sizing:border-box; }
+  header { width:100%; display:flex; align-items:baseline; justify-content:space-between; }
+  h1 { font-size:17px; margin:0; letter-spacing:.4px; }
+  #score { font-size:12px; opacity:.62; font-variant-numeric:tabular-nums; }
+  #board { display:grid; grid-template-columns:repeat(3, 1fr); grid-template-rows:repeat(3, 1fr);
+    gap:8px; width:300px; height:300px; padding:8px; border-radius:22px; background:var(--soft); }
+  .cell { border:0; padding:0; border-radius:14px; background:#fff; cursor:pointer; min-width:0; min-height:0;
+    display:flex; align-items:center; justify-content:center; font-size:44px; font-weight:700;
+    line-height:1; overflow:hidden; transition: transform .12s ease, background .15s ease; color:var(--ink); }
+  .cell:hover:not(:disabled) { transform:translateY(-1px); background:#fffdfa; }
+  .cell:disabled { cursor:default; }
+  .cell.x { color:#3b6fe0; }
+  .cell.o { color:#e2689a; background:#fff5fa; font-size:36px; }
+  .cell.win { background:#fff2c9; box-shadow: inset 0 0 0 3px #f0c85a; }
+  .cell.pop { animation:pop .18s ease-out; }
+  @keyframes pop { from { transform:scale(.72); opacity:.5; } to { transform:scale(1); opacity:1; } }
+  #status { height:20px; font-size:13px; opacity:.8; text-align:center; }
+  footer { display:flex; gap:8px; align-items:center; }
+  .pill { border:0; border-radius:999px; padding:7px 13px; font:inherit; font-size:12px;
+    cursor:pointer; background:rgba(0,0,0,.07); color:var(--ink); }
+  .pill.on { background:var(--accent); color:#fff; }
+  .pill.ghost { background:transparent; border:1px solid rgba(0,0,0,.18); }
+</style></head><body>
+<div id="app">
+  <header>
+    <h1 id="title">井字棋</h1>
+    <div id="score">0 : 0</div>
+  </header>
+  <div id="board"></div>
+  <div id="status"></div>
+  <footer id="bar"></footer>
+</div>
+<script>
+(() => {
+  const pet = window.pet || { info: { lang: "zh", name: "小可酱", theme: {} }, say(){}, move(){}, note(){}, end(){}, save(){}, close(){} };
+  const theme = pet.info.theme || {};
+  for (const [k, v] of Object.entries(theme)) document.documentElement.style.setProperty("--" + k, v);
+  const zh = pet.info.lang !== "en";
+  const T = (a, b) => (zh ? a : b);
+  const name = pet.info.name || T("她", "Pet");
+  const saved = pet.info.saved || {};
+
+  const LINES = [[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
+  const board = document.getElementById("board");
+  const statusEl = document.getElementById("status");
+  const scoreEl = document.getElementById("score");
+  const bar = document.getElementById("bar");
+  document.getElementById("title").textContent = T("井字棋", "Tic-tac-toe");
+
+  const DIFFS = [
+    { id: "easy", zh: "简单", en: "Easy" },
+    { id: "normal", zh: "普通", en: "Normal" },
+    { id: "hard", zh: "困难", en: "Hard" },
+  ];
+  let difficulty = DIFFS.some(d => d.id === saved.difficulty) ? saved.difficulty : "normal";
+  let cells = new Array(9).fill(0);      // 0 empty, 1 owner, 2 pet
+  let over = false, busy = false, turn = 1;
+  let wins = { w: saved.w || 0, l: saved.l || 0, d: saved.d || 0 };
+
+  function drawScore() {
+    scoreEl.textContent = T(
+      "你 " + wins.w + " · 平 " + wins.d + " · " + name + " " + wins.l,
+      "You " + wins.w + " · draw " + wins.d + " · " + name + " " + wins.l
+    );
+  }
+
+  function renderBoard() {
+    board.innerHTML = "";
+    for (let i = 0; i < 9; i++) {
+      const b = document.createElement("button");
+      b.className = "cell" + (cells[i] === 1 ? " x" : cells[i] === 2 ? " o" : "");
+      b.type = "button";
+      b.textContent = cells[i] === 1 ? "✕" : cells[i] === 2 ? "🐾" : "";
+      b.disabled = over || cells[i] !== 0 || turn !== 1;
+      b.onclick = () => ownerPlay(i);
+      board.appendChild(b);
+    }
+  }
+
+  function paintWin(line) {
+    const nodes = board.children;
+    line.forEach(i => nodes[i] && nodes[i].classList.add("win"));
+  }
+
+  function winnerOf(state) {
+    for (const line of LINES) {
+      const [a, b, c] = line;
+      if (state[a] && state[a] === state[b] && state[a] === state[c]) return { who: state[a], line };
+    }
+    return state.includes(0) ? null : { who: 0, line: null };
+  }
+
+  function say(text) { try { pet.say(text); } catch (e) {} }
+  function move(name) { try { pet.move(name); } catch (e) {} }
+
+  function finish(who, line) {
+    over = true;
+    renderBoard();
+    if (line) paintWin(line);
+    if (who === 1) {
+      wins.w++; drawScore();
+      statusEl.textContent = T("主人赢了！好厉害…", "You won! Wow…");
+      say(T("呜…这局你赢了", "Aw… you got me"));
+      move("sad");
+      pet.end({ result: "win", summary: T("主人三连获胜", "Owner got three in a row") });
+    } else if (who === 2) {
+      wins.l++; drawScore();
+      statusEl.textContent = T(name + "赢啦～", name + " wins!");
+      say(T("嘿嘿，我赢啦～", "Hehe, I win!"));
+      move("happy");
+      pet.end({ result: "lose", summary: T("你三连获胜", "You got three in a row") });
+    } else {
+      wins.d++; drawScore();
+      statusEl.textContent = T("平局～再来一局？", "A draw! Again?");
+      say(T("平局！再来一局嘛", "A draw! One more?"));
+      move("think");
+      pet.end({ result: "draw", summary: T("棋盘下满了", "The board filled up") });
+    }
+    persist();
+    addRestart();
+  }
+
+  function persist() {
+    try { pet.save({ difficulty, w: wins.w, l: wins.l, d: wins.d }); } catch (e) {}
+  }
+
+  function addRestart() {
+    const btn = document.createElement("button");
+    btn.className = "pill on";
+    btn.textContent = T("再来一局", "Play again");
+    btn.onclick = () => startRound(true);
+    bar.querySelectorAll(".restart").forEach(n => n.remove());
+    btn.classList.add("restart");
+    bar.appendChild(btn);
+  }
+
+  function startRound(again) {
+    cells = new Array(9).fill(0);
+    over = false; busy = false; turn = 1;
+    bar.querySelectorAll(".restart").forEach(n => n.remove());
+    renderBoard();
+    drawScore();
+    statusEl.textContent = T("你先走～", "Your move first");
+    if (again) say(T("来吧，这次我不会输！", "Come on, I won't lose this time!"));
+  }
+
+  function bestScore(state, player) {
+    const out = winnerOf(state);
+    if (out) {
+      if (out.who === 2) return 10 - state.filter(v => v).length;
+      if (out.who === 1) return -10 + state.filter(v => v).length;
+      return 0;
+    }
+    const maxing = player === 2;
+    let best = maxing ? -Infinity : Infinity;
+    for (let i = 0; i < 9; i++) {
+      if (state[i]) continue;
+      state[i] = player;
+      const val = bestScore(state, player === 1 ? 2 : 1);
+      state[i] = 0;
+      best = maxing ? Math.max(best, val) : Math.min(best, val);
+    }
+    return best;
+  }
+
+  function scoredMoves(state) {
+    const moves = [];
+    for (let i = 0; i < 9; i++) {
+      if (state[i]) continue;
+      state[i] = 2;
+      moves.push({ i, score: bestScore(state, 1) });
+      state[i] = 0;
+    }
+    return moves;
+  }
+
+  function winningMove(state, player) {
+    for (let i = 0; i < 9; i++) {
+      if (state[i]) continue;
+      state[i] = player;
+      const won = LINES.some(l => l.every(k => state[k] === player));
+      state[i] = 0;
+      if (won) return i;
+    }
+    return -1;
+  }
+
+  function pickMove() {
+    const empty = cells.map((v, i) => (v ? -1 : i)).filter(i => i >= 0);
+    if (!empty.length) return -1;
+    const randomPick = () => empty[Math.floor(Math.random() * empty.length)];
+
+    if (difficulty === "easy") {
+      // 简单: 看见自己的必胜有机会才走, 否则随手
+      const win = winningMove(cells.slice(), 2);
+      if (win >= 0 && Math.random() < 0.5) return win;
+      return randomPick();
+    }
+
+    const scored = scoredMoves(cells.slice());
+    const best = Math.max(...scored.map(m => m.score));
+    const top = scored.filter(m => m.score === best).map(m => m.i);
+
+    if (difficulty === "normal") {
+      const win = winningMove(cells.slice(), 2);
+      if (win >= 0) return win;
+      const block = winningMove(cells.slice(), 1);
+      if (block >= 0 && Math.random() < 0.85) return block;
+      return Math.random() < 0.55 ? top[Math.floor(Math.random() * top.length)] : randomPick();
+    }
+    return top[Math.floor(Math.random() * top.length)];
+  }
+
+  function petTurn() {
+    busy = true;
+    statusEl.textContent = T(name + "在想…", name + " is thinking…");
+    move("think");
+    setTimeout(() => {
+      const i = pickMove();
+      if (i < 0) return;
+      cells[i] = 2;
+      const cell = board.children[i];
+      if (cell) { cell.classList.add("pop"); }
+      busy = false;
+      turn = 1;
+      const out = winnerOf(cells);
+      if (out) { finish(out.who, out.line); return; }
+      renderBoard();
+      statusEl.textContent = T("轮到你了～", "Your turn");
+    }, 380);
+  }
+
+  function ownerPlay(i) {
+    if (over || busy || turn !== 1 || cells[i]) return;
+    cells[i] = 1;
+    const out = winnerOf(cells);
+    if (out) {
+      turn = 0;
+      renderBoard();
+      finish(out.who, out.line);
+      return;
+    }
+    turn = 2;
+    renderBoard();
+    petTurn();
+  }
+
+  function buildBar() {
+    bar.innerHTML = "";
+    for (const d of DIFFS) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "pill" + (d.id === difficulty ? " on" : "");
+      b.textContent = T(d.zh, d.en);
+      b.onclick = () => {
+        difficulty = d.id;
+        persist();
+        buildBar();
+        statusEl.textContent = T("难度换好啦～", "Difficulty set");
+      };
+      bar.appendChild(b);
+    }
+    const quit = document.createElement("button");
+    quit.type = "button";
+    quit.className = "pill ghost";
+    quit.textContent = T("不玩了", "Quit");
+    quit.onclick = () => {
+      try { pet.end({ result: "quit", summary: T("主人没下完就收起了棋盘", "The owner put the board away") }); } catch (e) {}
+      try { pet.close(); } catch (e) {}
+    };
+    bar.appendChild(quit);
+  }
+
+  buildBar();
+  startRound(false);
+  statusEl.textContent = T("你先走～", "Your move first");
+  say(T("来下井字棋吧！", "Let's play tic-tac-toe!"));
+})();
+</script></body></html>

@@ -158,7 +158,7 @@ impl MoveRule {
         let ascii = |text: String| -> String {
             text.to_lowercase()
                 .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == ':')
                 .take(40)
                 .collect()
         };

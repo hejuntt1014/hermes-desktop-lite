@@ -21,7 +21,7 @@ macro_rules! moves {
     };
 }
 
-const MOVES: [Move; 13] = moves![
+const MOVES: [Move; 15] = moves![
     ("held", "被拎起", 4, 1795957870),
     ("dizzy", "头晕", 6, 1795958167),
     ("fall", "掉落", 4, 1795958208),
@@ -35,6 +35,8 @@ const MOVES: [Move; 13] = moves![
     ("spin", "转圈圈", 8, 1795974745),
     ("typing", "打字", 6, 1795974745),
     ("peek", "偷看", 4, 1795975218),
+    ("yawn", "打哈欠", 4, 1796008866),
+    ("pull", "拉东西", 6, 1796010821),
 ];
 
 /// Habits she starts with; her brain adjusts them later.

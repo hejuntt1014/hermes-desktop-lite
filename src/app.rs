@@ -163,6 +163,10 @@ mod pet_share;
 mod pet_adopt;
 #[path = "pet_habits.rs"]
 mod pet_habits;
+#[path = "pet_game_view.rs"]
+mod pet_game_view;
+#[path = "pet_game_sync.rs"]
+mod pet_game_sync;
 
 enum Call {
     Create {

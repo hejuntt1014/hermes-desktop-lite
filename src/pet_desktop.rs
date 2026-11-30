@@ -87,10 +87,12 @@ enum Next {
     Lurk { target: isize },
     /// Hop onto a window's top at (x, y), then lurk in it.
     HopInto { x: f32, y: f32, target: isize },
-    Push { target: isize, dir: f32 },
+    /// Palms on the window's edge facing `dir`; `pull`: walk backwards
+    /// and drag it back on screen instead.
+    Push { target: isize, dir: f32, pull: bool },
     /// Walk up an invisible slope to (x, y) beside a window that hangs
     /// above her, then push it.
-    RampPush { target: isize, dir: f32, x: f32, y: f32 },
+    RampPush { target: isize, dir: f32, pull: bool, x: f32, y: f32 },
     Greet,
     Prank,
 }
@@ -118,12 +120,13 @@ enum Mode {
     /// `ground`: her feet where she slipped in; `drop`: where she peeks, as
     /// feet below the window's top.
     Peeking { target: isize, started: Instant, cycles: u32, edge: f32, left_edge: bool, below: bool, ground: f32, drop: f32 },
-    Pushing { target: isize, until: Instant, dir: f32, carried: f32 },
+    /// `pull`: the push pose, walking backwards and dragging it along.
+    Pushing { target: isize, until: Instant, dir: f32, pull: bool, carried: f32 },
     /// Sunk into a window from its top (at `entry` from its left), peeking
     /// out at `spot` a few times, then back up where she went in.
     Lurking { target: isize, started: Instant, cycles: u32, entry: f32, spot: Spot },
     /// Walking up a slope through the air to push a window from its side.
-    Ramp { from: (f32, f32), to: (f32, f32), started: Instant, secs: f32, target: isize, dir: f32 },
+    Ramp { from: (f32, f32), to: (f32, f32), started: Instant, secs: f32, target: isize, dir: f32, pull: bool },
 }
 
 /// The part of the screen where she may show (physical px): peeking from
@@ -714,8 +717,14 @@ impl Desktop {
                 self.pet_place_feet(at.0, at.1, metrics, cx);
                 return Some(pose);
             }
-            Mode::Pushing { target, until, dir, carried } => {
-                if now >= until || pet_windows::window(target).is_none() {
+            Mode::Pushing { target, until, dir, pull, carried } => {
+                // Pulled all the way back on screen: done.
+                let home = pull
+                    && pet_windows::window(target).is_some_and(|rect| {
+                        let bounds = self.pet_world_bounds();
+                        rect.left >= bounds.left && rect.right <= bounds.right
+                    });
+                if now >= until || home || pet_windows::window(target).is_none() {
                     if self.pet.world.ground.is_none() {
                         // Pushed from up a slope: nothing under her now.
                         self.pet_world_fall(None);
@@ -725,32 +734,34 @@ impl Desktop {
                     }
                     return None;
                 }
-                let step = dir * PUSH_SPEED * metrics.scale * dt;
+                let step = if pull { -dir } else { dir } * PUSH_SPEED * metrics.scale * dt;
                 let total = carried + step;
                 let whole = total.trunc();
                 if whole != 0. {
                     pet_windows::nudge_window(target, whole, 0.);
                 }
-                self.pet.world.mode = Mode::Pushing { target, until, dir, carried: total - whole };
+                self.pet.world.mode = Mode::Pushing { target, until, dir, pull, carried: total - whole };
                 let (x, y) = (self.pet.world.body.x + step, self.pet.world.body.y);
                 self.pet_place_feet(x, y, metrics, cx);
                 self.pet.world.moving = true;
-                let mut pose = match self.pet.move_rows.contains_key("push") {
-                    true => self.pet_pose("push", dir < 0., PetState::Run),
+                // Pulling has its own move once she has learned it.
+                let name = if pull && self.pet.move_rows.contains_key("pull") { "pull" } else { "push" };
+                let mut pose = match self.pet.move_rows.contains_key(name) {
+                    true => self.pet_pose(name, dir < 0., PetState::Run),
                     false => self.pet_run_pose(dir < 0.),
                 };
                 pose.moving = true;
                 pose.pace = 1.4;
                 return Some(pose);
             }
-            Mode::Ramp { from, to, started, secs, target, dir } => {
+            Mode::Ramp { from, to, started, secs, target, dir, pull } => {
                 let t = (now.duration_since(started).as_secs_f32() / secs).min(1.);
                 let (x, y) = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
                 self.pet_place_feet(x, y, metrics, cx);
                 self.pet.world.moving = true;
                 if t >= 1. || pet_windows::window(target).is_none() {
                     if pet_windows::window(target).is_some() {
-                        self.pet_world_arrive(Next::Push { target, dir }, metrics, now);
+                        self.pet_world_arrive(Next::Push { target, dir, pull }, metrics, now);
                     } else {
                         self.pet_world_fall(None);
                     }
@@ -1128,28 +1139,32 @@ impl Desktop {
                 let ground = world.body.y;
                 world.mode = Mode::Peeking { target: taskbar, started: now, cycles, edge, left_edge: false, below: true, ground, drop: 0. };
             }
-            Next::Push { target, dir } => {
+            Next::Push { target, dir, pull } => {
                 self.pet_want_pose("push");
-                if self.pet.move_rows.contains_key("push") {
-                    self.pet_want_guide("push");
+                if pull {
+                    self.pet_want_pose("pull");
                 }
-                // Palms on the window's edge, where the guide line was drawn.
+                let name = if pull && self.pet.move_rows.contains_key("pull") { "pull" } else { "push" };
+                if self.pet.move_rows.contains_key(name) {
+                    self.pet_want_guide(name);
+                }
+                // Hands on the window's edge, where the guide line was drawn.
                 if let Some(rect) = pet_windows::window(target)
-                    && let Some(x) = self.pet_edge_x("push", dir < 0., if dir > 0. { rect.left } else { rect.right }, metrics)
+                    && let Some(x) = self.pet_edge_x(name, dir < 0., if dir > 0. { rect.left } else { rect.right }, metrics)
                 {
                     self.pet.world.body.x = x;
                 }
                 let world = &mut self.pet.world;
-                let until = now + Duration::from_millis(1300);
-                world.mode = Mode::Pushing { target, until, dir, carried: 0. };
+                let until = now + Duration::from_millis(if pull { 4000 } else { 1300 });
+                world.mode = Mode::Pushing { target, until, dir, pull, carried: 0. };
             }
-            Next::RampPush { target, dir, x, y } => {
+            Next::RampPush { target, dir, pull, x, y } => {
                 let world = &mut self.pet.world;
                 let from = (world.body.x, world.body.y);
                 let distance = ((x - from.0).powi(2) + (y - from.1).powi(2)).sqrt();
                 let secs = distance / (pet_roam::WALK_SPEED * metrics.scale * 1.3);
                 world.ground = None;
-                world.mode = Mode::Ramp { from, to: (x, y), started: now, secs: secs.max(0.2), target, dir };
+                world.mode = Mode::Ramp { from, to: (x, y), started: now, secs: secs.max(0.2), target, dir, pull };
             }
             Next::Greet => {
                 self.pet_play_emote("wave");
@@ -1320,18 +1335,22 @@ impl Desktop {
                     continue;
                 }
                 for (edge, dir) in [(win.rect.left, 1.), (win.rect.right, -1.)] {
+                    // Its far side already off screen: pushing would lose it,
+                    // so she pulls it back instead (and likes doing that more).
+                    let far = if dir > 0. { win.rect.right > bounds.right } else { win.rect.left < bounds.left };
+                    let weight = if far { 9. } else { 4. };
                     let stand = edge - dir * metrics.half;
                     if stand - metrics.half < bounds.left || stand + metrics.half > bounds.right || (stand - x).abs() > reach(900.) {
                         continue;
                     }
                     if rise < 12. * s {
                         if stand >= left && stand <= right {
-                            options.push((stand, Next::Push { target: win.id, dir }, 4.));
+                            options.push((stand, Next::Push { target: win.id, dir, pull: far }, weight));
                         }
                     } else {
                         // Start the slope back from the window, on her ground.
                         let start = (stand - dir * rise * 0.9).clamp(left, right.max(left));
-                        options.push((start, Next::RampPush { target: win.id, dir, x: stand, y: feet }, 4.));
+                        options.push((start, Next::RampPush { target: win.id, dir, pull: far, x: stand, y: feet }, weight));
                     }
                 }
             }

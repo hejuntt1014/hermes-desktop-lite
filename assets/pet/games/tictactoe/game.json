@@ -1,0 +1,13 @@
+{
+  "id": "tictactoe",
+  "name": "井字棋",
+  "name_en": "Tic-tac-toe",
+  "icon": "⭕",
+  "about": "三连一线就赢",
+  "about_en": "Three in a row wins",
+  "help": "轮流在 3×3 的格子里落子，先把三个自己的棋子连成一条直线（横、竖、斜）的一方获胜。你先手画叉，她画爪印。",
+  "help_en": "Take turns marking a 3x3 grid. First to line up three marks (row, column, diagonal) wins. You play X and go first; the pet plays paw prints.",
+  "width": 460,
+  "height": 540,
+  "version": 1
+}

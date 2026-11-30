@@ -58,6 +58,8 @@ pub(super) enum Filter {
 pub(super) struct Gallery {
     pub loading: bool,
     pub loaded: bool,
+    /// The gateway has no pet API at all (a backend from before pets).
+    pub unsupported: bool,
     pub enabled: bool,
     pub active: String,
     pub pets: Vec<Entry>,
@@ -135,9 +137,16 @@ impl Desktop {
         let gallery = &mut self.pet.gallery;
         gallery.loading = false;
         if let Some(error) = error {
-            self.pet.error = Some(rpc_error(error).into());
+            let message = rpc_error(error).to_lowercase();
+            gallery.unsupported = error["code"].as_i64() == Some(-32601)
+                || ["method not found", "unknown method", "no such method", "not implemented"].iter().any(|hint| message.contains(hint));
+            if !gallery.unsupported {
+                self.pet.error = Some(rpc_error(error).into());
+            }
+            cx.notify();
             return;
         }
+        gallery.unsupported = false;
         gallery.loaded = true;
         gallery.enabled = response["enabled"] == true;
         gallery.active = string(response, "active").to_owned();

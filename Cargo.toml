@@ -41,6 +41,11 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 zip = { version = "9", default-features = false }
 
+# Pet games run in the system's own web view (WebView2 on Windows, WKWebView
+# on macOS); Linux opens them in the default browser instead.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+wry = { version = "0.58", default-features = false }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 raw-window-handle = "0.6"
 x11rb = "0.13"

@@ -433,6 +433,12 @@ pub struct PetSoul {
     pub rules: Vec<crate::pet_rules::MoveRule>,
     /// The habits as the brain last heard them, so changes are passed on.
     pub rules_told: String,
+    /// Games played on this device, by game id (with each game's own saved record).
+    pub games: std::collections::BTreeMap<String, crate::pet_games::GameStats>,
+    /// Version of the game-making skill already handed to the brain.
+    pub games_skill: u32,
+    /// The games she can invite to, as the brain last heard them.
+    pub games_told: String,
 }
 
 /// What a pet shares across devices through the gateway: the moves it learned
@@ -689,6 +695,8 @@ pub struct PlayPrefs {
     pub system: bool,
     /// Do moves by herself, by the habits her brain set.
     pub habits: bool,
+    /// She may invite the owner to play a game.
+    pub invite_games: bool,
     pub focus_minutes: u32,
     pub break_minutes: u32,
 }
@@ -708,6 +716,7 @@ impl Default for PlayPrefs {
             quiet: true,
             system: true,
             habits: true,
+            invite_games: true,
             focus_minutes: 25,
             break_minutes: 5,
         }
@@ -717,7 +726,7 @@ impl Default for PlayPrefs {
 /// Poses the pet can teach itself, with what to draw. Behaviours use them
 /// when learned and fall back to the built-in rows otherwise.
 /// (name, zh label, en label, prompt for the image model, frames)
-pub const POSES: [(&str, &str, &str, &str, u32); 11] = [
+pub const POSES: [(&str, &str, &str, &str, u32); 12] = [
     ("sit", "坐下", "Sit", "seen from the front, sitting on a guide line: one straight horizontal line of pure magenta #FF00FF, a thin hairline exactly 3 pixels thick, runs across the whole image at the same height in every frame; her bottom rests right on top of it, thighs level, lower legs hanging straight down in front of it; relaxed, small idle sway of the dangling feet. The line is the only magenta in the picture; draw no seat, shelf or ledge", 4),
     ("climb", "爬墙", "Climb", "seen from the side, climbing straight up a vertical surface on her right: in every frame one straight vertical line of pure magenta #FF00FF, a thin hairline exactly 3 pixels thick, runs the full image height just right of her, and her hands and the toes of her shoes touch it; alternating limbs reaching up. The line is the only magenta in the picture; draw no wall, pole or ladder", 6),
     ("hang", "挂着", "Hang", "hanging by both hands from a guide line: one straight horizontal line of pure magenta #FF00FF, a thin hairline exactly 3 pixels thick, runs across the whole image near the top at the same height in every frame; her hands grip it, arms straight up, legs dangling and gently swinging. The line is the only magenta in the picture; draw no bar, ledge or rope", 4),
@@ -728,6 +737,7 @@ pub const POSES: [(&str, &str, &str, &str, u32); 11] = [
     ("eat", "吃东西", "Eat", "eating a small fish snack happily with both hands, chewing", 6),
     ("peek", "偷看", "Peek", "seen from the front, peeking round a corner: in every frame one straight vertical hairline about 3 pixels thick (pure magenta #FF00FF) runs the full image height and is the corner's edge. Draw her WHOLE body from head to feet in every frame, never cut off at the line: she stands just left of the line and leans so that her head, one shoulder and one hand curled around the line stick out to the right of it, the rest of her stays left of it; curious face, small head tilts. Transparent background; draw no wall, only her and the line", 4),
     ("push", "推东西", "Push", "seen from the side facing right, pushing hard with both palms flat against a guide line: in every frame one straight vertical line of pure magenta #FF00FF, a thin hairline exactly 3 pixels thick, runs the full image height just right of her and both palms press on it; she leans forward, feet braced, straining. There is nothing else: no box, no wall, no object; the line is the only magenta in the picture", 6),
+    ("pull", "拉东西", "Pull", "seen from the side facing right, pulling hard: in every frame one straight vertical line of pure magenta #FF00FF, a thin hairline exactly 3 pixels thick, runs the full image height just right of her and both hands grip it at chest height; she leans back away from it, arms stretched, heels dug in, stepping backwards to the left, straining. There is nothing else: no rope, no door, no wall, no object; the line is the only magenta in the picture", 6),
     ("held", "被拎起", "Held", "being lifted up by the back of the collar, legs dangling, surprised, arms limp", 4),
 ];
 

@@ -1,0 +1,387 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gomoku</title>
+<style>
+  :root {
+    --accent: #8f6fd8;
+    --soft: #f1ebfc;
+    --ink: #4a3970;
+    --wood: #f2c27a;
+    --wood-dark: #d99a4a;
+    --line: #8a5a2b;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    font-family: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+    color: var(--ink); user-select: none; -webkit-user-select: none;
+  }
+  body { display: flex; gap: 14px; padding: 4px 2px 2px 2px; }
+  #boardWrap {
+    flex: none; width: 424px; height: 424px; padding: 10px;
+    border-radius: 16px;
+    background: linear-gradient(160deg, #f7d394, var(--wood) 55%, #eab066);
+    box-shadow: 0 0 0 3px #f6d9a6 inset, 0 4px 0 var(--wood-dark), 0 8px 18px rgba(120, 70, 20, .18);
+  }
+  canvas { display: block; width: 404px; height: 404px; cursor: pointer; border-radius: 6px; }
+  canvas.wait { cursor: progress; }
+  #side { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 9px; padding-top: 2px; }
+  .player {
+    display: flex; align-items: center; gap: 8px; height: 46px; padding: 0 10px;
+    border-radius: 14px; background: #fff; border: 2px solid var(--soft);
+    font-weight: 700; font-size: 14px; position: relative;
+  }
+  .player.turn { border-color: var(--accent); box-shadow: 0 2px 0 color-mix(in srgb, var(--accent) 35%, transparent); }
+  .player .stone { width: 20px; height: 20px; border-radius: 50%; flex: none; }
+  .player .tag { font-weight: 500; font-size: 12px; opacity: .7; }
+  .player .crown { position: absolute; right: 8px; top: -9px; font-size: 16px; display: none; }
+  .player.lead .crown { display: block; }
+  .black { background: radial-gradient(circle at 35% 30%, #6b6b6b, #141414 60%); }
+  .white { background: radial-gradient(circle at 35% 30%, #ffffff, #d9d4cc 75%); box-shadow: 0 0 0 1px #c9c2b6 inset; }
+  #status {
+    min-height: 40px; padding: 9px 10px; border-radius: 12px; text-align: center;
+    background: var(--soft); font-weight: 700; font-size: 13.5px; line-height: 1.35;
+  }
+  .row { display: flex; gap: 8px; }
+  button {
+    font: inherit; font-weight: 700; font-size: 13px; color: var(--ink);
+    height: 36px; border-radius: 12px; border: 2px solid var(--soft); background: #fff;
+    cursor: pointer; flex: 1; transition: transform .08s, background .15s;
+  }
+  #side > button { flex: none; }
+  button:hover { background: var(--soft); }
+  button:active { transform: translateY(1px); }
+  button:disabled { opacity: .45; cursor: default; transform: none; background: #fff; }
+  button.primary {
+    background: var(--accent); border-color: var(--accent); color: #fff;
+    box-shadow: 0 3px 0 color-mix(in srgb, var(--accent) 60%, #000);
+  }
+  button.primary:hover { filter: brightness(1.06); background: var(--accent); }
+  .levels { display: flex; padding: 3px; gap: 3px; border-radius: 12px; background: var(--soft); }
+  .levels button { height: 28px; border: none; background: transparent; font-size: 12px; border-radius: 9px; }
+  .levels button.on { background: #fff; box-shadow: 0 1px 0 rgba(0,0,0,.08); }
+  #score { text-align: center; font-size: 12px; opacity: .75; margin-top: auto; }
+</style>
+</head>
+<body>
+<div id="boardWrap"><canvas id="board" width="404" height="404"></canvas></div>
+<div id="side">
+  <div class="player" id="pPet"><span class="stone" id="sPet"></span><span id="nPet"></span><span class="tag" id="tPet"></span><span class="crown">👑</span></div>
+  <div class="player" id="pYou"><span class="stone" id="sYou"></span><span id="nYou"></span><span class="tag" id="tYou"></span><span class="crown">👑</span></div>
+  <div id="status"></div>
+  <div class="row"><button id="undo"></button><button id="resign"></button></div>
+  <button id="again" class="primary"></button>
+  <div class="levels" id="levels"></div>
+  <div id="score"></div>
+</div>
+<script>
+(() => {
+  // Outside Lite (opened on its own) everything still works, quietly.
+  const pet = window.pet || {
+    info: { name: "Pet", lang: "en", saved: null, theme: null },
+    say() {}, move() {}, note() {}, end() {}, save() {}, close() {},
+  };
+  const info = pet.info || {};
+  const en = info.lang === "en";
+  const T = (zh, english) => (en ? english : zh);
+  const name = info.name || T("她", "Pet");
+  if (info.theme) {
+    const root = document.documentElement.style;
+    if (info.theme.accent) root.setProperty("--accent", info.theme.accent);
+    if (info.theme.soft) root.setProperty("--soft", info.theme.soft);
+    if (info.theme.ink) root.setProperty("--ink", info.theme.ink);
+  }
+
+  const N = 15, SIZE = 404, PAD = 20, CELL = (SIZE - PAD * 2) / (N - 1);
+  const EMPTY = 0, BLACK = 1, WHITE = 2;
+  const saved = Object.assign({ you: 0, her: 0, draws: 0, level: 1, youFirst: true }, info.saved || {});
+  let board, history, you, her, turn, over, undos, thinking, hover = null;
+  let saidDanger = false, saidFour = false;
+
+  const canvas = document.getElementById("board");
+  const ctx = canvas.getContext("2d");
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = SIZE * dpr; canvas.height = SIZE * dpr;
+  ctx.scale(dpr, dpr);
+  const $ = (id) => document.getElementById(id);
+
+  // ---- texts -------------------------------------------------------------
+  $("nPet").textContent = name;
+  $("nYou").textContent = T("你", "You");
+  $("undo").textContent = T("↶ 悔棋", "↶ Undo");
+  $("resign").textContent = T("⚑ 认输", "⚑ Resign");
+  $("again").textContent = T("⟳ 再来一局", "⟳ New game");
+  const levelNames = [T("简单", "Easy"), T("普通", "Normal"), T("困难", "Hard")];
+  levelNames.forEach((label, index) => {
+    const button = document.createElement("button");
+    button.textContent = label;
+    button.onclick = () => { saved.level = index; persist(); paintLevels(); };
+    $("levels").appendChild(button);
+  });
+  function paintLevels() {
+    [...$("levels").children].forEach((button, index) => button.classList.toggle("on", index === saved.level));
+  }
+  const pick = (list) => list[Math.floor(Math.random() * list.length)];
+  const lines = {
+    yourTurn: [T("轮到你落子啦！", "Your move!")],
+    thinking: [T(`${name}在想…`, `${name} is thinking…`)],
+    danger: [T("呜…被你逼急了！", "Eek, you've got me cornered!"), T("等等等等，让我想想！", "Wait wait, let me think!"), T("这步好险！", "That was close!")],
+    four: [T("嘿嘿，要连上啦～", "Hehe, almost five~"), T("看我的！", "Watch this!")],
+    herWin: [T("我赢啦！再来再来～", "I win! Again, again~"), T("嘿嘿，承让啦～", "Hehe, good game~")],
+    youWin: [T("呜…你好厉害", "Aww… you're good"), T("下次一定赢回来！", "I'll win the next one!")],
+    undo: [T("又悔棋！", "Undo again?!"), T("好吧好吧，让你一步", "Fine, take it back")],
+    resign: [T("这就认输啦？", "Giving up already?")],
+    draw: [T("平局！势均力敌嘛", "A draw! Evenly matched")],
+  };
+
+  // ---- game flow ---------------------------------------------------------
+  function newGame() {
+    board = Array.from({ length: N }, () => new Array(N).fill(EMPTY));
+    history = [];
+    you = saved.youFirst ? BLACK : WHITE;
+    her = you === BLACK ? WHITE : BLACK;
+    turn = BLACK; over = false; undos = 0; thinking = false;
+    saidDanger = false; saidFour = false;
+    $("sYou").className = "stone " + (you === BLACK ? "black" : "white");
+    $("sPet").className = "stone " + (her === BLACK ? "black" : "white");
+    $("tYou").textContent = you === BLACK ? T("（黑棋）", "(black)") : T("（白棋）", "(white)");
+    $("tPet").textContent = her === BLACK ? T("（黑棋）", "(black)") : T("（白棋）", "(white)");
+    $("again").classList.remove("primary");
+    paint(); refresh();
+    if (turn === her) herMove();
+  }
+
+  function refresh() {
+    $("pYou").classList.toggle("turn", !over && turn === you);
+    $("pPet").classList.toggle("turn", !over && turn === her);
+    $("pYou").classList.toggle("lead", saved.you > saved.her);
+    $("pPet").classList.toggle("lead", saved.her > saved.you);
+    $("undo").disabled = over || thinking || !history.some((move) => move.who === you);
+    $("resign").disabled = over || history.length < 2;
+    $("again").classList.toggle("primary", over);
+    canvas.classList.toggle("wait", thinking);
+    if (!over) $("status").textContent = thinking ? pick(lines.thinking) : pick(lines.yourTurn);
+    $("score").textContent = T(`你 ${saved.you} : ${saved.her} ${name}`, `You ${saved.you} : ${saved.her} ${name}`) + (saved.draws ? T(` · 平 ${saved.draws}`, ` · ${saved.draws} draws`) : "");
+    paintLevels();
+  }
+
+  function persist() { pet.save(saved); }
+
+  function place(x, y, who) {
+    board[y][x] = who;
+    history.push({ x, y, who });
+    turn = who === BLACK ? WHITE : BLACK;
+    paint();
+    if (fiveFrom(x, y, who)) return finish(who === you ? "win" : "lose");
+    if (history.length === N * N) return finish("draw");
+    return false;
+  }
+
+  function finish(result) {
+    over = true; thinking = false;
+    const moves = history.length;
+    if (result === "win") { saved.you++; $("status").textContent = T("🎉 你赢了！", "🎉 You win!"); pet.move("sad"); pet.say(pick(lines.youWin)); }
+    else if (result === "lose") { saved.her++; $("status").textContent = T(`${name}赢了！`, `${name} wins!`); pet.move("happy"); pet.say(pick(lines.herWin)); }
+    else { saved.draws++; $("status").textContent = T("平局", "Draw"); pet.say(pick(lines.draw)); }
+    saved.youFirst = !saved.youFirst;
+    persist();
+    const level = levelNames[saved.level];
+    const summary = en
+      ? `${result === "win" ? "Owner won" : result === "lose" ? "Pet won" : "Draw"} in ${moves} moves, ${level}, owner played ${you === BLACK ? "black" : "white"}${undos ? `, ${undos} undos` : ""}`
+      : `${result === "win" ? "主人赢" : result === "lose" ? "你赢" : "平局"}，共 ${moves} 手，难度${level}，主人执${you === BLACK ? "黑" : "白"}${undos ? `，悔棋 ${undos} 次` : ""}`;
+    pet.end({ result, score: { you: saved.you, her: saved.her }, summary });
+    refresh();
+    return true;
+  }
+
+  function herMove() {
+    thinking = true; refresh();
+    const delay = 380 + Math.random() * 520;
+    setTimeout(() => {
+      if (over) return;
+      const [x, y] = choose(her);
+      thinking = false;
+      if (place(x, y, her)) return;
+      if (!saidFour && longest(x, y, her) >= 4) { saidFour = true; pet.say(pick(lines.four)); }
+      refresh();
+    }, delay);
+  }
+
+  canvas.addEventListener("mousemove", (event) => {
+    const spot = cellAt(event);
+    const key = spot && spot.join(",");
+    if (key !== (hover && hover.join(","))) { hover = spot; paint(); }
+  });
+  canvas.addEventListener("mouseleave", () => { hover = null; paint(); });
+  canvas.addEventListener("click", (event) => {
+    if (over || thinking || turn !== you) return;
+    const spot = cellAt(event);
+    if (!spot || board[spot[1]][spot[0]] !== EMPTY) return;
+    if (place(spot[0], spot[1], you)) return;
+    // She notices when you build a real threat.
+    if (!saidDanger && longest(spot[0], spot[1], you) >= 4) {
+      saidDanger = true; pet.say(pick(lines.danger)); pet.move("think");
+    }
+    herMove();
+  });
+  $("undo").onclick = () => {
+    if (over || thinking) return;
+    // Take back her reply and your move.
+    while (history.length) {
+      const move = history.pop();
+      board[move.y][move.x] = EMPTY;
+      if (move.who === you) break;
+    }
+    turn = you; undos++;
+    if (undos === 1 || undos % 3 === 0) pet.say(pick(lines.undo));
+    pet.note(T("主人悔了一步棋", "The owner took a move back"));
+    paint(); refresh();
+  };
+  $("resign").onclick = () => { if (!over) { pet.say(pick(lines.resign)); finish("lose"); } };
+  $("again").onclick = () => {
+    if (!over && history.length >= 2) {
+      // Starting over mid-game counts as giving up this one.
+      pet.end({ result: "quit", summary: T(`主人中途重开（下到第 ${history.length} 手）`, `The owner restarted mid-game (move ${history.length})`) });
+    }
+    newGame();
+  };
+
+  function cellAt(event) {
+    const rect = canvas.getBoundingClientRect();
+    const x = Math.round((event.clientX - rect.left - PAD) / CELL);
+    const y = Math.round((event.clientY - rect.top - PAD) / CELL);
+    return x >= 0 && y >= 0 && x < N && y < N ? [x, y] : null;
+  }
+
+  // ---- rules -------------------------------------------------------------
+  const DIRS = [[1, 0], [0, 1], [1, 1], [1, -1]];
+  const inside = (x, y) => x >= 0 && y >= 0 && x < N && y < N;
+  function run(x, y, dx, dy, who) {
+    let count = 0;
+    for (let i = 1; i < 5; i++) {
+      const nx = x + dx * i, ny = y + dy * i;
+      if (!inside(nx, ny) || board[ny][nx] !== who) break;
+      count++;
+    }
+    return count;
+  }
+  function longest(x, y, who) {
+    return Math.max(...DIRS.map(([dx, dy]) => 1 + run(x, y, dx, dy, who) + run(x, y, -dx, -dy, who)));
+  }
+  const fiveFrom = (x, y, who) => longest(x, y, who) >= 5;
+
+  // ---- her mind: five-in-a-window scoring --------------------------------
+  // Every run of five cells through an empty point is scored by what it
+  // holds; the point worth most (for her, and to block you) is played.
+  const MINE = [7, 35, 800, 15000, 800000];
+  const THEIRS = [7, 15, 400, 1800, 100000];
+  function pointScore(x, y, me, weightMine = 1, weightTheirs = 1) {
+    let total = 0;
+    for (const [dx, dy] of DIRS) {
+      for (let start = -4; start <= 0; start++) {
+        let mine = 0, theirs = 0, ok = true;
+        for (let i = 0; i < 5; i++) {
+          const nx = x + dx * (start + i), ny = y + dy * (start + i);
+          if (!inside(nx, ny)) { ok = false; break; }
+          const cell = board[ny][nx];
+          if (cell === me) mine++; else if (cell !== EMPTY) theirs++;
+        }
+        if (!ok || (mine && theirs)) continue;
+        total += mine ? MINE[mine] * weightMine : theirs ? THEIRS[theirs] * weightTheirs : 7;
+      }
+    }
+    return total;
+  }
+  function candidates() {
+    const list = [];
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+      if (board[y][x] !== EMPTY) continue;
+      let near = false;
+      for (let dy = -2; dy <= 2 && !near; dy++) for (let dx = -2; dx <= 2; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if (inside(nx, ny) && board[ny][nx] !== EMPTY) { near = true; break; }
+      }
+      if (near) list.push([x, y]);
+    }
+    return list;
+  }
+  function wins(x, y, who) {
+    board[y][x] = who; const five = fiveFrom(x, y, who); board[y][x] = EMPTY; return five;
+  }
+  function choose(me) {
+    if (!history.length) return [7, 7];
+    const them = me === BLACK ? WHITE : BLACK;
+    const spots = candidates();
+    // Never miss a win, and (except when easy) never miss a block.
+    for (const [x, y] of spots) if (wins(x, y, me)) return [x, y];
+    if (saved.level > 0 || Math.random() < 0.7) for (const [x, y] of spots) if (wins(x, y, them)) return [x, y];
+    const defense = [0.55, 1, 1.15][saved.level];
+    let scored = spots.map(([x, y]) => ({ x, y, s: pointScore(x, y, me, 1, defense) }));
+    scored.sort((a, b) => b.s - a.s);
+    if (saved.level === 2) {
+      // Look one reply ahead among the best few.
+      scored = scored.slice(0, 8).map((move) => {
+        board[move.y][move.x] = me;
+        let reply = 0;
+        for (const [x, y] of candidates()) reply = Math.max(reply, pointScore(x, y, them, 1, 0.6));
+        board[move.y][move.x] = EMPTY;
+        return { ...move, s: move.s - reply * 0.35 };
+      }).sort((a, b) => b.s - a.s);
+    }
+    if (saved.level === 0) {
+      const pool = scored.slice(0, 5);
+      const move = pool[Math.floor(Math.random() * pool.length)];
+      return [move.x, move.y];
+    }
+    // A little variety between equally good points.
+    const best = scored[0].s;
+    const ties = scored.filter((move) => move.s >= best * 0.97).slice(0, 3);
+    const move = ties[Math.floor(Math.random() * ties.length)];
+    return [move.x, move.y];
+  }
+
+  // ---- drawing -----------------------------------------------------------
+  const at = (i) => PAD + i * CELL;
+  function stone(x, y, who, alpha = 1) {
+    const cx = at(x), cy = at(y), r = CELL * 0.44;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.shadowColor = "rgba(60,30,0,.35)"; ctx.shadowBlur = 3; ctx.shadowOffsetY = 1.5;
+    const gradient = ctx.createRadialGradient(cx - r * 0.35, cy - r * 0.4, r * 0.1, cx, cy, r);
+    if (who === BLACK) { gradient.addColorStop(0, "#707070"); gradient.addColorStop(0.55, "#1c1c1c"); gradient.addColorStop(1, "#050505"); }
+    else { gradient.addColorStop(0, "#ffffff"); gradient.addColorStop(0.7, "#ece8e1"); gradient.addColorStop(1, "#cfc8bc"); }
+    ctx.fillStyle = gradient;
+    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+  function paint() {
+    ctx.clearRect(0, 0, SIZE, SIZE);
+    ctx.strokeStyle = "#8a5a2b"; ctx.lineWidth = 1;
+    for (let i = 0; i < N; i++) {
+      ctx.beginPath(); ctx.moveTo(at(0), at(i) + 0.5); ctx.lineTo(at(N - 1), at(i) + 0.5); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(at(i) + 0.5, at(0)); ctx.lineTo(at(i) + 0.5, at(N - 1)); ctx.stroke();
+    }
+    ctx.lineWidth = 2; ctx.strokeRect(at(0), at(0), at(N - 1) - at(0), at(N - 1) - at(0));
+    ctx.fillStyle = "#6b4220";
+    for (const [x, y] of [[3, 3], [11, 3], [7, 7], [3, 11], [11, 11]]) {
+      ctx.beginPath(); ctx.arc(at(x) + 0.5, at(y) + 0.5, 3.2, 0, Math.PI * 2); ctx.fill();
+    }
+    if (!board) return;
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) if (board[y][x]) stone(x, y, board[y][x]);
+    const last = history[history.length - 1];
+    if (last) {
+      const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#8f6fd8";
+      ctx.strokeStyle = accent; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(at(last.x), at(last.y), CELL * 0.56, 0, Math.PI * 2); ctx.stroke();
+    }
+    if (hover && !over && !thinking && turn === you && board[hover[1]][hover[0]] === EMPTY) stone(hover[0], hover[1], you, 0.4);
+  }
+
+  newGame();
+})();
+</script>
+</body>
+</html>

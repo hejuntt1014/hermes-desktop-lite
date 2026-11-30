@@ -109,6 +109,13 @@ impl Desktop {
     }
 
     fn pet_habit_play(&mut self, name: &str) -> bool {
+        if let Some(game) = name.strip_prefix("game:") {
+            if self.pet_game(game).is_none() || self.pet.games.invite.is_some() || self.pet_game_open_now() {
+                return false;
+            }
+            self.pet_game_invite(crate::pet_games::Invite { game: game.to_owned(), say: None }, false);
+            return true;
+        }
         // A game move (peek, push, climb, sit…) is the whole game or nothing:
         // its strip alone, played on the spot, would make no sense.
         if let Some(play) = world_play(name) {

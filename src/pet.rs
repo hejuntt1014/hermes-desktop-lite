@@ -300,6 +300,52 @@ pub struct PetArt {
     pub body_half: f32,
     /// Where guide lines put each learned move's seat or wall edge.
     pub guides: std::collections::HashMap<String, crate::pet_moves::Guides>,
+    /// Her main colour (0xRRGGBB): the game frame and its stickers follow it.
+    pub accent: u32,
+}
+
+/// Her main colour: the most common clearly coloured hue in the first idle
+/// frame (skin, outlines and greys don't count), averaged within its bucket.
+fn accent_color(sheet: &image::RgbaImage, cell_w: u32, cell_h: u32, row: u32) -> u32 {
+    const BUCKETS: usize = 24;
+    let mut sums = [[0f64; 4]; BUCKETS];
+    let top = row * cell_h;
+    for y in top..(top + cell_h).min(sheet.height()) {
+        for x in 0..cell_w.min(sheet.width()) {
+            let [r, g, b, a] = sheet.get_pixel(x, y).0;
+            if a < 200 {
+                continue;
+            }
+            let (rf, gf, bf) = (f64::from(r) / 255., f64::from(g) / 255., f64::from(b) / 255.);
+            let (max, min) = (rf.max(gf).max(bf), rf.min(gf).min(bf));
+            let (light, chroma) = ((max + min) / 2., max - min);
+            if chroma < 0.18 || !(0.25..=0.88).contains(&light) {
+                continue;
+            }
+            let hue = if max == rf {
+                ((gf - bf) / chroma).rem_euclid(6.)
+            } else if max == gf {
+                (bf - rf) / chroma + 2.
+            } else {
+                (rf - gf) / chroma + 4.
+            } * 60.;
+            // Skin and hair-blonde tones are everywhere and say little.
+            if (15.0..45.0).contains(&hue) && light > 0.6 {
+                continue;
+            }
+            let bucket = ((hue / 360. * BUCKETS as f64) as usize).min(BUCKETS - 1);
+            let sum = &mut sums[bucket];
+            sum[0] += f64::from(r);
+            sum[1] += f64::from(g);
+            sum[2] += f64::from(b);
+            sum[3] += 1.;
+        }
+    }
+    let Some(best) = sums.iter().max_by(|a, b| a[3].total_cmp(&b[3])).filter(|sum| sum[3] >= 30.) else {
+        return 0x9b7fd6;
+    };
+    let channel = |i: usize| ((best[i] / best[3]).round() as u32).min(255);
+    (channel(0) << 16) | (channel(1) << 8) | channel(2)
 }
 
 /// Find a blink in the idle row: the frame whose eye area has clearly fewer
@@ -447,6 +493,7 @@ impl PetArt {
             cell_w,
             cell_h,
         );
+        let accent = accent_color(&pixels, cell_w, cell_h, idle as u32);
         for pixel in pixels.pixels_mut() {
             pixel.0.swap(0, 2);
         }
@@ -462,6 +509,7 @@ impl PetArt {
                 foot_gap,
                 body_half,
                 guides,
+                accent,
             },
             fitted,
         ))

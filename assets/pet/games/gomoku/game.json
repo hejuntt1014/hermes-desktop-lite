@@ -1,0 +1,13 @@
+{
+  "id": "gomoku",
+  "name": "五子棋",
+  "name_en": "Gomoku",
+  "icon": "⚫",
+  "about": "15×15 棋盘，先连成五子的一方获胜。",
+  "about_en": "15×15 board; first to get five in a row wins.",
+  "help": "轮到你时点棋盘落子，横、竖、斜任意方向先连成五子就赢。黑棋先走，每局轮换先后手。「悔棋」撤回你和她的上一步，「认输」直接结束这一局。",
+  "help_en": "On your turn, click the board to place a stone. Five in a row in any direction wins. Black moves first; you take turns going first each game. Undo takes back your last move and hers; Resign ends the game.",
+  "width": 620,
+  "height": 436,
+  "version": 1
+}

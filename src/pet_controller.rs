@@ -159,6 +159,7 @@ pub(super) struct PetRuntime {
     pub share: super::pet_share::Share,
     pub adopt: super::pet_adopt::Adopt,
     pub habits: super::pet_habits::Habits,
+    pub games: super::pet_game_view::Games,
 }
 
 #[derive(Default)]
@@ -498,6 +499,10 @@ impl Desktop {
     }
 
     pub(super) fn pet_say(&mut self, text: String, session: Option<String>, kind: BubbleKind) {
+        // While a game is open she talks in its window.
+        if self.pet_game_says(&text, kind) {
+            return;
+        }
         if !self.settings.display.pet.bubbles {
             return;
         }

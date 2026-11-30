@@ -22,6 +22,8 @@ mod pet_world;
 mod pet_roam;
 mod pet_rules;
 mod pet_bundle;
+mod pet_games;
+mod pet_game_server;
 mod reasoning;
 mod session;
 mod session_activity;
