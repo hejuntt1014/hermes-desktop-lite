@@ -43,7 +43,7 @@ const QUICK_ROOM: f32 = 160.;
 /// Room the menu needs.
 const MENU_ROOM: f32 = 452.;
 /// Room the question card needs above the sprite.
-const QUESTION_ROOM: f32 = 250.;
+const QUESTION_ROOM: f32 = 300.;
 /// The desktop window always reserves the tallest card's room.
 const FULL_ROOM: f32 = if MENU_ROOM > QUESTION_ROOM + ACTION_ROOM { MENU_ROOM } else { QUESTION_ROOM + ACTION_ROOM };
 /// Room the hover buttons need above the head.
@@ -89,6 +89,10 @@ pub(super) enum PetAction {
     GameDecline,
     /// Menu: ask her to play.
     Games,
+    /// A choice on a step-by-step question card.
+    AskPick(usize),
+    AskNext,
+    AskBack,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -131,7 +135,7 @@ struct Quick {
 }
 
 pub(super) struct Overlay {
-    handle: WindowHandle<Root>,
+    pub handle: WindowHandle<Root>,
     view: Entity<PetOverlay>,
     pub hwnd: Option<isize>,
     /// Desktop geometry in physical pixels on Windows (logical elsewhere).
@@ -296,6 +300,9 @@ impl Desktop {
             PetAction::FileCancel => self.pet_files_cancel(),
             PetAction::GameAccept(index) => self.pet_game_accept(index, cx),
             PetAction::GameDecline => self.pet_game_decline(),
+            PetAction::AskPick(index) => self.pet_ask_pick(index, cx),
+            PetAction::AskNext => self.pet_ask_next(cx),
+            PetAction::AskBack => self.pet_ask_back(cx),
             PetAction::Games => {
                 self.pet.view.menu = false;
                 self.pet_game_offer();
@@ -2488,6 +2495,9 @@ fn question_card(
     question: &super::pet_question::PetQuestion,
     on: &impl Fn(PetAction) -> Listener,
 ) -> Stateful<Div> {
+    if let Some(step) = &question.rich {
+        return step_card(question, step, on);
+    }
     let mut choices = div().flex().flex_wrap().gap(px(6.));
     for (index, (label, _)) in question.choices.iter().enumerate() {
         choices = choices.child(
@@ -2598,6 +2608,181 @@ fn question_card(
                                 .hover(|style| style.bg(fixed(0xffc078)))
                                 .child(open_label)
                                 .on_click(on_click(&on(PetAction::OpenQuestion))),
+                        ),
+                ),
+        )
+        .child(soft_tail())
+}
+
+/// A clarify answered one question at a time: choices as chips (ticked for
+/// multi-select), a slim "other" field, and next / send.
+fn step_card(
+    question: &super::pet_question::PetQuestion,
+    step: &super::pet_question::RichStep,
+    on: &impl Fn(PetAction) -> Listener,
+) -> Stateful<Div> {
+    let mut choices = div().flex().flex_wrap().gap(px(6.));
+    for (index, (label, picked, recommended)) in step.choices.iter().enumerate() {
+        choices = choices.child(
+            div()
+                .id(("pet-ask-choice", index))
+                .px(px(10.))
+                .py(px(4.))
+                .rounded_full()
+                .border_1()
+                .border_color(fixed(if *picked { 0xf0a050 } else { 0xf3d9b5 }))
+                .bg(fixed(if *picked { 0xffd49a } else { 0xfffaf2 }))
+                .text_color(fixed(COCOA))
+                .font_weight(if *picked { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::MEDIUM })
+                .cursor_pointer()
+                .hover(|style| style.bg(fixed(0xffe2b8)))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .children((step.multi && *picked).then_some("✓"))
+                .child(label.clone())
+                .children(recommended.then(|| div().text_size(px(10.)).text_color(fixed(COCOA_SOFT)).child(tr("推荐"))))
+                .on_click(on_click(&on(PetAction::AskPick(index)))),
+        );
+    }
+    let link = |id: &'static str, label: &'static str, action: PetAction| {
+        div()
+            .id(id)
+            .px(px(8.))
+            .py(px(3.))
+            .rounded_full()
+            .text_size(px(11.))
+            .text_color(fixed(COCOA_SOFT))
+            .cursor_pointer()
+            .hover(|style| style.bg(fixed(PEACH)).text_color(fixed(COCOA)))
+            .child(label)
+            .on_click(on_click(&on(action)))
+    };
+    let kind = if step.choices.is_empty() {
+        tr("填一下")
+    } else if step.multi {
+        tr("可多选")
+    } else {
+        tr("选一个")
+    };
+    div()
+        .id("pet-question")
+        .occlude()
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(
+            panel()
+                .w(px(288.))
+                .p(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .size(px(18.))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(fixed(0xf59e0b))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.))
+                                .font_weight(gpui::FontWeight::BLACK)
+                                .text_color(fixed(0xffffff))
+                                .child("?"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(fixed(CORAL))
+                                .text_ellipsis()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(crate::i18n::format_text!("「{}」想问你", "\u{201c}{}\u{201d} asks", question.title)),
+                        )
+                        .children((step.total > 1).then(|| {
+                            div().text_size(px(11.)).text_color(fixed(COCOA_SOFT)).child(format!("{}/{}", step.index + 1, step.total))
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .max_h(px(54.))
+                                .overflow_hidden()
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(fixed(COCOA))
+                                .child(question.text.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .rounded(px(4.))
+                                .bg(fixed(PEACH))
+                                .text_size(px(10.))
+                                .text_color(fixed(COCOA_SOFT))
+                                .child(kind),
+                        ),
+                )
+                .children((!step.choices.is_empty()).then_some(choices))
+                .child(
+                    // Clicking into the field makes the pet window take the keyboard.
+                    div()
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.activate_window())
+                        .child(
+                            Input::new(&step.input)
+                                .small()
+                                .appearance(false)
+                                .px(px(8.))
+                                .h(px(26.))
+                                .rounded(px(7.))
+                                .border_1()
+                                .border_color(fixed(0xf3d9b5))
+                                .bg(fixed(0xffffff))
+                                .text_size(px(12.)),
+                        ),
+                )
+                .children(step.empty.then(|| div().text_size(px(11.)).text_color(fixed(0xdc2626)).child(tr("请至少回答一个问题。"))))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .children((step.index > 0).then(|| link("pet-ask-back", tr("上一个"), PetAction::AskBack)))
+                        .child(link("pet-question-later", tr("稍后"), PetAction::Snooze))
+                        .child(link("pet-question-open", tr("打开会话"), PetAction::OpenQuestion))
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .id("pet-ask-next")
+                                .px(px(12.))
+                                .py(px(4.))
+                                .rounded_full()
+                                .text_size(px(12.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .bg(fixed(0xffd49a))
+                                .text_color(fixed(COCOA))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(fixed(0xffc078)))
+                                .child(if step.last { tr("提交") } else { tr("下一个") })
+                                .on_click(on_click(&on(PetAction::AskNext))),
                         ),
                 ),
         )

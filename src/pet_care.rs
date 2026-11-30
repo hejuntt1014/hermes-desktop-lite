@@ -101,6 +101,7 @@ impl Desktop {
 
     /// Slow bookkeeping on the animation clock: needs, sleep, nags.
     pub(super) fn pet_care_tick(&mut self, state: PetState, now: Instant, cx: &mut Context<Self>) {
+        self.pet_ask_sync(cx);
         if self.pet.care.flair.is_some_and(|flair| flair.until <= now) {
             self.pet.care.flair = None;
         }

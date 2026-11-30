@@ -790,8 +790,17 @@ impl Desktop {
                                                     },
                                         )
                                     }))
+                                    // A slim one-line field that grows with its text, in
+                                    // line with the choices above it.
                                     .child(div().min_w_0().flex_1().child(
-                                        super::view::text_area(&answer.field).disabled(busy),
+                                        gpui_component::input::Textarea::new(&answer.field)
+                                            .small()
+                                            .px(px(8.))
+                                            .py(px(2.))
+                                            .rounded(px(6.))
+                                            .text_size(px(13.))
+                                            .bg(rgb(0xffffff))
+                                            .disabled(busy),
                                     )),
                             )
                     },

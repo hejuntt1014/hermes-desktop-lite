@@ -160,6 +160,8 @@ pub(super) struct PetRuntime {
     pub adopt: super::pet_adopt::Adopt,
     pub habits: super::pet_habits::Habits,
     pub games: super::pet_game_view::Games,
+    /// A clarify being answered step by step on the pet's card.
+    pub ask: Option<super::pet_question::AskDraft>,
 }
 
 #[derive(Default)]
