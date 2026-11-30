@@ -1026,7 +1026,6 @@ impl Desktop {
             art: self.pet.art.clone()?,
             row: self.pet.row,
             frame: self.pet.frame,
-            tween: self.pet.tween,
             unread: self.pet.unread,
             menu: self.pet.view.menu,
             actions: self.pet.view.actions,
@@ -1067,7 +1066,6 @@ pub(super) struct OverlayFrame {
     art: std::sync::Arc<pet::PetArt>,
     row: usize,
     frame: u32,
-    tween: u32,
     unread: bool,
     menu: bool,
     actions: bool,
@@ -1127,7 +1125,7 @@ impl OverlayFrame {
             .w(px((shown_right - shown_left).max(0.)))
             .h(px((shown_bottom - shown_top).max(0.)))
             .overflow_hidden()
-            .child(sprite_frame(&self.art, self.row, self.frame, self.tween, self.w, self.h).absolute().left(px(-shown_left)).top(px(-shown_top)))
+            .child(sprite_cell(&self.art, self.row, self.frame, self.w, self.h).absolute().left(px(-shown_left)).top(px(-shown_top)))
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
@@ -1403,22 +1401,8 @@ impl Render for PetOverlay {
 /// the rounded on-screen cell adds up over dozens of rows (learned moves sit
 /// below the sheet) until a neighbouring row's feet show above her head.
 pub(super) fn sprite_cell(art: &pet::PetArt, row: usize, frame: u32, w: f32, h: f32) -> Div {
-    sprite_frame(art, row, frame, 0, w, h)
-}
-
-/// `sprite_cell`, or the `tween`th in-between after the frame (补帧) when
-/// there is one.
-pub(super) fn sprite_frame(art: &pet::PetArt, row: usize, frame: u32, tween: u32, w: f32, h: f32) -> Div {
-    let (image, cols, rows, col, row) = match art.tween_col(row, frame, tween) {
-        Some((tweens, col)) => (tweens.image.clone(), tweens.cols, tweens.rows, col, row as u32),
-        None => (
-            art.image.clone(),
-            art.cols,
-            art.rows,
-            frame.min(art.cols.saturating_sub(1)),
-            (row as u32).min(art.rows.saturating_sub(1)),
-        ),
-    };
+    let col = frame.min(art.cols.saturating_sub(1));
+    let row = (row as u32).min(art.rows.saturating_sub(1));
     div()
         .w(px(w))
         .h(px(h))
@@ -1426,19 +1410,19 @@ pub(super) fn sprite_frame(art: &pet::PetArt, row: usize, frame: u32, tween: u32
         .relative()
         .overflow_hidden()
         .child(
-            img(image)
+            img(art.image.clone())
                 .absolute()
                 .left(px(-(col as f32) * w))
                 .top(px(-(row as f32) * h))
-                .w(px(w * cols as f32))
-                .h(px(h * rows as f32))
+                .w(px(w * art.cols as f32))
+                .h(px(h * art.rows as f32))
                 .object_fit(ObjectFit::Fill),
         )
 }
 
 fn sprite(pet: &PetRuntime) -> Option<Div> {
     let (w, h) = pet.size();
-    Some(sprite_frame(pet.art.as_ref()?, pet.row, pet.frame, pet.tween, w, h))
+    Some(sprite_cell(pet.art.as_ref()?, pet.row, pet.frame, w, h))
 }
 
 /// The live pet fitted into a square box (settings preview).
@@ -1453,7 +1437,7 @@ pub(super) fn sprite_preview(pet: &PetRuntime, side: f32) -> Option<Div> {
             .flex()
             .items_center()
             .justify_center()
-            .child(sprite_frame(art, pet.row, pet.frame, pet.tween, w, h)),
+            .child(sprite_cell(art, pet.row, pet.frame, w, h)),
     )
 }
 

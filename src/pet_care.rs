@@ -395,16 +395,12 @@ impl Desktop {
         });
     }
 
-    /// The emote frame to draw now (and which of its in-betweens, with
-    /// 补帧), if one is playing.
-    pub(super) fn pet_emote_frame(&self, now: Instant) -> Option<(usize, u32, u32)> {
+    /// The emote frame to draw now, if one is playing.
+    pub(super) fn pet_emote_frame(&self, now: Instant) -> Option<(usize, u32)> {
         let emote = self.pet.care.emote?;
         let frame_ms = self.pet.layout.frame_ms(emote.frames).max(1);
-        let elapsed = now.duration_since(emote.started).as_millis() as u64;
-        let frame = (elapsed / frame_ms) as u32 % emote.frames;
-        let steps = u64::from(self.pet.art.as_ref().map_or(0, |art| art.tweens_in(emote.row))) + 1;
-        let tween = (elapsed % frame_ms * steps / frame_ms) as u32;
-        Some((emote.row, frame, tween))
+        let frame = (now.duration_since(emote.started).as_millis() as u64 / frame_ms) as u32 % emote.frames;
+        Some((emote.row, frame))
     }
 
     /// Needs, level and snacks for the pet's menu.

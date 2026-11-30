@@ -17,7 +17,6 @@ mod pet_life;
 mod pet_mind;
 mod pet_moves;
 mod pet_hd;
-mod pet_smooth;
 mod pet_senses;
 mod pet_windows;
 mod pet_world;

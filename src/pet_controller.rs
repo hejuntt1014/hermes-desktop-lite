@@ -118,8 +118,6 @@ struct ArtKey {
     device_scale: u32,
     /// Drawn from the redrawn (高清) sheet.
     sharp: bool,
-    /// With in-between frames (补帧).
-    smooth: bool,
     /// Each move by name and the drawing it holds: a redrawn move with the
     /// same name is new bytes, so the sheet is rebuilt.
     moves: Vec<(String, usize)>,
@@ -145,8 +143,6 @@ pub(super) struct PetRuntime {
     pub state: PetState,
     pub row: usize,
     pub frame: u32,
-    /// Which in-between after `frame` shows (0: the frame itself), with 补帧.
-    pub tween: u32,
     frame_at: Option<Instant>,
     pub bubble: Option<Bubble>,
     pub unread: bool,
@@ -489,7 +485,6 @@ impl Desktop {
                 self.pet.sheet = Some(Arc::new(bytes));
                 self.pet.meta = meta;
                 self.pet.frame = 0;
-                self.pet.tween = 0;
                 if resolve {
                     self.pet_share_sync(cx);
                 }
@@ -541,7 +536,6 @@ impl Desktop {
             self.pet.sheet = None;
         }
         self.pet.frame = 0;
-        self.pet.tween = 0;
         self.pet_decode(window, cx);
     }
 
@@ -554,10 +548,9 @@ impl Desktop {
         let Some(sheet) = self.pet.sheet.clone() else {
             return;
         };
-        let (sharp, tweens, moves) = self.pet_sharpened(&sheet, self.pet_move_strips(), window, cx);
+        let (sharp, moves) = self.pet_sharpened(&sheet, self.pet_move_strips(), window, cx);
         let key = ArtKey {
             sharp: sharp.is_some(),
-            smooth: tweens.is_some(),
             revision: self.pet.meta.revision.clone(),
             device_scale: self.pet_device_scale(window),
             moves: moves.iter().map(|(name, bytes, _)| (name.clone(), Arc::as_ptr(bytes) as usize)).collect(),
@@ -575,7 +568,7 @@ impl Desktop {
         let dpi = window.scale_factor();
         let cell = ((w * dpi).round() as u32, (h * dpi).round() as u32);
         let task = cx.background_executor().spawn(async move {
-            PetArt::decode_with_moves(&sheet, tweens.as_deref().map(Vec::as_slice), &layout, cell, &moves)
+            PetArt::decode_with_moves(&sheet, &layout, cell, &moves)
         });
         self.pet.decoding = Some(cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
@@ -854,9 +847,6 @@ impl Desktop {
             // moving keeps the feet in step with the glide.
             frame_ms = frame_ms.mul_f32(pose.pace);
         }
-        // With 补帧, a loop steps through each frame's in-betweens too.
-        let tweens = self.pet.art.as_ref().map_or(0, |art| art.tweens_in(row));
-        frame_ms /= tweens + 1;
         let mut changed = walking
             || fun_changed
             || hover_changed
@@ -865,17 +855,15 @@ impl Desktop {
         let standing = pose.is_none() && state == PetState::Idle;
         // A requested move plays even over the work pose.
         let emote = if pose.is_none() { self.pet_emote_frame(now) } else { None };
-        if let Some((row, frame, tween)) = emote {
-            if row != self.pet.row || frame != self.pet.frame || tween != self.pet.tween {
+        if let Some((row, frame)) = emote {
+            if row != self.pet.row || frame != self.pet.frame {
                 changed = true;
             }
             self.pet.row = row;
             self.pet.frame = frame;
-            self.pet.tween = tween;
             self.pet.state = state;
             self.pet.frame_at = None;
-            let steps = u64::from(self.pet.art.as_ref().map_or(0, |art| art.tweens_in(row))) + 1;
-            frame_ms = Duration::from_millis(self.pet.layout.frame_ms(self.pet.care.emote.map_or(1, |emote| emote.frames)) / 2 / steps);
+            frame_ms = Duration::from_millis(self.pet.layout.frame_ms(self.pet.care.emote.map_or(1, |emote| emote.frames)) / 2);
         } else if standing {
             // Standing still: hold the first idle frame and blink now and then,
             // instead of looping the whole-body idle sway.
@@ -891,31 +879,22 @@ impl Desktop {
             self.pet.row = row;
             self.pet.state = state;
             self.pet.frame = frame;
-            self.pet.tween = 0;
             frame_ms = if self.pet.care.asleep { Duration::from_millis(400) } else { self.pet_next_blink_event(now) };
         } else if let Some(frame) = pose.as_ref().and_then(|pose| pose.hold) {
-            changed |= row != self.pet.row || frame != self.pet.frame || self.pet.tween != 0;
+            changed |= row != self.pet.row || frame != self.pet.frame;
             self.pet.row = row;
             self.pet.frame = frame;
-            self.pet.tween = 0;
             self.pet.state = state;
         } else if row != self.pet.row || state != self.pet.state {
             self.pet.row = row;
             self.pet.state = state;
             self.pet.frame = 0;
-            self.pet.tween = 0;
             self.pet.frame_at = Some(now);
             changed = true;
         } else if self.pet.frame_at.is_none_or(|at| now.duration_since(at) >= frame_ms) {
-            if self.pet.tween < tweens {
-                self.pet.tween += 1;
-                changed = true;
-            } else {
-                let next = (self.pet.frame + 1) % frames;
-                changed |= next != self.pet.frame || self.pet.tween != 0;
-                self.pet.frame = next;
-                self.pet.tween = 0;
-            }
+            let next = (self.pet.frame + 1) % frames;
+            changed |= next != self.pet.frame;
+            self.pet.frame = next;
             // Advance the frame clock by exactly one frame (not to "now"), so
             // frames land evenly even though ticks arrive on a coarser grid;
             // resetting to now alternated 3- and 4-tick frames and the stride

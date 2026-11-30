@@ -312,18 +312,6 @@ pub struct PetArt {
     pub guides: std::collections::HashMap<String, crate::pet_moves::Guides>,
     /// Her main colour (0xRRGGBB): the game frame and its stickers follow it.
     pub accent: u32,
-    /// In-between frames (补帧, see `crate::pet_smooth`), at the same cell size.
-    pub tweens: Option<Tweens>,
-}
-
-/// The in-between sheet: row for row as the pet's sheet (not her learned
-/// moves), `TWEENS` cells after each of a row's frames.
-pub struct Tweens {
-    pub image: Arc<RenderImage>,
-    pub cols: u32,
-    pub rows: u32,
-    /// Frames leading each row, which have in-betweens after them.
-    frames: Vec<u32>,
 }
 
 /// Her main colour: the most common clearly coloured hue in the first idle
@@ -502,7 +490,7 @@ pub fn clear_key_fringe(sheet: &mut image::RgbaImage) {
 impl PetArt {
     pub fn decode(bytes: &[u8], layout: &SheetLayout, device_scale: f32) -> Result<Self> {
         let cell = |side: u32| (side as f32 * device_scale).round() as u32;
-        Ok(Self::decode_with_moves(bytes, None, layout, (cell(layout.frame_w), cell(layout.frame_h)), &[])?.0)
+        Ok(Self::decode_with_moves(bytes, layout, (cell(layout.frame_w), cell(layout.frame_h)), &[])?.0)
     }
 
     /// Decode the sheet with learned moves appended as extra rows below it.
@@ -510,10 +498,8 @@ impl PetArt {
     /// move that could be fitted as `(name, row, frames)`. `cell` is one
     /// frame's size on screen in device pixels: everything is resampled to it
     /// (never past the sheet's own cell), so a frame draws pixel for pixel.
-    /// `tweens` is the sheet's in-between sheet, when there is one.
     pub fn decode_with_moves(
         bytes: &[u8],
-        tweens: Option<&[u8]>,
         layout: &SheetLayout,
         cell: (u32, u32),
         moves: &[(String, Arc<Vec<u8>>, u32)],
@@ -595,13 +581,6 @@ impl PetArt {
             cell_h,
         );
         let accent = accent_color(&pixels, cell_w, cell_h, idle as u32);
-        let tweens = tweens.and_then(|bytes| {
-            let tweens = Tweens::decode(bytes, &sheet, (frame_w, frame_h), base_rows, (cell_w, cell_h));
-            if let Err(error) = &tweens {
-                eprintln!("pet in-betweens skipped: {error:#}");
-            }
-            tweens.ok()
-        });
         for pixel in pixels.pixels_mut() {
             pixel.0.swap(0, 2);
         }
@@ -618,27 +597,9 @@ impl PetArt {
                 body_half,
                 guides,
                 accent,
-                tweens,
             },
             fitted,
         ))
-    }
-
-    /// How many in-betweens play after each frame of `row` (0: none).
-    pub fn tweens_in(&self, row: usize) -> u32 {
-        self.tweens
-            .as_ref()
-            .filter(|tweens| tweens.frames.get(row).is_some_and(|frames| *frames >= 2))
-            .map_or(0, |_| crate::pet_smooth::TWEENS)
-    }
-
-    /// The in-between sheet's column for `frame`'s `tween`th in-between
-    /// (1-based), when it has one.
-    pub fn tween_col(&self, row: usize, frame: u32, tween: u32) -> Option<(&Tweens, u32)> {
-        let tweens = self.tweens.as_ref()?;
-        let per = crate::pet_smooth::TWEENS;
-        let has = (1..=per).contains(&tween) && tweens.frames.get(row).is_some_and(|frames| frame < *frames && *frames >= 2);
-        has.then_some((tweens, frame * per + tween - 1))
     }
 
     /// Whether the sprite has paint under a point (device pixels inside the
@@ -653,32 +614,6 @@ impl PetArt {
         self.alpha
             .get(py as usize * stride + px as usize)
             .is_some_and(|alpha| *alpha > 24)
-    }
-}
-
-impl Tweens {
-    /// The in-between sheet for `sheet` (as decoded, before resizing),
-    /// resampled to the on-screen cell like the sheet itself.
-    fn decode(bytes: &[u8], sheet: &image::RgbaImage, frame: (u32, u32), base_rows: u32, cell: (u32, u32)) -> Result<Self> {
-        use image::imageops;
-
-        let format = image::guess_format(bytes).context("unknown in-between sheet format")?;
-        let image = crate::media::decode_raster(bytes, format)?.into_rgba8();
-        let cols = image.width() / frame.0;
-        let rows = (image.height() / frame.1).min(base_rows);
-        anyhow::ensure!(cols > 0 && rows > 0, "the in-between sheet is empty");
-        anyhow::ensure!(cols * cell.0 <= MAX_TEXTURE && rows * cell.1 <= MAX_TEXTURE, "the in-between sheet is too large");
-        let image = imageops::crop_imm(&image, 0, 0, cols * frame.0, rows * frame.1).to_image();
-        let mut image = if cell == frame {
-            image
-        } else {
-            imageops::resize(&image, cols * cell.0, rows * cell.1, FilterType::CatmullRom)
-        };
-        for pixel in image.pixels_mut() {
-            pixel.0.swap(0, 2);
-        }
-        let frames = (0..rows).map(|row| crate::pet_smooth::leading_frames(sheet, row, frame)).collect();
-        Ok(Self { image: Arc::new(RenderImage::new([Frame::new(image)])), cols, rows, frames })
     }
 }
 
