@@ -156,8 +156,10 @@ fn brain_title(name: &str) -> String {
     format!("🐾 {name}{} · {}", tr("的小脑袋"), pet_senses::device_name())
 }
 
+/// Older clients' brains, which aren't in the gateway's brain list: by
+/// title ("🐾 <name>的小脑袋 · <device>", maybe with " · <slug>" after it).
 fn is_brain_title(title: &str) -> bool {
-    let Some((pet, _)) = title.strip_prefix("🐾 ").and_then(|title| title.rsplit_once(" · ")) else {
+    let Some((pet, _)) = title.strip_prefix("🐾 ").and_then(|title| title.split_once(" · ")) else {
         return false;
     };
     pet.ends_with("的小脑袋") || pet.ends_with("'s little brain")
@@ -219,10 +221,12 @@ impl Desktop {
 
     pub(super) fn pet_brain_sessions(&self) -> HashSet<&str> {
         let local = self.settings.display.pet.souls.values().filter_map(|soul| soul.brain_session.as_deref());
+        // Every device's brains, as they listed them on the gateway.
+        let registered = self.pet.share.brains.iter().map(String::as_str);
         let listed = self.rows.iter().filter(|row| is_brain_title(&row.title)).map(|row| row.id.as_str());
         let tabs = self.workspace().into_iter().flat_map(|workspace| &workspace.tabs)
             .filter(|tab| is_brain_title(&tab.title)).filter_map(|tab| tab.session.as_deref());
-        local.chain(listed).chain(tabs).collect()
+        local.chain(registered).chain(listed).chain(tabs).collect()
     }
 
     fn pet_brain_ready(&self) -> bool {
@@ -357,8 +361,8 @@ impl Desktop {
         let slug = self.pet_slug();
         let mut params = hermes_client_core::create(self.canonical, &Uuid::new_v4().to_string());
         params["profile"] = json!(PET_PROFILE);
-        if let Some(persona) = self.settings.display.pet.souls.get(&slug).and_then(|soul| soul.persona.as_ref()) {
-            params["title"] = json!(brain_title(&persona.name));
+        if let Some(title) = self.pet_brain_wanted_title(None) {
+            params["title"] = json!(title);
         }
         if self.call("session.create", params, super::Call::Pet(PetCall::BrainCreate(slug.clone()))) {
             self.pet.brain.creating = Some(slug);
@@ -401,6 +405,7 @@ impl Desktop {
         self.persist(cx);
         self.pet.brain.titled = false;
         self.pet.brain.title_attempts = 0;
+        self.pet_brains_soon();
     }
 
     /// Give the brain conversation a recognisable title in the session list.
@@ -410,16 +415,7 @@ impl Desktop {
         if self.pet.brain.titled || self.pet.brain.title_attempts >= 3 {
             return;
         }
-        let name = self
-            .settings
-            .display
-            .pet
-            .souls
-            .get(&self.pet_slug())
-            .and_then(|soul| soul.persona.as_ref())
-            .map(|persona| persona.name.clone())
-            .unwrap_or_default();
-        let title = brain_title(&name);
+        let Some(title) = self.pet_brain_wanted_title(Some(key)) else { return };
         let current = self.rows.iter().find(|row| row.id == key).map(|row| row.title.to_string());
         if current.as_deref() == Some(title.as_str()) {
             self.pet.brain.titled = true;
@@ -427,6 +423,17 @@ impl Desktop {
         }
         self.pet.brain.title_attempts += 1;
         self.rename_pet_brain(key, &title, cx);
+    }
+
+    /// Session titles are unique on the gateway: a second pet with the same
+    /// name on this device (or a brain grown again) takes its slug too, or
+    /// the gateway drops the title and names the conversation itself.
+    fn pet_brain_wanted_title(&self, key: Option<&str>) -> Option<String> {
+        let slug = self.pet_slug();
+        let name = &self.settings.display.pet.souls.get(&slug)?.persona.as_ref()?.name;
+        let title = brain_title(name);
+        let taken = self.rows.iter().any(|row| Some(row.id.as_str()) != key && row.title.as_ref() == title);
+        Some(if taken { format!("{title} · {slug}") } else { title })
     }
 
     fn rename_pet_brain(&mut self, key: &str, title: &str, cx: &mut Context<Self>) {

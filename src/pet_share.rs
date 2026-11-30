@@ -1,17 +1,24 @@
 //! Each device keeps its own brain and needs. The gateway stores a pet's
 //! wardrobe and move drawings, indexed by the original pet's slug.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context as _, anyhow, ensure};
 use futures_util::{StreamExt, stream};
 use gpui::Context;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::Desktop;
 use crate::{gateway::Gateway, pet::PET_PROFILE, pet_life::SharedPet};
 
 const SHARED_FILE: &str = "lite-shared.json";
+/// Every device's brain conversations, by session id, so each Lite can leave
+/// the others' brains out of the owner's work whatever their titles say.
+const BRAINS_FILE: &str = "lite-brains.json";
 const SYNC_EVERY: Duration = Duration::from_secs(90);
 const RETRY_EVERY: Duration = Duration::from_secs(12);
 const TEACH_FRESHNESS: Duration = Duration::from_secs(15);
@@ -37,6 +44,37 @@ async fn read_shared(gateway: &Gateway, root: &str, slug: &str) -> anyhow::Resul
         Some(text) => Ok(serde_json::from_str(&text).context("Invalid shared pet record")?),
         None => Ok(SharedPet::default()),
     }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct BrainList {
+    brains: Vec<BrainEntry>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct BrainEntry {
+    session: String,
+    pet: String,
+    device: String,
+}
+
+/// Add this device's brains to the gateway's list; returns every listed id.
+async fn sync_brains(gateway: &Gateway, root: &str, mine: Vec<BrainEntry>) -> anyhow::Result<HashSet<String>> {
+    let path = format!("{root}/{BRAINS_FILE}");
+    let text = gateway.read_text(&path, PET_PROFILE).await?;
+    // A broken list is only ever this registry: start it again.
+    let mut list: BrainList = text.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+    let missing: Vec<BrainEntry> = mine
+        .into_iter()
+        .filter(|entry| !list.brains.iter().any(|known| known.session == entry.session))
+        .collect();
+    if !missing.is_empty() {
+        list.brains.extend(missing);
+        gateway.write_text(&path, &serde_json::to_string_pretty(&list)?, PET_PROFILE).await?;
+    }
+    Ok(list.brains.into_iter().map(|entry| entry.session).collect())
 }
 
 async fn download(
@@ -276,6 +314,51 @@ impl Desktop {
         if !self.pet.share.busy && self.pet.share.at.is_none_or(|at| at.elapsed() >= interval) {
             self.pet_share_sync(cx);
         }
+        let share = &self.pet.share;
+        let interval = if share.brains_listed { SYNC_EVERY } else { RETRY_EVERY };
+        if !share.brains_busy && share.brains_at.is_none_or(|at| at.elapsed() >= interval) {
+            self.pet_brains_sync(cx);
+        }
+    }
+
+    /// A brain was just made here: list it before the next report goes out.
+    pub(super) fn pet_brains_soon(&mut self) {
+        self.pet.share.brains_at = None;
+    }
+
+    fn pet_brains_sync(&mut self, cx: &mut Context<Self>) {
+        let Some(gateway) = self.gateway.clone() else { return };
+        if !self.pet.share.meta_loaded {
+            return;
+        }
+        let device = crate::pet_senses::device_name();
+        let mine: Vec<BrainEntry> = self.settings.display.pet.souls.iter()
+            .filter_map(|(slug, soul)| Some(BrainEntry {
+                session: soul.brain_session.clone()?,
+                pet: slug.clone(),
+                device: device.clone(),
+            }))
+            .collect();
+        self.pet.share.brains_busy = true;
+        self.pet.share.brains_at = Some(Instant::now());
+        let (root, epoch) = (self.pet_pets_root(), self.pet.connection_epoch);
+        let job = self.runtime.spawn(async move {
+            tokio::time::timeout(SYNC_EVERY, sync_brains(&gateway, &root, mine)).await
+        });
+        cx.spawn(async move |view, cx| {
+            let result = job.await;
+            let _ = view.update(cx, |this, _| {
+                if this.pet.connection_epoch != epoch {
+                    return;
+                }
+                this.pet.share.brains_busy = false;
+                if let Ok(Ok(Ok(brains))) = result {
+                    this.pet.share.brains = brains;
+                    this.pet.share.brains_listed = true;
+                }
+            });
+        })
+        .detach();
     }
 
     fn pet_share_done(&mut self, run: u64, cx: &mut Context<Self>) {
@@ -305,6 +388,10 @@ impl Share {
         self.again = false;
         self.at = None;
         self.checked = None;
+        self.brains.clear();
+        self.brains_listed = false;
+        self.brains_busy = false;
+        self.brains_at = None;
     }
 }
 
@@ -319,4 +406,9 @@ pub(super) struct Share {
     again: bool,
     at: Option<Instant>,
     checked: Option<Instant>,
+    /// Brain conversations of every device on this gateway.
+    pub brains: HashSet<String>,
+    brains_listed: bool,
+    brains_busy: bool,
+    brains_at: Option<Instant>,
 }
