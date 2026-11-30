@@ -33,6 +33,8 @@ use super::{Desktop, pet_controller::{BubbleKind, PetCall}, rpc_error};
 use super::pet_skills::PetSkill;
 
 const PUMP: Duration = Duration::from_secs(4);
+/// How soon to put the brain's 🐾 title back after the list showed another.
+const RETITLE_EVERY: Duration = Duration::from_secs(60);
 /// Urgent notes still wait this long after the last report.
 const URGENT_GAP: Duration = Duration::from_secs(25);
 /// A reply that never comes is given up on after this long.
@@ -103,10 +105,10 @@ pub(super) struct Brain {
     glancing: bool,
     away_since: Option<Instant>,
     pump: Option<Task<()>>,
-    /// The brain conversation carries its 🐾 title (re-applied once per run,
-    /// since the gateway auto-titles new conversations after the first turn).
-    titled: bool,
-    title_attempts: u8,
+    /// When the 🐾 title was last put back. The gateway auto-titles a new
+    /// conversation after its first turn, and other devices tell a brain
+    /// from the owner's work only by that title, so it is kept up.
+    titled_at: Option<Instant>,
     /// Poses desktop play wanted but she hasn't learned yet, taught one at
     /// a time when the brain is free.
     poses: std::collections::VecDeque<Wanted>,
@@ -136,8 +138,7 @@ impl Brain {
     }
 
     pub(super) fn switched_pet(&mut self) {
-        self.titled = false;
-        self.title_attempts = 0;
+        self.titled_at = None;
         self.moves.clear();
         self.poses.clear();
         self.teaching.clear();
@@ -399,15 +400,14 @@ impl Desktop {
         soul.skill_version = 0;
         self.pet.brain.attach_failures = 0;
         self.persist(cx);
-        self.pet.brain.titled = false;
-        self.pet.brain.title_attempts = 0;
+        self.pet.brain.titled_at = None;
     }
 
-    /// Give the brain conversation a recognisable title in the session list.
-    /// The gateway auto-titles a conversation after its first turn, so this
-    /// runs after replies until the list shows the pet's title.
+    /// Give the brain conversation a recognisable title in the session list,
+    /// and put it back whenever the list shows another one (the gateway
+    /// auto-titles a conversation after its first turn).
     fn pet_brain_title(&mut self, key: &str, cx: &mut Context<Self>) {
-        if self.pet.brain.titled || self.pet.brain.title_attempts >= 3 {
+        if self.pet.brain.titled_at.is_some_and(|at| at.elapsed() < RETITLE_EVERY) {
             return;
         }
         let name = self
@@ -421,11 +421,11 @@ impl Desktop {
             .unwrap_or_default();
         let title = brain_title(&name);
         let current = self.rows.iter().find(|row| row.id == key).map(|row| row.title.to_string());
-        if current.as_deref() == Some(title.as_str()) {
-            self.pet.brain.titled = true;
+        // Not in this list (another profile's list is showing): name it once.
+        if current.as_deref() == Some(title.as_str()) || (current.is_none() && self.pet.brain.titled_at.is_some()) {
             return;
         }
-        self.pet.brain.title_attempts += 1;
+        self.pet.brain.titled_at = Some(Instant::now());
         self.rename_pet_brain(key, &title, cx);
     }
 
