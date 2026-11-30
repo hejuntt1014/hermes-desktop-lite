@@ -416,6 +416,77 @@ fn blink_frame(sheet: &image::RgbaImage, row: u32, frames: u32, cell_w: u32, cel
     Some((rest, blink))
 }
 
+/// The gateway draws a pet on a flat #FF00FF backdrop (#00FF00 when she
+/// wears magenta) and keys it out with a hard cut, so a few pixels on her
+/// edge keep a tint of it: pink specks on lilac hair, which a larger drawing
+/// (高清) makes plainer still. Those take the colour of her untinted
+/// neighbours; nothing is removed, so her shape stays as drawn.
+///
+/// Only a sheet that looks keyed is touched: the tint sits on the cut edge,
+/// and inside her it is next to absent (under 0.1% of her pixels; a pet that
+/// really wears the colour has it by the thousand). Of the two backdrops,
+/// only the one whose leftovers dominate is treated, so a green-haired pet
+/// keyed on magenta keeps her hair.
+pub fn clear_key_fringe(sheet: &mut image::RgbaImage) {
+    const EDGE: i64 = 2;
+    let (w, h) = sheet.dimensions();
+    let painted = |pixel: &image::Rgba<u8>| pixel.0[3] > 16;
+    let magenta = |[r, g, b, _]: [u8; 4]| r > 150 && b > 150 && f32::from(g) < 0.6 * f32::from(r.min(b));
+    let green = |[r, g, b, _]: [u8; 4]| g > 150 && f32::from(r) < 0.6 * f32::from(g) && f32::from(b) < 0.6 * f32::from(g);
+    // Within EDGE pixels of transparency.
+    let near_clear = |x: u32, y: u32| {
+        (-EDGE..=EDGE).any(|dy| {
+            (-EDGE..=EDGE).any(|dx| {
+                let (nx, ny) = (i64::from(x) + dx, i64::from(y) + dy);
+                nx < 0 || ny < 0 || nx >= i64::from(w) || ny >= i64::from(h) || !painted(sheet.get_pixel(nx as u32, ny as u32))
+            })
+        })
+    };
+    let mut total = 0usize;
+    let (mut edges, mut insides): ([Vec<(u32, u32)>; 2], [usize; 2]) = ([Vec::new(), Vec::new()], [0, 0]);
+    for (x, y, pixel) in sheet.enumerate_pixels() {
+        if !painted(pixel) {
+            continue;
+        }
+        total += 1;
+        for (index, tinted) in [magenta(pixel.0), green(pixel.0)].into_iter().enumerate() {
+            if !tinted {
+                continue;
+            }
+            if near_clear(x, y) {
+                edges[index].push((x, y));
+            } else {
+                insides[index] += 1;
+            }
+        }
+    }
+    let key = if edges[0].len() >= edges[1].len() { 0 } else { 1 };
+    let tinted = |pixel: [u8; 4]| if key == 0 { magenta(pixel) } else { green(pixel) };
+    if edges[key].is_empty() || insides[key] * 1000 > total {
+        return;
+    }
+    for &(x, y) in &edges[key] {
+        let (mut sum, mut count) = ([0u32; 3], 0u32);
+        for dy in -EDGE..=EDGE {
+            for dx in -EDGE..=EDGE {
+                let (nx, ny) = (i64::from(x) + dx, i64::from(y) + dy);
+                if nx < 0 || ny < 0 || nx >= i64::from(w) || ny >= i64::from(h) {
+                    continue;
+                }
+                let near = sheet.get_pixel(nx as u32, ny as u32).0;
+                if near[3] > 16 && !tinted(near) {
+                    (0..3).for_each(|c| sum[c] += u32::from(near[c]));
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 {
+            let pixel = sheet.get_pixel_mut(x, y);
+            (0..3).for_each(|c| pixel.0[c] = (sum[c] / count) as u8);
+        }
+    }
+}
+
 impl PetArt {
     pub fn decode(bytes: &[u8], layout: &SheetLayout, device_scale: f32) -> Result<Self> {
         let cell = |side: u32| (side as f32 * device_scale).round() as u32;
@@ -436,7 +507,8 @@ impl PetArt {
         use image::imageops;
 
         let format = image::guess_format(bytes).context("unknown spritesheet format")?;
-        let sheet = crate::media::decode_raster(bytes, format)?.into_rgba8();
+        let mut sheet = crate::media::decode_raster(bytes, format)?.into_rgba8();
+        clear_key_fringe(&mut sheet);
         let (frame_w, frame_h) = (layout.frame_w, layout.frame_h);
         let base_cols = (sheet.width() / frame_w).max(1);
         let base_rows = (sheet.height() / frame_h).max(1);

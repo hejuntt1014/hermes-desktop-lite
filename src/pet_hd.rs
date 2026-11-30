@@ -23,7 +23,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow};
-use image::{ImageFormat, Rgb, RgbImage, Rgba, RgbaImage, imageops};
+use image::{ImageFormat, Rgba, RgbaImage, imageops};
 use ort::{
     environment::Environment,
     session::{Session, builder::GraphOptimizationLevel},
@@ -37,7 +37,7 @@ const MODEL: &[u8] = include_bytes!("../assets/pet/hd/realesr-animevideov3.onnx"
 /// The model always draws ×4; the result is then reduced to `FACTOR`.
 const MODEL_SCALE: u32 = 4;
 /// Part of every cached file's name: a new model, factor or finish starts afresh.
-const VERSION: &str = "animevideov3-x2-r3";
+const VERSION: &str = "animevideov3-x2-k";
 /// Background work, so it leaves the other cores to the owner.
 const THREADS: usize = 2;
 /// Sheets kept on disk (a few MB each); the oldest go first.
@@ -230,7 +230,9 @@ fn upscale_tiled(session: &mut Session, image: &RgbaImage, progress: &Progress) 
 }
 
 fn upscale_sheet(dir: &Path, bytes: &[u8], (frame_w, frame_h): (u32, u32), progress: &Progress) -> Result<Vec<u8>> {
-    let sheet = image::load_from_memory(bytes).context("unreadable pet sheet")?.into_rgba8();
+    let mut sheet = image::load_from_memory(bytes).context("unreadable pet sheet")?.into_rgba8();
+    // Before the model sees them, or it spreads the specks into her.
+    crate::pet::clear_key_fringe(&mut sheet);
     let (cols, rows) = (sheet.width() / frame_w, sheet.height() / frame_h);
     anyhow::ensure!(cols > 0 && rows > 0, "the pet sheet is smaller than one frame");
     let mut session = session(dir)?;
@@ -267,30 +269,14 @@ fn painted(cell: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
     (left < right).then_some((left, top, right, bottom))
 }
 
-/// How much of what the model darkened beyond the original goes back.
-const LIFT: f32 = 0.6;
-
 /// One pose ×`MODEL_SCALE`: colour and transparency each through the model.
-///
-/// The model inks her outlines about half as thick again and darker than the
-/// original, so she looks cut out with a black pen. Nothing is trimmed (thin
-/// strands of hair stay whole): wherever it drew darker than the original's
-/// colour at that spot, most of the difference is given back.
 fn upscale(session: &mut Session, pose: &RgbaImage) -> Result<RgbaImage> {
     let (w, h) = pose.dimensions();
-    let bled = bled(pose);
-    let colour = run(session, &bled, w, h)?;
+    let colour = run(session, &bled(pose), w, h)?;
     let alpha: Vec<f32> = pose.pixels().flat_map(|pixel| [f32::from(pixel.0[3]) / 255.; 3]).collect();
     let alpha = run(session, &alpha, w, h)?;
     let (big_w, big_h) = (w * MODEL_SCALE, h * MODEL_SCALE);
     let plane = (big_w * big_h) as usize;
-    // The original's colours at the same size, smoothly.
-    let original = RgbImage::from_fn(w, h, |x, y| {
-        let at = 3 * (y * w + x) as usize;
-        Rgb([0, 1, 2].map(|c| (bled[at + c] * 255.).round() as u8))
-    });
-    let original = imageops::resize(&original, big_w, big_h, imageops::FilterType::CatmullRom);
-    let luma = |[r, g, b]: [f32; 3]| 0.299 * r + 0.587 * g + 0.114 * b;
     let byte = |value: f32| (value.clamp(0., 1.) * 255.).round() as u8;
     Ok(RgbaImage::from_fn(big_w, big_h, |x, y| {
         let at = (y * big_w + x) as usize;
@@ -300,10 +286,7 @@ fn upscale(session: &mut Session, pose: &RgbaImage) -> Result<RgbaImage> {
         if a < 0.04 {
             return Rgba([0; 4]);
         }
-        let drawn = [colour[at], colour[plane + at], colour[2 * plane + at]];
-        let was = original.get_pixel(x, y).0.map(|c| f32::from(c) / 255.);
-        let lift = LIFT * (luma(was) - luma(drawn)).max(0.);
-        Rgba([byte(drawn[0] + lift), byte(drawn[1] + lift), byte(drawn[2] + lift), byte(a)])
+        Rgba([byte(colour[at]), byte(colour[plane + at]), byte(colour[2 * plane + at]), byte(a)])
     }))
 }
 
