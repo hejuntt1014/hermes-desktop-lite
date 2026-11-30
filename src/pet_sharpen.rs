@@ -5,11 +5,27 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
+    time::Duration,
 };
 
 use gpui::{Context, Window};
 
-use super::Desktop;
+use super::{Desktop, pet_controller::BubbleKind};
+
+/// How often the settings page redraws its progress while a redraw runs.
+const PROGRESS_TICK: Duration = Duration::from_millis(500);
+
+/// What 高清 is doing for the pet on screen (Settings → pet shows it).
+pub(super) enum Status {
+    Off,
+    /// Redrawing, with how far along (once counted).
+    Working(Option<f32>),
+    /// The sheet on screen is the redrawn one.
+    Showing,
+    Failed(String),
+    /// Not started yet (or the pet isn't drawn).
+    Waiting,
+}
 
 /// `(name, strip, frames)` of each learned move, as `PetArt` takes them.
 pub(super) type Moves = Vec<(String, Arc<Vec<u8>>, u32)>;
@@ -23,9 +39,10 @@ pub(super) struct Sharpened {
     /// enough already (or couldn't be redrawn).
     moves: HashMap<usize, (Arc<Vec<u8>>, Option<Arc<Vec<u8>>>)>,
     /// Whether something is being redrawn now.
-    pub working: bool,
+    working: bool,
+    progress: Arc<crate::pet_hd::Progress>,
     /// The sheet that could not be redrawn, and why (tried again next launch).
-    pub failed: Option<(String, String)>,
+    failed: Option<(String, String)>,
 }
 
 enum Job {
@@ -38,6 +55,22 @@ fn address(bytes: &Arc<Vec<u8>>) -> usize {
 }
 
 impl Desktop {
+    pub(super) fn pet_sharp_status(&self) -> Status {
+        let hd = &self.pet.hd;
+        let key = format!("{}@{}", self.pet.meta.slug, self.pet.meta.revision);
+        if !self.settings.display.pet.hd {
+            Status::Off
+        } else if hd.working {
+            Status::Working(hd.progress.fraction())
+        } else if hd.sheet.as_ref().is_some_and(|(ready, _)| *ready == key) {
+            Status::Showing
+        } else if let Some((_, error)) = hd.failed.as_ref().filter(|(failed, _)| *failed == key) {
+            Status::Failed(error.clone())
+        } else {
+            Status::Waiting
+        }
+    }
+
     /// The sheet and moves to draw: redrawn copies where they're ready (with
     /// 高清 on), the originals otherwise. Starts redrawing the next one that
     /// needs it; the art is rebuilt when it's done.
@@ -82,24 +115,49 @@ impl Desktop {
     fn pet_sharpen(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(dir) = crate::settings::Settings::config_dir().map(|dir| dir.join("pet-hd")) else { return };
         self.pet.hd.working = true;
+        let progress = Arc::new(crate::pet_hd::Progress::default());
+        self.pet.hd.progress = progress.clone();
+        // A fresh redraw (not one read from the cache) is worth a word.
+        let fresh = matches!(&job, Job::Sheet { sheet, .. } if !crate::pet_hd::cache_path(&dir, sheet).exists());
         let task = self.runtime.spawn_blocking(move || match job {
             Job::Sheet { key, sheet, frame } => {
-                let result = crate::pet_hd::sharpen(&dir, &sheet, frame).map(Arc::new).map_err(|error| format!("{error:#}"));
+                let result = crate::pet_hd::sharpen(&dir, &sheet, frame, &progress).map(Arc::new).map_err(|error| format!("{error:#}"));
                 Done::Sheet(key, result)
             }
             Job::Move { address, strip } => {
                 // A move that can't be redrawn keeps its original.
-                let sharp = crate::pet_hd::sharpen_move(&dir, &strip).ok().flatten().map(Arc::new);
+                let sharp = crate::pet_hd::sharpen_move(&dir, &strip, &progress).ok().flatten().map(Arc::new);
                 Done::Move(address, strip, sharp)
             }
         });
+        if self.settings_open {
+            cx.spawn(async move |view, cx| {
+                loop {
+                    cx.background_executor().timer(PROGRESS_TICK).await;
+                    let working = view.update(cx, |this, cx| {
+                        cx.notify();
+                        this.pet.hd.working
+                    });
+                    if !matches!(working, Ok(true)) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         cx.spawn_in(window, async move |view, cx| {
             let done = task.await;
             let _ = view.update_in(cx, |this, window, cx| {
                 let hd = &mut this.pet.hd;
                 hd.working = false;
                 match done {
-                    Ok(Done::Sheet(key, Ok(sheet))) => hd.sheet = Some((key, sheet)),
+                    Ok(Done::Sheet(key, Ok(sheet))) => {
+                        hd.sheet = Some((key, sheet));
+                        if fresh {
+                            let line = if crate::i18n::is_english() { "I'm sharper now~" } else { "我变清楚啦～" };
+                            this.pet_say(line.to_owned(), None, BubbleKind::Info);
+                        }
+                    }
                     Ok(Done::Sheet(key, Err(error))) => hd.failed = Some((key, error)),
                     Ok(Done::Move(address, strip, sharp)) => {
                         hd.moves.insert(address, (strip, sharp));

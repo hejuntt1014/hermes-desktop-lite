@@ -39,7 +39,10 @@ pub(super) fn translate(source: &str) -> &str {
         "用本机的小模型把宠物重画得更清楚。喜欢原来像素风的可以关掉。" => {
             "Redraws the pet sharper with a small on-device model. Turn it off if you like the original pixel look."
         }
-        "正在高清化，大约一分钟，期间先显示原图……" => "Sharpening — about a minute; the original shows meanwhile…",
+        "正在高清化，期间先显示原图……" => "Sharpening — the original shows meanwhile…",
+        "✓ 现在显示的是高清版。每只宠物只处理一次，之后直接用本机缓存。" => {
+            "✓ Showing the sharpened version. Each pet is done once, then read from this device's cache."
+        }
         "这只宠物没能高清化：" => "Couldn't sharpen this pet: ",
         "用本机的小模型把宠物重画得更清楚，每只宠物只处理一次。喜欢原来像素风的可以关掉。" => {
             "Redraws the pet sharper with a small on-device model, once per pet. Turn it off if you like the original pixel look."

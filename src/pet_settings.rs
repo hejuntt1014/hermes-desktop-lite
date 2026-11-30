@@ -450,11 +450,15 @@ impl Desktop {
                 true,
             ));
         }
-        let hd_note: SharedString = match (self.pet.hd.working, &self.pet.hd.failed) {
-            _ if !prefs.hd => tr("用本机的小模型把宠物重画得更清楚。喜欢原来像素风的可以关掉。").into(),
-            (true, _) => tr("正在高清化，大约一分钟，期间先显示原图……").into(),
-            (false, Some((_, error))) => format!("{}{error}", tr("这只宠物没能高清化：")).into(),
-            _ => tr("用本机的小模型把宠物重画得更清楚，每只宠物只处理一次。喜欢原来像素风的可以关掉。").into(),
+        let hd_note: SharedString = match self.pet_sharp_status() {
+            super::pet_sharpen::Status::Off => tr("用本机的小模型把宠物重画得更清楚。喜欢原来像素风的可以关掉。").into(),
+            super::pet_sharpen::Status::Working(Some(done)) => {
+                format_text!("正在高清化 {}%，期间先显示原图……", "Sharpening {}% — the original shows meanwhile…", (done * 100.).round() as u32).into()
+            }
+            super::pet_sharpen::Status::Working(None) => tr("正在高清化，期间先显示原图……").into(),
+            super::pet_sharpen::Status::Showing => tr("✓ 现在显示的是高清版。每只宠物只处理一次，之后直接用本机缓存。").into(),
+            super::pet_sharpen::Status::Failed(error) => format!("{}{error}", tr("这只宠物没能高清化：")).into(),
+            super::pet_sharpen::Status::Waiting => tr("用本机的小模型把宠物重画得更清楚，每只宠物只处理一次。喜欢原来像素风的可以关掉。").into(),
         };
         look = look.child(row_with(
             tr("高清显示"),
