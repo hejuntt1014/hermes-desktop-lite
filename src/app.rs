@@ -169,6 +169,8 @@ mod pet_habits;
 mod pet_game_view;
 #[path = "pet_game_sync.rs"]
 mod pet_game_sync;
+#[path = "pet_sharpen.rs"]
+mod pet_sharpen;
 
 enum Call {
     Create {

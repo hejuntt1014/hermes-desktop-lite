@@ -5,8 +5,10 @@
 //! once per sheet, in the background; the result is kept on disk under the
 //! sheet's content, so outfits, restarts and other gateways reuse it.
 //!
-//! Learned moves need no model: their strips are drawn large to begin with,
-//! so `PetArt` simply cuts them straight to the on-screen cell.
+//! Learned moves are usually drawn large already, and `PetArt` cuts them
+//! straight to the on-screen cell. Only a move drawn smaller than the redrawn
+//! sheet's figure (many frames squeezed into one picture) goes through the
+//! model too, so it never looks softer than the rest of her.
 //!
 //! ONNX Runtime is linked statically on macOS and Linux. On Windows its DLL
 //! is embedded (see build.rs) and written beside the cache on first use.
@@ -41,6 +43,13 @@ const KEEP: usize = 16;
 const CLEAR: u8 = 16;
 /// Transparent margin kept around each pose, so the model sees its edges.
 const MARGIN: u32 = 6;
+/// A move whose poses are shorter than this (strip pixels) is redrawn: it's
+/// most of the redrawn sheet's cell height, about her height there.
+const SMALL_POSE: u32 = crate::pet::FRAME_H * FACTOR * 85 / 100;
+/// Strips go through the model in tiles this size (overlapping, so the
+/// seams match), which keeps its memory small whatever the picture's size.
+const TILE: u32 = 256;
+const OVERLAP: u32 = 16;
 
 /// Where the redrawn copy of `sheet` lives (or will).
 pub fn cache_path(dir: &Path, sheet: &[u8]) -> PathBuf {
@@ -52,11 +61,48 @@ pub fn cache_path(dir: &Path, sheet: &[u8]) -> PathBuf {
 /// The redrawn sheet (lossless WebP): from the disk cache, or drawn now and cached.
 /// Slow (tens of seconds): call it off the UI thread.
 pub fn sharpen(dir: &Path, sheet: &[u8], frame: (u32, u32)) -> Result<Vec<u8>> {
-    let path = cache_path(dir, sheet);
+    cached(dir, sheet, || upscale_sheet(dir, sheet, frame))
+}
+
+/// A learned move's strip redrawn at twice the size when its poses are drawn
+/// small; `None` when they're large enough as they are. Off the UI thread.
+pub fn sharpen_move(dir: &Path, strip: &[u8]) -> Result<Option<Vec<u8>>> {
+    if let Ok(bytes) = std::fs::read(cache_path(dir, strip)) {
+        return Ok(Some(bytes));
+    }
+    let image = image::load_from_memory(strip).context("unreadable move picture")?.into_rgba8();
+    if pose_height(&image) >= SMALL_POSE {
+        return Ok(None);
+    }
+    cached(dir, strip, || {
+        let mut session = session(dir)?;
+        encode(&upscale_tiled(&mut session, &image)?)
+    })
+    .map(Some)
+}
+
+/// How tall her poses are in a strip: the height of the painted columns,
+/// taken near the top of the range so a few thin guide lines running the
+/// whole picture don't count.
+fn pose_height(strip: &RgbaImage) -> u32 {
+    let mut heights: Vec<u32> = (0..strip.width())
+        .filter_map(|x| {
+            let painted = |y: &u32| strip.get_pixel(x, *y).0[3] > CLEAR;
+            let top = (0..strip.height()).find(painted)?;
+            let bottom = (0..strip.height()).rev().find(painted)?;
+            Some(bottom + 1 - top)
+        })
+        .collect();
+    heights.sort_unstable();
+    heights.get(heights.len() * 95 / 100).copied().unwrap_or(0)
+}
+
+fn cached(dir: &Path, source: &[u8], draw: impl FnOnce() -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+    let path = cache_path(dir, source);
     if let Ok(bytes) = std::fs::read(&path) {
         return Ok(bytes);
     }
-    let bytes = upscale_sheet(dir, sheet, frame)?;
+    let bytes = draw()?;
     std::fs::create_dir_all(dir)?;
     // Write beside and rename, so a half-written file is never read as done.
     let partial = path.with_extension("part");
@@ -110,15 +156,48 @@ fn start(_: &Path) -> Result<Environment> {
     Ok(ort::init().with_name("hermes-lite-pet-hd").build()?)
 }
 
+fn session(dir: &Path) -> Result<Session> {
+    let environment = environment(dir)?;
+    Session::builder(&environment)
+        .and_then(|builder| Ok(builder.with_optimization_level(GraphOptimizationLevel::Level3)?.with_intra_threads(THREADS)?))
+        .and_then(|mut builder| builder.commit_from_memory(MODEL))
+        .map_err(|error| anyhow!("could not load the sharpening model: {error}"))
+}
+
+fn encode(image: &RgbaImage) -> Result<Vec<u8>> {
+    let mut webp = Vec::new();
+    image.write_to(&mut Cursor::new(&mut webp), ImageFormat::WebP)?;
+    Ok(webp)
+}
+
+/// Any picture at `FACTOR`×, a tile at a time; empty tiles stay empty.
+fn upscale_tiled(session: &mut Session, image: &RgbaImage) -> Result<RgbaImage> {
+    let (w, h) = image.dimensions();
+    let mut out = RgbaImage::new(w * FACTOR, h * FACTOR);
+    for ty in (0..h).step_by(TILE as usize) {
+        for tx in (0..w).step_by(TILE as usize) {
+            let (x0, y0) = (tx.saturating_sub(OVERLAP), ty.saturating_sub(OVERLAP));
+            let (x1, y1) = ((tx + TILE + OVERLAP).min(w), (ty + TILE + OVERLAP).min(h));
+            let tile = imageops::crop_imm(image, x0, y0, x1 - x0, y1 - y0).to_image();
+            if painted(&tile).is_none() {
+                continue;
+            }
+            let large = upscale(session, &tile)?;
+            let sized = imageops::resize(&large, tile.width() * FACTOR, tile.height() * FACTOR, imageops::FilterType::Lanczos3);
+            // Keep the tile's own part; the overlap was only context.
+            let (own_w, own_h) = (TILE.min(w - tx), TILE.min(h - ty));
+            let own = imageops::crop_imm(&sized, (tx - x0) * FACTOR, (ty - y0) * FACTOR, own_w * FACTOR, own_h * FACTOR).to_image();
+            imageops::replace(&mut out, &own, i64::from(tx * FACTOR), i64::from(ty * FACTOR));
+        }
+    }
+    Ok(out)
+}
+
 fn upscale_sheet(dir: &Path, bytes: &[u8], (frame_w, frame_h): (u32, u32)) -> Result<Vec<u8>> {
     let sheet = image::load_from_memory(bytes).context("unreadable pet sheet")?.into_rgba8();
     let (cols, rows) = (sheet.width() / frame_w, sheet.height() / frame_h);
     anyhow::ensure!(cols > 0 && rows > 0, "the pet sheet is smaller than one frame");
-    let environment = environment(dir)?;
-    let mut session = Session::builder(&environment)
-        .and_then(|builder| Ok(builder.with_optimization_level(GraphOptimizationLevel::Level3)?.with_intra_threads(THREADS)?))
-        .and_then(|mut builder| builder.commit_from_memory(MODEL))
-        .map_err(|error| anyhow!("could not load the sharpening model: {error}"))?;
+    let mut session = session(dir)?;
     let mut out = RgbaImage::new(cols * frame_w * FACTOR, rows * frame_h * FACTOR);
     for row in 0..rows {
         for col in 0..cols {
@@ -135,9 +214,7 @@ fn upscale_sheet(dir: &Path, bytes: &[u8], (frame_w, frame_h): (u32, u32)) -> Re
             imageops::replace(&mut out, &sized, i64::from(x), i64::from(y));
         }
     }
-    let mut webp = Vec::new();
-    out.write_to(&mut Cursor::new(&mut webp), ImageFormat::WebP)?;
-    Ok(webp)
+    encode(&out)
 }
 
 /// Painted bounds `(left, top, right, bottom)` (exclusive) of a cell.

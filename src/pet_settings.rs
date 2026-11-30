@@ -450,10 +450,10 @@ impl Desktop {
                 true,
             ));
         }
-        let hd_note: SharedString = match (&self.pet.hd.working, &self.pet.hd.failed) {
+        let hd_note: SharedString = match (self.pet.hd.working, &self.pet.hd.failed) {
             _ if !prefs.hd => tr("用本机的小模型把宠物重画得更清楚。喜欢原来像素风的可以关掉。").into(),
-            (Some(_), _) => tr("正在高清化，大约一分钟，期间先显示原图……").into(),
-            (None, Some((_, error))) => format!("{}{error}", tr("这只宠物没能高清化：")).into(),
+            (true, _) => tr("正在高清化，大约一分钟，期间先显示原图……").into(),
+            (false, Some((_, error))) => format!("{}{error}", tr("这只宠物没能高清化：")).into(),
             _ => tr("用本机的小模型把宠物重画得更清楚，每只宠物只处理一次。喜欢原来像素风的可以关掉。").into(),
         };
         look = look.child(row_with(

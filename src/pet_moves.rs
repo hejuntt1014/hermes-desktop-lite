@@ -167,14 +167,22 @@ fn steady_run(pixels: impl Iterator<Item = [u8; 4]>) -> (u32, [u8; 4]) {
     })
 }
 
+/// The colour the skill asks guide lines to be drawn in (#FF00FF).
+fn guide_colour(colour: [u8; 4]) -> bool {
+    colour[0] > 200 && colour[1] < 90 && colour[2] > 200
+}
+
 /// Bands of neighbouring lines (columns or rows) that each hold such a
 /// stretch, as (first, last, colours): a guide line is a few pixels thick,
-/// its core and soft edges each a steady colour.
+/// its core and soft edges each a steady colour. A line in the guide colour
+/// counts even when she covers most of it (a seat line under four seated
+/// poses); any other colour has to run across most of the picture.
 fn line_bands(count: u32, length: u32, run: impl Fn(u32) -> (u32, [u8; 4])) -> Vec<(u32, u32, Vec<[u8; 4]>)> {
     let mut bands: Vec<(u32, u32, Vec<[u8; 4]>)> = Vec::new();
     for index in 0..count {
         let (stretch, colour) = run(index);
-        if stretch * 2 < length {
+        let needed = if guide_colour(colour) { length / 5 } else { length / 2 };
+        if stretch < needed {
             continue;
         }
         match bands.last_mut() {
@@ -189,6 +197,20 @@ fn line_bands(count: u32, length: u32, run: impl Fn(u32) -> (u32, [u8; 4])) -> V
     // Wider than a line: part of the picture, not a guide.
     bands.retain(|(first, last, _)| last - first <= 16);
     bands
+}
+
+type Band = (u32, u32, Vec<[u8; 4]>);
+
+/// Guides, and the edge lines of the wall the model drew beside them. When
+/// some lines are in the guide colour, those are the guides and the other
+/// steady lines are the edges of a wall the model added; otherwise every line
+/// is a guide drawn in whatever colour the model managed.
+fn split_guides(bands: Vec<Band>) -> (Vec<Band>, Vec<Band>) {
+    let guide = |band: &Band| band.2.iter().any(|colour| guide_colour(*colour));
+    if !bands.iter().any(guide) {
+        return (bands, Vec::new());
+    }
+    bands.into_iter().partition(guide)
 }
 
 /// Paint a guide line out: its own colour, its soft edges, and the pale halo
@@ -208,8 +230,14 @@ fn erase_line(strip: &mut RgbaImage, colours: &[[u8; 4]], pixels: impl Iterator<
 /// whole strip: find it, paint it out, and return the row its top edge was on.
 fn take_guide_line(strip: &mut RgbaImage) -> Option<u32> {
     let (w, h) = strip.dimensions();
-    let bands = line_bands(h, w, |y| steady_run((0..w).map(|x| strip.get_pixel(x, y).0)));
+    let (bands, wall) = split_guides(line_bands(h, w, |y| steady_run((0..w).map(|x| strip.get_pixel(x, y).0))));
     let (top, bottom, colours) = bands.first()?.clone();
+    // A bench or shelf painted along the line reaches the picture's sides.
+    // It goes first: the line can be what joins it to them.
+    let reach = (h / 10).max(24);
+    let area = (0, top.saturating_sub(reach), w, (bottom + reach).min(h));
+    let side = (w * 3 / 100).max(2);
+    erase_wall(strip, area, |_, y, pixel| on_wall_line(&wall, y, pixel), |x, _| x < side || x >= w - side);
     erase_line(strip, &colours, (top.saturating_sub(8)..(bottom + 9).min(h)).flat_map(|y| (0..w).map(move |x| (x, y))));
     Some(top)
 }
@@ -219,12 +247,78 @@ fn take_guide_line(strip: &mut RgbaImage) -> Option<u32> {
 /// lines, paint them out, and return their x centres.
 fn take_edge_lines(strip: &mut RgbaImage) -> Vec<f32> {
     let (w, h) = strip.dimensions();
-    let bands = line_bands(w, h, |x| steady_run((0..h).map(|y| strip.get_pixel(x, y).0)));
+    let (bands, wall) = split_guides(line_bands(w, h, |x| steady_run((0..h).map(|y| strip.get_pixel(x, y).0))));
+    // A wall painted beside a line reaches the top or bottom. Walls go
+    // before the lines: a line can be what joins a wall to the edge.
+    let (reach, end) = ((h / 10).max(24), (h * 8 / 100).max(2));
+    for (first, last, _) in &bands {
+        let area = (first.saturating_sub(reach), 0, (last + reach).min(w), h);
+        erase_wall(strip, area, |x, _, pixel| on_wall_line(&wall, x, pixel), |_, y| y < end || y >= h - end);
+    }
     for (first, last, colours) in &bands {
         let (first, last) = (*first, *last);
         erase_line(strip, colours, (first.saturating_sub(8)..(last + 9).min(w)).flat_map(|x| (0..h).map(move |y| (x, y))));
     }
     bands.iter().map(|(first, last, _)| (first + last) as f32 / 2.).collect()
+}
+
+/// Whether a pixel belongs to one of the wall's own edge lines (the steady
+/// lines beside the guides): on the line, in its colour. `at` is the
+/// position across the lines.
+fn on_wall_line(wall: &[Band], at: u32, pixel: [u8; 4]) -> bool {
+    wall.iter().any(|(first, last, colours)| {
+        (first.saturating_sub(2)..=last + 2).contains(&at) && colours.iter().any(|colour| distance(pixel, *colour) < 32)
+    })
+}
+
+/// Paint out a wall (a pole, slab, bench or shelf) the image model drew
+/// although the skill asks for a bare line: the colourless paint (white or
+/// grey) inside `area` connected to where the wall meets the picture's edge
+/// (`seed`) or to the wall's own edge lines (`edge`), which run all along it
+/// wherever she breaks them. Her dark outline and everything with colour
+/// (skin, hair, clothes) stop the fill, so she stays whole.
+fn erase_wall(
+    strip: &mut RgbaImage,
+    (x0, y0, x1, y1): (u32, u32, u32, u32),
+    edge: impl Fn(u32, u32, [u8; 4]) -> bool,
+    seed: impl Fn(u32, u32) -> bool,
+) {
+    let grey = |pixel: [u8; 4]| {
+        let (high, low) = (pixel[..3].iter().max().copied().unwrap_or(0), pixel[..3].iter().min().copied().unwrap_or(0));
+        high - low <= 16 && low >= 90
+    };
+    let wall = |x: u32, y: u32, pixel: [u8; 4]| pixel[3] > SOLID && (grey(pixel) || edge(x, y, pixel));
+    let inside = |x: u32, y: u32| (x0..x1).contains(&x) && (y0..y1).contains(&y);
+    let mut stack: Vec<(u32, u32)> = (y0..y1)
+        .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let pixel = strip.get_pixel(x, y).0;
+            wall(x, y, pixel) && (seed(x, y) || edge(x, y, pixel))
+        })
+        .collect();
+    let mut erased = Vec::new();
+    while let Some((x, y)) = stack.pop() {
+        if !wall(x, y, strip.get_pixel(x, y).0) {
+            continue;
+        }
+        strip.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+        erased.push((x, y));
+        for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
+            let (nx, ny) = (i64::from(x) + dx, i64::from(y) + dy);
+            if nx >= 0 && ny >= 0 && inside(nx as u32, ny as u32) {
+                stack.push((nx as u32, ny as u32));
+            }
+        }
+    }
+    // Its soft rim goes with it.
+    for (x, y) in erased {
+        for (dx, dy) in [(-1i64, -1i64), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+            let (nx, ny) = (i64::from(x) + dx, i64::from(y) + dy);
+            if nx >= 0 && ny >= 0 && inside(nx as u32, ny as u32) && strip.get_pixel(nx as u32, ny as u32).0[3] < 160 {
+                strip.put_pixel(nx as u32, ny as u32, Rgba([0, 0, 0, 0]));
+            }
+        }
+    }
 }
 
 /// A broken wall guide can leave isolated dots beyond the head or feet.

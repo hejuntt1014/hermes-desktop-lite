@@ -1,7 +1,7 @@
 ---
 name: pet-evolution
 description: "Teach your own desktop pet body a new animated move."
-version: 10.0.0
+version: 11.0.0
 author: Hermes Desktop Lite
 license: MIT
 metadata:
@@ -49,6 +49,10 @@ When you are done, the client picks the move up from your `<pet>` reply.
    horizontal line across the whole image, or one vertical line per frame), and nothing
    in their place: no wall, bar, box or shelf. The client lines them up with screen and
    window edges and paints them out; never erase or redraw the lines yourself.
+   Everything except her and the magenta lines stays fully transparent: no white, grey
+   or coloured surface, outline, second line or shading beside a line, and no lines
+   between frames. Look at the result before keeping it; if it shows a wall, pole, slab
+   or extra lines, generate it again.
 
    Use 4–8 frames. If the result is clearly off-model (different character, cropped,
    frames merged), try once more with a sharper prompt.
