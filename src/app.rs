@@ -159,6 +159,8 @@ mod pet_fun;
 mod pet_outfit;
 #[path = "pet_share.rs"]
 mod pet_share;
+#[path = "pet_skills.rs"]
+mod pet_skills;
 #[path = "pet_adopt.rs"]
 mod pet_adopt;
 #[path = "pet_habits.rs"]
@@ -332,6 +334,7 @@ impl Desktop {
     ) -> Self {
         let banner = loaded.as_ref().err().map(|err| err.to_string().into());
         let mut settings = loaded.unwrap_or_default();
+        settings.select_pet_gateway();
         let sidebar_open = settings.display.sidebar_open;
         let hide_reasoning =
             settings.display.reasoning == crate::settings::ReasoningVisibility::Hidden;
@@ -621,6 +624,7 @@ impl Desktop {
     }
 
     fn restart(&mut self, gateway: Gateway, window: &mut Window, cx: &mut Context<Self>) {
+        self.pet_prepare_connection(cx);
         self.reset_voice_connection();
         self.voice_wake = Default::default();
         self.login_url = None;

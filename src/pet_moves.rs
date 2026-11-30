@@ -227,6 +227,36 @@ fn take_edge_lines(strip: &mut RgbaImage) -> Vec<f32> {
     bands.iter().map(|(first, last, _)| (first + last) as f32 / 2.).collect()
 }
 
+/// A broken wall guide can leave isolated dots beyond the head or feet.
+/// Count fine details anywhere else, but require a few adjacent pixels to
+/// distinguish a pose from a thin vertical trace alongside the wall.
+fn wall_pose_bounds(strip: &RgbaImage, rect: (u32, u32, u32, u32), edges: &[f32]) -> (u32, u32, u32, u32) {
+    let (left, top, right, bottom) = rect;
+    let radius = ((right - left) as f32 / 8.).max(8.);
+    let nearby: Vec<_> = edges.iter().copied()
+        .filter(|edge| *edge >= left as f32 - radius && *edge <= right as f32 + radius)
+        .collect();
+    if nearby.is_empty() {
+        return rect;
+    }
+    let has_pose = |y| {
+        let mut run = 0;
+        (left..right).any(|x| {
+            if strip.get_pixel(x, y).0[3] <= SOLID {
+                run = 0;
+                return false;
+            }
+            run += 1;
+            run >= 3 || nearby.iter().all(|edge| (x as f32 - edge).abs() > radius)
+        })
+    };
+    let mut rows = (top..bottom).filter(|&y| has_pose(y));
+    match rows.next() {
+        Some(first) => (left, first, right, rows.next_back().unwrap_or(first) + 1),
+        None => rect,
+    }
+}
+
 /// Where a guide line put a fitted move's contact point.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Guides {
@@ -260,7 +290,8 @@ pub fn fit_strip(bytes: &[u8], cell_w: u32, cell_h: u32, expected: u32, (height,
     let crops: Vec<RgbaImage> = runs
         .iter()
         .filter_map(|(x0, x1)| {
-            let (left, top, right, bottom) = bounds(&strip, *x0, *x1)?;
+            let rect = bounds(&strip, *x0, *x1)?;
+            let (left, top, right, bottom) = wall_pose_bounds(&strip, rect, &edges);
             feet.push(bottom);
             spans.push((left, right));
             Some(imageops::crop_imm(&strip, left, top, right - left, bottom - top).to_image())
@@ -344,6 +375,22 @@ mod tests {
         let (_, top, _, bottom) = bounds(&cell, 0, 192).unwrap();
         assert_eq!(208 - bottom, 10);
         assert!((148..=152).contains(&(bottom - top)), "{}", bottom - top);
+    }
+
+    #[test]
+    fn a_broken_wall_guide_does_not_shrink_every_climbing_frame() {
+        let mut strip = RgbaImage::new(240, 140);
+        for offset in [0, 120] {
+            blob(&mut strip, offset + 15, 45, 80, 50, [40, 70, 100, 255]);
+            blob(&mut strip, offset + 95, 0, 2, 140, [240, 0, 240, 255]);
+        }
+        // One stray column outside the guide eraser, within the pose's span.
+        let clean = fit_strip(&png(&strip), 120, 140, 2, (100, 7)).unwrap().0;
+        for y in (3..137).step_by(4).filter(|y| !(45..95).contains(y)) {
+            strip.put_pixel(86, y, Rgba([250, 215, 250, 180]));
+        }
+        let fitted = fit_strip(&png(&strip), 120, 140, 2, (100, 7)).unwrap().0;
+        assert!(fitted == clean, "wall remnants changed the fitted frames");
     }
 
     #[test]

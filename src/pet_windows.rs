@@ -227,12 +227,36 @@ mod imp {
             .then_some((point.x as f32, point.y as f32))
     }
 
-    /// A keyboard key is down, or was pressed since the last call (mouse
-    /// buttons don't count).
-    pub fn key_pressed() -> bool {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-        // SAFETY: reads key state; no pointers involved.
-        (0x08..=0xFE).fold(false, |any, key| (unsafe { GetAsyncKeyState(key) } as u16 & 0x8001 != 0) || any)
+    pub fn typing_presses(previous: &mut Option<[bool; 256]>) -> usize {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_0, VK_9, VK_A, VK_BACK, VK_DELETE, VK_DIVIDE, VK_NUMPAD0,
+            VK_OEM_1, VK_OEM_3, VK_OEM_4, VK_OEM_8, VK_OEM_102, VK_RETURN, VK_SPACE, VK_TAB, VK_Z,
+        };
+        let keys = [VK_BACK, VK_TAB, VK_RETURN, VK_SPACE, VK_DELETE, VK_OEM_102]
+            .into_iter()
+            .chain(VK_0..=VK_9)
+            .chain(VK_A..=VK_Z)
+            .chain(VK_NUMPAD0..=VK_DIVIDE)
+            .chain(VK_OEM_1..=VK_OEM_3)
+            .chain(VK_OEM_4..=VK_OEM_8);
+        let mut current = [false; 256];
+        let mut presses = 0;
+        for key in keys {
+            // SAFETY: reads one virtual key's state; no pointers involved.
+            let state = unsafe { GetAsyncKeyState(i32::from(key)) };
+            let index = usize::from(key);
+            let down = state < 0;
+            current[index] = down;
+            // Observe a new key-down edge. A released key's press bit can
+            // also catch a short tap between samples, on a best-effort basis.
+            if let Some(previous) = previous.as_ref()
+                && (if down { !previous[index] } else { state & 1 != 0 })
+            {
+                presses += 1;
+            }
+        }
+        *previous = Some(current);
+        presses
     }
 
     pub fn power() -> Power {
@@ -301,8 +325,8 @@ mod imp {
     pub fn cursor() -> Option<(f32, f32)> {
         None
     }
-    pub fn key_pressed() -> bool {
-        false
+    pub fn typing_presses(_: &mut Option<[bool; 256]>) -> usize {
+        0
     }
     pub fn power() -> Power {
         Power::default()
@@ -315,7 +339,7 @@ mod imp {
     }
 }
 
-pub use imp::{cpu_times, cursor, key_pressed, now_playing, nudge_window, power, screens, set_cursor, taskbar, window, windows};
+pub use imp::{cpu_times, cursor, now_playing, nudge_window, power, screens, set_cursor, taskbar, typing_presses, window, windows};
 
 /// CPU load in [0, 1] between two `cpu_times` samples.
 pub fn cpu_load(before: (u64, u64, u64), after: (u64, u64, u64)) -> f32 {

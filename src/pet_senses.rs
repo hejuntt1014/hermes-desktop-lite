@@ -71,15 +71,6 @@ mod imp {
         },
     };
 
-    pub fn last_input_tick() -> Option<u32> {
-        let mut info = LASTINPUTINFO {
-            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-            dwTime: 0,
-        };
-        // SAFETY: `info` is a properly sized LASTINPUTINFO.
-        (unsafe { GetLastInputInfo(&mut info) } != 0).then_some(info.dwTime)
-    }
-
     pub fn idle_secs() -> u64 {
         let mut info = LASTINPUTINFO {
             cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
@@ -239,10 +230,6 @@ mod imp {
         0
     }
 
-    pub fn last_input_tick() -> Option<u32> {
-        None
-    }
-
     pub fn focus() -> Option<Focus> {
         None
     }
@@ -258,11 +245,6 @@ pub fn device_name() -> String {
         .iter()
         .find_map(|key| std::env::var(key).ok().filter(|name| !name.trim().is_empty()))
         .unwrap_or_else(|| "Lite".to_owned())
-}
-
-/// The system tick of the last keyboard or mouse input (moves on every input).
-pub fn last_input_tick() -> Option<u32> {
-    imp::last_input_tick()
 }
 
 /// Seconds since the owner last touched the keyboard or mouse.

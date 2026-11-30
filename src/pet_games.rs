@@ -434,7 +434,14 @@ pub fn contract(english: bool) -> &'static str {
 }
 
 /// Handing the brain its game-making skill.
-pub fn skill_brief(slug: &str, english: bool) -> String {
+pub fn skill_brief(slug: &str, english: bool, install: bool) -> String {
+    if !install {
+        return if english {
+            format!("Use the pet-games skill to make mini games in $HERMES_HOME/pets/{slug}/games/<id>/ when asked, or at most once a week on your own.")
+        } else {
+            format!("用 pet-games 技能在 $HERMES_HOME/pets/{slug}/games/<id>/ 制作小游戏。主人让你做时就做，自己主动制作一周最多一次。")
+        };
+    }
     if english {
         format!(
             "Games: you can make mini games to play with your owner. The attached pet-games-SKILL.md is the skill \"pet-games\": install it verbatim as your skill (skill_manage, create or update, name pet-games, content exactly as attached). Your games go in $HERMES_HOME/pets/{slug}/games/<id>/. Make one when your owner asks, or when you genuinely have a fun idea (at most one a week on your own)."

@@ -39,7 +39,7 @@ pub(super) struct Pomodoro {
 #[derive(Default)]
 pub(super) struct Fun {
     pub(super) typing: VecDeque<Instant>,
-    last_input: Option<u32>,
+    typing_keys_down: Option<[bool; 256]>,
     music: Option<NowPlaying>,
     music_job: bool,
     music_at: Option<Instant>,
@@ -66,7 +66,12 @@ impl Desktop {
     pub(super) fn pet_fun_tick(&mut self, now: Instant, cx: &mut Context<Self>) -> bool {
         let play = self.settings.display.pet.play.clone();
         let was_typing = self.pet_typing();
-        self.pet_fun_typing(now);
+        if play.typing {
+            self.pet_fun_typing(now);
+        } else {
+            self.pet.fun.typing.clear();
+            self.pet.fun.typing_keys_down = None;
+        }
         if self.pet_typing() && !was_typing {
             self.pet_habit(crate::pet_rules::On::Typing);
         }
@@ -84,17 +89,12 @@ impl Desktop {
         self.pet_fun_pomodoro(now)
     }
 
-    /// Keyboard activity without a keyboard hook: input happened (the
-    /// system's last-input tick moved) with a keyboard key pressed; clicks
-    /// and scrolls never count.
+    /// Count keyboard presses independently of the system's mouse/input clock.
     fn pet_fun_typing(&mut self, now: Instant) {
-        let tick = crate::pet_senses::last_input_tick();
         let fun = &mut self.pet.fun;
-        let input = tick.is_some() && tick != fun.last_input;
-        if input && fun.last_input.is_some() && pet_windows::key_pressed() {
+        for _ in 0..pet_windows::typing_presses(&mut fun.typing_keys_down) {
             fun.typing.push_back(now);
         }
-        fun.last_input = tick;
         while fun.typing.front().is_some_and(|at| now.duration_since(*at) > TYPING_WINDOW) {
             fun.typing.pop_front();
         }
@@ -195,8 +195,7 @@ impl Desktop {
         }
     }
 
-    /// What to draw for an ongoing activity, if any (typing along, dancing,
-    /// focusing with the pomodoro).
+    /// What to draw for an ongoing activity, if any (typing along or dancing).
     pub(super) fn pet_activity_pose(&self, now: Instant) -> Option<Pose> {
         if self.pet.fun.preview_until.is_some_and(|until| now < until) {
             return Some(if self.pet.fun.preview_dance {
@@ -205,7 +204,7 @@ impl Desktop {
                 self.pet_pose("typing", false, PetState::Review)
             });
         }
-        if self.pet.fun.pomodoro.is_some_and(|pomodoro| pomodoro.focus) || self.pet_typing() {
+        if self.pet_typing() {
             return Some(self.pet_pose("typing", false, PetState::Review));
         }
         if self.settings.display.pet.play.music && self.pet.fun.dance_until.is_some_and(|until| now < until) {

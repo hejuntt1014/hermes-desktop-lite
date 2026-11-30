@@ -60,7 +60,7 @@ fn default_persona(name: &str) -> Persona {
 impl Desktop {
     /// Ask for a persona the first time a pet without one shows up.
     pub(super) fn pet_maybe_meet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pet.persona.open || !self.pet_visible() || self.settings_open || self.pet.generate.open {
+        if !self.pet_share_ready() || self.pet.persona.open || !self.pet_visible() || self.settings_open || self.pet.generate.open {
             return;
         }
         let slug = self.pet_slug();
@@ -71,8 +71,11 @@ impl Desktop {
     }
 
     pub(super) fn pet_open_persona(&mut self, first: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pet_share_ready() {
+            return;
+        }
         let slug = self.pet_slug();
-        let display = self.pet.meta.name().to_owned();
+        let display = self.pet_persona_name().to_owned();
         let persona = self
             .settings
             .display
@@ -115,13 +118,17 @@ impl Desktop {
 
     fn pet_save_persona(&mut self, skip: bool, cx: &mut Context<Self>) {
         let dialog = &self.pet.persona;
+        if !self.pet_share_ready() || dialog.slug != self.pet_slug() {
+            self.pet_close_persona(cx);
+            return;
+        }
         let read = |input: &Option<Entity<InputState>>| {
             input
                 .as_ref()
                 .map(|input| input.read(cx).value().trim().to_owned())
                 .unwrap_or_default()
         };
-        let display = self.pet.meta.name().to_owned();
+        let display = self.pet_persona_name().to_owned();
         let persona = if skip {
             default_persona(&display)
         } else {
@@ -175,7 +182,7 @@ impl Desktop {
         let width = (f32::from(viewport.width) - 48.).clamp(420., 620.);
         let height = (f32::from(viewport.height) - 72.).clamp(420., 680.);
         let title: AnyElement = if dialog.first {
-            format_text!("初次见面，我是{}", "Nice to meet you, I'm {}", self.pet.meta.name()).into_any_element()
+            format_text!("初次见面，我是{}", "Nice to meet you, I'm {}", self.pet_persona_name()).into_any_element()
         } else {
             tr("宠物设定").into_any_element()
         };

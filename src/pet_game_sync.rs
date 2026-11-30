@@ -4,7 +4,7 @@
 //! drops what was deleted (`"gone": true`, so other devices hear of it).
 
 use std::{
-    path::PathBuf,
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -34,12 +34,7 @@ impl GameSync {
     }
 }
 
-fn cache_dir(slug: &str) -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("HermesDesktopLite").join("pet-games").join(slug))
-}
-
-fn load_cache(slug: &str) -> Vec<Game> {
-    let Some(dir) = cache_dir(slug) else { return Vec::new() };
+fn load_cache(dir: &Path) -> Vec<Game> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut games: Vec<Game> = entries
         .flatten()
@@ -76,11 +71,16 @@ impl Desktop {
         }
         self.pet.games.sync.loaded = Some(slug.clone());
         self.pet.games.sync.at = None;
-        self.pet.games.remote = load_cache(&slug);
+        self.pet.games.remote = self.pet_cache_dir("pet-games")
+            .map(|dir| load_cache(&dir.join(&slug)))
+            .unwrap_or_default();
         self.pet_games_rebuild();
     }
 
     pub(super) fn pet_games_sync_tick(&mut self, cx: &mut Context<Self>) {
+        if !self.pet_share_ready() {
+            return;
+        }
         self.pet_games_load();
         if self.pet.games.sync.at.is_none_or(|at| at.elapsed() >= SYNC_EVERY) {
             self.pet_games_sync(cx);
@@ -100,6 +100,7 @@ impl Desktop {
         self.pet.games.sync.at = Some(Instant::now());
         let root = self.pet_games_root();
         let slug = self.pet_slug();
+        let epoch = self.pet.connection_epoch;
         let known: Vec<(String, u32)> = self.pet.games.remote.iter().map(|game| (game.id.clone(), game.version)).collect();
         let job = self.runtime.spawn(async move {
             let listing = gateway
@@ -142,6 +143,9 @@ impl Desktop {
         cx.spawn(async move |view, cx| {
             let result = job.await;
             let _ = view.update(cx, |this, cx| {
+                if this.pet.connection_epoch != epoch {
+                    return;
+                }
                 this.pet.games.sync.busy = false;
                 if let Ok(Ok((slug, fetched))) = result
                     && slug == this.pet_slug()
@@ -158,7 +162,7 @@ impl Desktop {
     }
 
     fn pet_games_apply(&mut self, slug: &str, fetched: Fetched) {
-        let dir = cache_dir(slug);
+        let dir = self.pet_cache_dir("pet-games").map(|dir| dir.join(slug));
         let mut remote = std::mem::take(&mut self.pet.games.remote);
         remote.retain(|game| fetched.present.contains(&game.id) && !fetched.gone.contains(&game.id));
         for (folder, manifest, page) in fetched.changed {
@@ -199,7 +203,7 @@ impl Desktop {
         }
         let slug = self.pet_slug();
         let path = format!("{}/{}/game.json", self.pet_games_root(), game.id);
-        let cached = cache_dir(&slug).map(|dir| dir.join(&game.id));
+        let cached = self.pet_cache_dir("pet-games").map(|dir| dir.join(&slug).join(&game.id));
         let manifest = cached
             .as_ref()
             .and_then(|dir| std::fs::read_to_string(dir.join("game.json")).ok())

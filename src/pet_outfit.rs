@@ -155,9 +155,14 @@ impl Desktop {
                 base64::engine::general_purpose::STANDARD.encode(png.into_inner())
             ))
         });
+        let owner = self.settings.workspace_key().to_owned();
         cx.spawn(async move |view, cx| {
             let reference = job.await.ok().flatten();
-            let _ = view.update(cx, |this, cx| this.pet_outfit_draft(run, reference, cx));
+            let _ = view.update(cx, |this, cx| {
+                if this.settings.workspace_key() == owner {
+                    this.pet_outfit_draft(run, reference, cx);
+                }
+            });
         })
         .detach();
     }

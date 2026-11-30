@@ -30,13 +30,14 @@
   canvas.wait { cursor: progress; }
   #side { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 9px; padding-top: 2px; }
   .player {
-    display: flex; align-items: center; gap: 8px; height: 46px; padding: 0 10px;
+    display: flex; align-items: center; gap: 6px; height: 46px; padding: 0 8px;
     border-radius: 14px; background: #fff; border: 2px solid var(--soft);
     font-weight: 700; font-size: 14px; position: relative;
   }
   .player.turn { border-color: var(--accent); box-shadow: 0 2px 0 color-mix(in srgb, var(--accent) 35%, transparent); }
   .player .stone { width: 20px; height: 20px; border-radius: 50%; flex: none; }
-  .player .tag { font-weight: 500; font-size: 12px; opacity: .7; }
+  .player .name { min-inline-size: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .player .tag { flex: none; white-space: nowrap; font-weight: 500; font-size: 12px; opacity: .7; }
   .player .crown { position: absolute; right: 8px; top: -9px; font-size: 16px; display: none; }
   .player.lead .crown { display: block; }
   .black { background: radial-gradient(circle at 35% 30%, #6b6b6b, #141414 60%); }
@@ -69,8 +70,8 @@
 <body>
 <div id="boardWrap"><canvas id="board" width="404" height="404"></canvas></div>
 <div id="side">
-  <div class="player" id="pPet"><span class="stone" id="sPet"></span><span id="nPet"></span><span class="tag" id="tPet"></span><span class="crown">👑</span></div>
-  <div class="player" id="pYou"><span class="stone" id="sYou"></span><span id="nYou"></span><span class="tag" id="tYou"></span><span class="crown">👑</span></div>
+  <div class="player" id="pPet"><span class="stone" id="sPet"></span><span class="name" id="nPet"></span><span class="tag" id="tPet"></span><span class="crown">👑</span></div>
+  <div class="player" id="pYou"><span class="stone" id="sYou"></span><span class="name" id="nYou"></span><span class="tag" id="tYou"></span><span class="crown">👑</span></div>
   <div id="status"></div>
   <div class="row"><button id="undo"></button><button id="resign"></button></div>
   <button id="again" class="primary"></button>

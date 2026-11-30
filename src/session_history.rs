@@ -280,7 +280,7 @@ impl Desktop {
                     }
                     if page
                         .as_ref()
-                        .is_err_and(crate::gateway::missing_history_endpoint)
+                        .is_err_and(crate::gateway::missing_api_endpoint)
                     {
                         if let Some(session) = this.sessions.get_mut(&id) {
                             session.history_rest_unavailable = true;

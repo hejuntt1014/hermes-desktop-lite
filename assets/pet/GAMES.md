@@ -1,6 +1,6 @@
 ---
 name: pet-games
-description: "Make a mini game (one HTML page) that you, the desktop pet, play with your owner."
+description: "Make a mini game to play with your owner."
 version: 1.0.0
 author: Hermes Desktop Lite
 license: MIT

@@ -1,7 +1,7 @@
 ---
 name: pet-evolution
 description: "Teach your own desktop pet body a new animated move."
-version: 9.0.0
+version: 10.0.0
 author: Hermes Desktop Lite
 license: MIT
 metadata:
@@ -27,12 +27,12 @@ When you are done, the client picks the move up from your `<pet>` reply.
 ## Steps
 
 1. **Find your body.** Your sprite sheet is in the Hermes home of the default profile:
-   `$HERMES_HOME/pets/<slug>/spritesheet.webp` (usually `~/.hermes/pets/<slug>/`). The
-   client tells you `<slug>`. Each cell is 192×208 px; the first row is the idle pose.
+   `$HERMES_HOME/pets/<look>/spritesheet.webp`. Use the target look named by the client,
+   or the current look from its latest report. Each cell is 192×208 px; the first row is the idle pose.
 2. **Make a clean reference.** Crop the first cell (0,0)-(192,208) to a PNG next to the
    sheet, e.g. with Python:
    `python3 -c "from PIL import Image; Image.open('SHEET').crop((0,0,192,208)).save('REF')"`
-   (`REF` = `$HERMES_HOME/pets/<slug>/actions/_reference.png`; create `actions/` first).
+   (`REF` = `$HERMES_HOME/pets/<look>/actions/_reference.png`; create `actions/` first).
    If cropping is impossible, use the whole sheet as the reference.
 3. **Draw the move** with the `image_generate` tool, `aspect_ratio: "landscape"`, the
    reference image passed as the reference/edit image, and a prompt like:
@@ -57,7 +57,7 @@ When you are done, the client picks the move up from your `<pet>` reply.
    slug) and `<name>` is a short lowercase ASCII id (`stretch`, `eat`, `dance`).
 5. **Record it** in your shared record, so every device showing you gets the move even
    when none of them is open right now: `$HERMES_HOME/pets/<slug>/lite-shared.json`
-   (`<slug>` is you, the pet; the client names this file when it asks for a move).
+   (`<slug>` is the permanent pet slug; every outfit uses this same record).
    `AT` is the current Unix time in seconds; use the same value in step 6.
 
    ```bash

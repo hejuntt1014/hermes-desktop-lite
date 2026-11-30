@@ -50,15 +50,17 @@ impl Desktop {
     /// Connected: learn where the gateway keeps pets (its profile home), so
     /// shared records and installs land in the right folder.
     pub(super) fn pet_adopt_online(&mut self) {
-        self.pet_call("config.get", json!({"key": "profile"}), PetCall::Home);
+        self.pet.share.home_pending = self.pet_call("config.get", json!({"key": "profile"}), PetCall::Home);
     }
 
-    pub(super) fn pet_home_known(&mut self, response: &Value) {
+    pub(super) fn pet_home_known(&mut self, response: &Value, cx: &mut Context<Self>) {
         let home = response["home"].as_str().unwrap_or_default().trim_end_matches(['/', '\\']);
         if !home.is_empty() {
             let root = format!("{}/pets", home.replace('\\', "/"));
             if self.settings.display.pet.pets_root != root {
                 self.settings.display.pet.pets_root = root;
+                self.pet.share.soon();
+                self.persist(cx);
             }
         }
     }
@@ -74,6 +76,7 @@ impl Desktop {
         self.pet.gallery.busy = Some(SLUG.to_owned());
         self.settings.display.pet.bundle_removed = false;
         let dir = format!("{}/{SLUG}", self.pet_pets_root());
+        let epoch = self.pet.connection_epoch;
         let job = self.runtime.spawn({
             let dir = dir.clone();
             async move {
@@ -91,7 +94,11 @@ impl Desktop {
         cx.notify();
         cx.spawn(async move |view, cx| {
             let result = job.await;
-            let _ = view.update(cx, |this, cx| this.pet_adopted(&dir, result.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| format!("{e:#}"))), cx));
+            let _ = view.update(cx, |this, cx| {
+                if this.pet.connection_epoch == epoch {
+                    this.pet_adopted(&dir, result.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| format!("{e:#}"))), cx);
+                }
+            });
         })
         .detach();
     }

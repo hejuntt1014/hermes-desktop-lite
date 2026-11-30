@@ -131,8 +131,41 @@ pub struct PetPreferences {
     pub pets_root: String,
     /// The owner said no to (or removed) the bundled 小可酱: stop offering her.
     pub bundle_removed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pet_gateway: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    other_pet_gateways: BTreeMap<String, PetGatewayState>,
     pub brain: crate::pet_life::BrainPrefs,
     pub play: crate::pet_life::PlayPrefs,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PetGatewayState {
+    souls: BTreeMap<String, crate::pet_life::PetSoul>,
+    outfit_of: BTreeMap<String, String>,
+    pets_root: String,
+    bundle_removed: bool,
+}
+
+impl PetPreferences {
+    fn select_gateway(&mut self, key: &str) -> bool {
+        if self.pet_gateway.as_deref() == Some(key) {
+            return false;
+        }
+        let Some(previous) = self.pet_gateway.replace(key.to_owned()) else {
+            // Legacy settings belong to the gateway saved alongside them.
+            return false;
+        };
+        let next = self.other_pet_gateways.remove(key).unwrap_or_default();
+        self.other_pet_gateways.insert(previous, PetGatewayState {
+            souls: std::mem::replace(&mut self.souls, next.souls),
+            outfit_of: std::mem::replace(&mut self.outfit_of, next.outfit_of),
+            pets_root: std::mem::replace(&mut self.pets_root, next.pets_root),
+            bundle_removed: std::mem::replace(&mut self.bundle_removed, next.bundle_removed),
+        });
+        true
+    }
 }
 
 impl Default for PetPreferences {
@@ -148,6 +181,8 @@ impl Default for PetPreferences {
             outfit_of: Default::default(),
             pets_root: String::new(),
             bundle_removed: false,
+            pet_gateway: None,
+            other_pet_gateways: BTreeMap::new(),
             brain: Default::default(),
             play: Default::default(),
         }
@@ -567,6 +602,14 @@ pub struct ModelPreference {
 }
 
 impl Settings {
+    pub fn select_pet_gateway(&mut self) -> bool {
+        let key = self.workspace_key().to_owned();
+        if key.is_empty() {
+            return false;
+        }
+        self.display.pet.select_gateway(&key)
+    }
+
     pub fn workspace_key(&self) -> &str {
         match self.gateway_mode {
             GatewayMode::Local => "local",

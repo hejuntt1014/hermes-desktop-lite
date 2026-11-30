@@ -6,7 +6,7 @@
 use crate::i18n::text as tr;
 
 use gpui::{AnimationExt as _, AnyElement, Context, Div, IntoElement, SharedString, Stateful, div, prelude::*, px};
-use gpui_component::{Disableable, Sizable, button::ButtonVariants, slider::Slider, switch::Switch};
+use gpui_component::{Disableable, Sizable, WindowExt, button::ButtonVariants, slider::Slider, switch::Switch};
 use serde_json::json;
 
 use crate::{
@@ -135,6 +135,32 @@ fn minutes_ago(at: std::time::Instant) -> SharedString {
 }
 
 impl Desktop {
+    fn confirm_pet_redraw(&self, name: &str, label: &str, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let title = format_text!("要为当前造型重画「{label}」吗？", "Redraw “{label}” for the current look?");
+        let view = cx.weak_entity();
+        let name = name.to_owned();
+        let look = self.pet_look();
+        let slug = self.pet_slug();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (view, name, look, slug) = (view.clone(), name.clone(), look.clone(), slug.clone());
+            dialog
+                .confirm()
+                .title(title.clone())
+                .cancel_text(tr("取消"))
+                .ok_text(tr("重画"))
+                .on_ok(move |_, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if this.pet_slug() == slug && this.pet_look() == look && !this.pet_move_pending(&name) {
+                            this.pet_redraw_now(&name, cx);
+                            this.pet_repaint(cx);
+                            cx.notify();
+                        }
+                    });
+                    true
+                })
+        });
+    }
+
     pub(super) fn pet_preferences(&self, cx: &mut Context<Self>) -> Div {
         let mut page = div().flex().flex_col().pb_4().child(self.pet_hero(cx));
         page = page.children(self.pet_adopt_offer(cx));
@@ -546,7 +572,7 @@ impl Desktop {
         );
         let focusing = self.pet.fun.pomodoro.is_some();
         cards.push(
-            card(tr("番茄钟"), Some(tr("专注时它安静地陪你打字，结束提醒你休息").into()))
+            card(tr("番茄钟"), Some(tr("专注结束时提醒你休息").into()))
                 .child(row(
                     tr("专注时长"),
                     None,
@@ -626,16 +652,14 @@ impl Desktop {
                 pending_chip(("pet-move", index), label).into_any_element()
             } else if ready {
                 let redo = name.clone();
+                let redo_label = label.clone();
                 chip(("pet-move", index), format!("✨ {label}"), true)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.pet_perform(&name, &label, cx);
                         cx.notify();
                     }))
-                    // Right-click: this look's drawing came out wrong, draw it again.
-                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, _, _, cx| {
-                        this.pet_redraw_now(&redo, cx);
-                        this.pet_repaint(cx);
-                        cx.notify();
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, _, window, cx| {
+                        this.confirm_pet_redraw(&redo, &redo_label, window, cx);
                     }))
                     .into_any_element()
             } else if self.pet_teach_gave_up(&name) {

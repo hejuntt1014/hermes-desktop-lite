@@ -49,7 +49,7 @@ pub(super) enum PetCall {
     Generate(u64),
     Hatch(u64),
     Cancel,
-    BrainCreate,
+    BrainCreate(String),
     Outfit(super::pet_outfit::OutfitStep),
     /// Where the gateway keeps its profile (and so its pets).
     Home,
@@ -120,6 +120,8 @@ struct ArtKey {
 
 #[derive(Default)]
 pub(super) struct PetRuntime {
+    pub connection_epoch: u64,
+    pub skills: super::pet_skills::SkillSync,
     pub meta: PetMeta,
     pub layout: SheetLayout,
     sheet: Option<Arc<Vec<u8>>>,
@@ -192,6 +194,26 @@ impl PetRuntime {
 }
 
 impl Desktop {
+    pub(super) fn pet_prepare_connection(&mut self, cx: &mut Context<Self>) {
+        if self.settings.select_pet_gateway() {
+            self.pet_game_close(cx);
+            self.pet_close_overlay(cx);
+            let connection_epoch = self.pet.connection_epoch.wrapping_add(1);
+            self.pet = PetRuntime { connection_epoch, ..Default::default() };
+            self.persist(cx);
+        } else {
+            self.pet_offline(cx);
+        }
+    }
+
+    pub(super) fn pet_cache_dir(&self, area: &str) -> Option<std::path::PathBuf> {
+        use sha2::{Digest, Sha256};
+
+        let digest = Sha256::digest(self.settings.workspace_key().as_bytes());
+        let folder: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        Some(crate::settings::Settings::config_dir().ok()?.join(area).join(folder))
+    }
+
     /// The encoded sheet of the pet on screen.
     pub(super) fn pet_sheet(&self) -> Option<Arc<Vec<u8>>> {
         self.pet.sheet.clone()
@@ -228,11 +250,17 @@ impl Desktop {
     }
 
     pub(super) fn pet_offline(&mut self, cx: &mut Context<Self>) {
+        self.pet.connection_epoch = self.pet.connection_epoch.wrapping_add(1);
+        self.pet.skills = Default::default();
+        self.pet.adopt = Default::default();
+        self.pet.gallery.busy = None;
+        self.pet.games.sync = Default::default();
         self.pet.meta_pending = false;
         self.pet.info_pending = false;
         self.pet.marks.clear();
         self.pet.signals = Signals::default();
         self.pet.generate.connection_lost();
+        self.pet.share.offline();
         self.pet_brain_offline();
         self.pet_sync_clock(cx);
         self.pet_sync_overlay(cx);
@@ -263,11 +291,12 @@ impl Desktop {
         match call {
             PetCall::Meta => self.pet.meta_pending = false,
             PetCall::Info => self.pet.info_pending = false,
+            PetCall::Home => self.pet.share.home_pending = false,
             PetCall::Generate(run) | PetCall::Hatch(run) => {
                 self.pet_generation_failed(run, tr("网关没有及时响应，请稍后重试").into())
             }
             PetCall::GenerateStatus => self.pet_status_lost(),
-            PetCall::BrainCreate => self.pet.brain.creation_lost(),
+            PetCall::BrainCreate(slug) => self.pet.brain.creation_lost(&slug),
             PetCall::Outfit(step) => self.pet_outfit_lost(step),
             PetCall::Gallery => self.pet.gallery.loading = false,
             PetCall::Select(_) | PetCall::Disable | PetCall::Rename | PetCall::Remove | PetCall::Export(_) => {
@@ -296,10 +325,12 @@ impl Desktop {
                 self.pet.info_pending = false;
                 if error.is_none() {
                     let payload = SheetPayload::parse(response);
-                    if let Some(bytes) = payload.bytes.clone().filter(|_| !payload.meta.slug.is_empty()) {
+                    if let Some(bytes) = payload.bytes.clone().filter(|_| !payload.meta.slug.is_empty())
+                        && let Some(dir) = self.pet_cache_dir("pet-sheets")
+                    {
                         let (slug, response) = (payload.meta.slug.clone(), response.clone());
                         cx.background_executor()
-                            .spawn(async move { sheet_cache::save(&slug, response, &bytes) })
+                            .spawn(async move { sheet_cache::save(&dir, &slug, response, &bytes) })
                             .detach();
                     }
                     self.pet_apply_info(payload, window, cx);
@@ -353,30 +384,22 @@ impl Desktop {
             PetCall::Generate(run) => self.pet_drafts_ready(run, response, error, cx),
             PetCall::Hatch(run) => self.pet_hatched(run, response, error, window, cx),
             PetCall::Cancel => {}
-            PetCall::BrainCreate => self.pet_brain_created(response, error, cx),
+            PetCall::BrainCreate(slug) => self.pet_brain_created(slug, response, error, cx),
             PetCall::Outfit(step) => self.pet_outfit_response(step, response, error, cx),
             PetCall::Home => {
+                self.pet.share.home_pending = false;
                 if error.is_none() {
-                    self.pet_home_known(response);
+                    self.pet_home_known(response, cx);
                 }
+                self.pet_share_sync(cx);
             }
         }
         cx.notify();
     }
 
     fn pet_apply_meta(&mut self, meta: PetMeta, window: &mut Window, cx: &mut Context<Self>) {
-        // Outfits share their original's soul: only a different soul is a
-        // different pet.
-        let soul_of = |slug: &str| self.settings.display.pet.outfit_of.get(slug).cloned().unwrap_or_else(|| slug.to_owned());
-        let switched = !meta.slug.is_empty() && !self.pet.meta.slug.is_empty() && soul_of(&meta.slug) != soul_of(&self.pet.meta.slug);
-        if switched {
-            // Another pet: its own moves, its own brain.
-            self.pet.brain.switched_pet();
-            self.pet.move_rows.clear();
-            self.pet.care = Default::default();
-        }
-        // Another look of the same pet also needs its own moves.
-        let look_changed = meta.slug != self.pet.meta.slug;
+        let resolve = !self.pet.share.meta_loaded || meta.slug != self.pet.meta.slug || meta.enabled != self.pet.meta.enabled;
+        self.pet.share.meta_loaded = true;
         let changed = meta.slug != self.pet.meta.slug || meta.revision != self.pet.meta.revision;
         let rescaled = (meta.scale - self.pet.meta.scale).abs() > f32::EPSILON;
         if !meta.enabled {
@@ -390,13 +413,14 @@ impl Desktop {
                 // this device, or download it whole (the revision we'd send
                 // describes the new pet, not the bytes we hold).
                 self.pet.sheet = None;
-                if let Some((payload, bytes)) = sheet_cache::load(&meta.slug, &meta.revision) {
+                if let Some((payload, bytes)) = self.pet_cache_dir("pet-sheets")
+                    .and_then(|dir| sheet_cache::load(&dir, &meta.slug, &meta.revision))
+                {
                     self.pet.layout = SheetLayout::parse(&payload);
                     self.pet.sheet = Some(Arc::new(bytes));
                     self.pet.meta = meta;
                     self.pet.frame = 0;
-                    if look_changed {
-                        self.pet_sync_moves(cx);
+                    if resolve {
                         self.pet_share_sync(cx);
                     }
                     self.pet_decode(window, cx);
@@ -413,8 +437,7 @@ impl Desktop {
                 self.pet_decode(window, cx);
             }
         }
-        if look_changed && self.pet.meta.enabled {
-            self.pet_sync_moves(cx);
+        if resolve {
             self.pet_share_sync(cx);
         }
         self.pet_sync_clock(cx);
@@ -427,7 +450,11 @@ impl Desktop {
             return;
         }
         self.pet.layout = payload.layout;
+        let look_changed = self.pet.meta.slug != payload.meta.slug;
         self.pet.meta = payload.meta;
+        if look_changed {
+            self.pet_share_sync(cx);
+        }
         if let Some(bytes) = payload.bytes {
             self.pet.sheet = Some(Arc::new(bytes));
         } else if !payload.unchanged {
@@ -551,10 +578,9 @@ impl Desktop {
         let mut waiting = None;
         let mut seen = Vec::with_capacity(self.sessions.len());
         let mut new_waits = Vec::new();
-        let brain = self.pet_brain_key().map(str::to_owned);
+        let brain_sessions = self.pet_brain_sessions();
         for (key, session) in &self.sessions {
-            // The pet's own thinking is not work to report on.
-            if brain.as_deref() == Some(key.as_str()) {
+            if brain_sessions.contains(key.as_str()) {
                 continue;
             }
             let tool_running = session
@@ -1017,21 +1043,16 @@ impl Desktop {
 /// `<config>/HermesDesktopLite/pet-sheets/<slug>.bin` plus the layout and
 /// revision as JSON beside it.
 mod sheet_cache {
-    use std::path::PathBuf;
+    use std::path::Path;
 
     use serde_json::Value;
-
-    fn dir() -> Option<PathBuf> {
-        Some(dirs::config_dir()?.join("HermesDesktopLite").join("pet-sheets"))
-    }
 
     fn safe(slug: &str) -> String {
         slug.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
     }
 
-    pub fn save(slug: &str, mut payload: Value, bytes: &[u8]) {
-        let Some(dir) = dir() else { return };
-        if std::fs::create_dir_all(&dir).is_err() {
+    pub fn save(dir: &Path, slug: &str, mut payload: Value, bytes: &[u8]) {
+        if std::fs::create_dir_all(dir).is_err() {
             return;
         }
         if let Some(map) = payload.as_object_mut() {
@@ -1043,8 +1064,7 @@ mod sheet_cache {
     }
 
     /// The cached payload (without the image) and bytes, if the revision matches.
-    pub fn load(slug: &str, revision: &str) -> Option<(Value, Vec<u8>)> {
-        let dir = dir()?;
+    pub fn load(dir: &Path, slug: &str, revision: &str) -> Option<(Value, Vec<u8>)> {
         let name = safe(slug);
         let payload: Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{name}.json"))).ok()?).ok()?;
         if revision.is_empty() || payload["spritesheetRevision"].as_str() != Some(revision) {

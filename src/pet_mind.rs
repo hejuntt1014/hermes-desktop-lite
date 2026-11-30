@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::pet_life::{LearnedAction, Persona, Vitals, level_name, personality_text};
 
 /// Bumped whenever `assets/pet/SKILL.md` changes, so the brain reinstalls it.
-pub const SKILL_VERSION: u32 = 9;
+pub const SKILL_VERSION: u32 = 10;
 pub const SKILL_MD: &str = include_str!("../assets/pet/SKILL.md");
 
 /// Longest line the pet will say in a bubble.
@@ -59,7 +59,7 @@ pub struct Birth<'a> {
 }
 
 /// The first message of a brain conversation.
-pub fn birth_message(birth: &Birth, lang: Lang) -> String {
+pub fn birth_message(birth: &Birth, install_evolution: bool, lang: Lang) -> String {
     let persona = persona_block(birth.persona, lang);
     let name = &birth.persona.name;
     let device = &birth.device;
@@ -108,7 +108,7 @@ pub fn birth_message(birth: &Birth, lang: Lang) -> String {
     }
     if birth.evolve {
         text.push('\n');
-        text.push_str(&evolution_brief(birth.slug, birth.evolve_cap, &birth.known_moves, true, lang));
+        text.push_str(&evolution_brief(birth.slug, birth.evolve_cap, &birth.known_moves, install_evolution, lang));
     }
     text.push('\n');
     text.push_str(&contract_addendum(lang));
@@ -131,10 +131,10 @@ pub fn evolution_brief(slug: &str, cap: u32, known: &[String], install: bool, la
     };
     let mut text = if lang.english {
         format!(
-            "Self-evolution: you can silently teach yourself new animated moves. Your pet slug is `{slug}`. Known moves: {known}. {limit}\n"
+            "Self-evolution: you can silently teach yourself new animated moves. Your pet's permanent slug is `{slug}`. Known moves: {known}. {limit}\n"
         )
     } else {
-        format!("自我进化：你可以悄悄给自己学会新的动画动作。你的宠物 slug 是 `{slug}`。已学会的动作：{known}。{limit}\n")
+        format!("自我进化：你可以悄悄给自己学会新的动画动作。你的宠物本体 slug 是 `{slug}`。已学会的动作：{known}。{limit}\n")
     };
     if install {
         text.push_str(lang.pick(
@@ -143,6 +143,14 @@ pub fn evolution_brief(slug: &str, cap: u32, known: &[String], install: bool, la
         ));
     }
     text
+}
+
+pub fn look_brief(slug: &str, look: &str, lang: Lang) -> String {
+    if lang.english {
+        format!("Current look: `{look}`. Use this look's spritesheet and save its drawings in `pets/{look}/actions/`. Record learned moves in `pets/{slug}/lite-shared.json` for every outfit.")
+    } else {
+        format!("当前造型是 `{look}`。用这套造型的图作参考，动作图存到 `pets/{look}/actions/`。所有造型的已学动作统一登记在 `pets/{slug}/lite-shared.json`。")
+    }
 }
 
 /// Everything a report needs besides the log itself.
@@ -663,10 +671,10 @@ mod tests {
             known_moves: Vec::new(),
             device: "TEST-PC".into(),
         };
-        let with = birth_message(&birth(true), ZH);
+        let with = birth_message(&birth(true), true, ZH);
         assert!(with.contains("小可酱") && with.contains("元气") && with.contains("pet-evolution"));
         assert!(with.contains("原样安装"));
-        assert!(!birth_message(&birth(false), ZH).contains("原样安装"));
+        assert!(!birth_message(&birth(false), true, ZH).contains("原样安装"));
         assert!(SKILL_MD.starts_with("---\nname: pet-evolution") || SKILL_MD.starts_with("---\r\nname: pet-evolution"));
     }
 }

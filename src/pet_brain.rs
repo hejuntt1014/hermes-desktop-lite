@@ -1,4 +1,4 @@
-//! The pet's brain: one ordinary Hermes conversation per pet in the default
+//! The pet's brain: one ordinary Hermes conversation per pet and device in the default
 //! profile, fed by Lite. Everything the pet notices lands in a timestamped
 //! inbox; a slow pump batches it into one report per cooldown (sooner for
 //! urgent things), attaches a screenshot when allowed, and reads the brain's
@@ -30,6 +30,7 @@ use crate::{
 };
 
 use super::{Desktop, pet_controller::{BubbleKind, PetCall}, rpc_error};
+use super::pet_skills::PetSkill;
 
 const PUMP: Duration = Duration::from_secs(4);
 /// Urgent notes still wait this long after the last report.
@@ -58,9 +59,17 @@ struct Waiting {
 /// Something desktop play or an outfit change wants drawn.
 #[derive(Clone)]
 enum Wanted {
-    Pose(String),
-    /// A move she knows, redrawn for the look she now wears.
-    Redraw { action: LearnedAction, look: String },
+    Pose { name: String, look: String, manual: bool },
+    Redraw { action: LearnedAction, look: String, manual: bool },
+}
+
+impl Wanted {
+    fn target(&self) -> (&str, &str) {
+        match self {
+            Self::Pose { name, look, .. } => (look, name),
+            Self::Redraw { action, look, .. } => (look, &action.name),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -69,7 +78,7 @@ pub(super) struct Brain {
     urgent: bool,
     dropped: usize,
     last_sent: Option<Instant>,
-    creating: bool,
+    creating: Option<String>,
     waiting: Option<Waiting>,
     /// The owner is talking to the pet in its conversation right now.
     owner_turn: bool,
@@ -120,14 +129,18 @@ impl Brain {
         self.waiting.is_some()
     }
 
-    pub(super) fn creation_lost(&mut self) {
-        self.creating = false;
+    pub(super) fn creation_lost(&mut self, slug: &str) {
+        if self.creating.as_deref() == Some(slug) {
+            self.creating = None;
+        }
     }
 
     pub(super) fn switched_pet(&mut self) {
         self.titled = false;
         self.title_attempts = 0;
         self.moves.clear();
+        self.poses.clear();
+        self.teaching.clear();
         self.waiting = None;
         self.owner_turn = false;
         self.inbox.clear();
@@ -141,6 +154,13 @@ impl Brain {
 /// brain in the shared default profile, so the device keeps them apart.
 fn brain_title(name: &str) -> String {
     format!("🐾 {name}{} · {}", tr("的小脑袋"), pet_senses::device_name())
+}
+
+fn is_brain_title(title: &str) -> bool {
+    let Some((pet, _)) = title.strip_prefix("🐾 ").and_then(|title| title.rsplit_once(" · ")) else {
+        return false;
+    };
+    pet.ends_with("的小脑袋") || pet.ends_with("'s little brain")
 }
 
 fn lang() -> Lang {
@@ -181,10 +201,6 @@ fn guide_since(name: &str) -> Option<i64> {
     }
 }
 
-fn moves_dir(slug: &str) -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("HermesDesktopLite").join("pet-moves").join(slug))
-}
-
 impl Desktop {
     /// The soul on screen: an outfit maps back to the pet it belongs to.
     pub(super) fn pet_slug(&self) -> String {
@@ -201,11 +217,20 @@ impl Desktop {
         self.settings.display.pet.souls.get(&self.pet_slug())?.brain_session.as_deref()
     }
 
+    pub(super) fn pet_brain_sessions(&self) -> HashSet<&str> {
+        let local = self.settings.display.pet.souls.values().filter_map(|soul| soul.brain_session.as_deref());
+        let listed = self.rows.iter().filter(|row| is_brain_title(&row.title)).map(|row| row.id.as_str());
+        let tabs = self.workspace().into_iter().flat_map(|workspace| &workspace.tabs)
+            .filter(|tab| is_brain_title(&tab.title)).filter_map(|tab| tab.session.as_deref());
+        local.chain(listed).chain(tabs).collect()
+    }
+
     fn pet_brain_ready(&self) -> bool {
         let prefs = &self.settings.display.pet;
         prefs.brain.enabled
             && prefs.show
             && self.pet.meta.enabled
+            && self.pet_share_ready()
             && self.out.is_some()
             && prefs.souls.get(&self.pet_slug()).is_some_and(|soul| soul.persona.is_some())
     }
@@ -234,19 +259,16 @@ impl Desktop {
 
     pub(super) fn pet_brain_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         pet_senses::sweep_old_glances();
-        self.pet_prune_outfits(cx);
-        self.pet_share_sync(cx);
         if self.pet.brain.pump.is_some() {
             return;
         }
-        if self.settings.display.pet.souls.get(&self.pet_slug()).is_some_and(|soul| soul.brain_born) {
-            self.pet_want_all_poses();
-        }
-        self.pet_queue_all_looks();
         self.pet.brain.pump = Some(cx.spawn_in(window, async move |view, cx| {
             loop {
                 cx.background_executor().timer(PUMP).await;
-                if view.update(cx, |this, cx| this.pet_brain_pump(cx)).is_err() {
+                if view.update_in(cx, |this, window, cx| {
+                    this.pet_maybe_meet(window, cx);
+                    this.pet_brain_pump(cx);
+                }).is_err() {
                     break;
                 }
             }
@@ -255,9 +277,11 @@ impl Desktop {
 
     pub(super) fn pet_brain_offline(&mut self) {
         let brain = &mut self.pet.brain;
-        brain.creating = false;
+        brain.creating = None;
         brain.waiting = None;
         brain.attach_failures = 0;
+        brain.fetching.clear();
+        brain.glancing = false;
     }
 
     /// One beat of the brain: look around, keep the session alive, read a
@@ -273,9 +297,14 @@ impl Desktop {
         if !self.pet_brain_ready() {
             return;
         }
+        self.pet_check_skill(PetSkill::Games, cx);
+        let evolve = self.settings.display.pet.brain.evolve;
+        if evolve {
+            self.pet_check_skill(PetSkill::Evolution, cx);
+        }
         self.pet_brain_senses(cx);
         let Some(key) = self.pet_brain_key().map(str::to_owned) else {
-            if !self.pet.brain.creating {
+            if self.pet.brain.creating.is_none() {
                 self.pet_brain_create();
             }
             return;
@@ -297,7 +326,13 @@ impl Desktop {
             self.pet_brain_birth(&key, cx);
             return;
         }
-        if self.pet.brain.inbox.is_empty() && !self.pet.brain.persona_dirty {
+        let soul = &self.settings.display.pet.souls[&self.pet_slug()];
+        let games_attachment = self.pet.skills.use_attachment(PetSkill::Games)
+            && soul.games_skill < crate::pet_games::SKILL_VERSION;
+        let legacy_evolution = self.pet.skills.use_attachment(PetSkill::Evolution);
+        let evolution_attachment = evolve && legacy_evolution && soul.skill_version < SKILL_VERSION;
+        let send_skill = games_attachment || evolution_attachment;
+        if !send_skill && self.pet.brain.inbox.is_empty() && !self.pet.brain.persona_dirty {
             self.pet_teach_wanted(cx);
             if self.pet.brain.waiting.is_some() {
                 return;
@@ -307,7 +342,7 @@ impl Desktop {
         let brain = &self.pet.brain;
         let cooldown = Duration::from_secs(u64::from(self.settings.display.pet.brain.report_secs.max(30)));
         let since = brain.last_sent.map_or(Duration::MAX, |at| at.elapsed());
-        let due = (!brain.inbox.is_empty() || brain.persona_dirty)
+        let due = (send_skill || !brain.inbox.is_empty() || brain.persona_dirty)
             && (since >= cooldown || ((brain.urgent || level_up) && since >= URGENT_GAP));
         if due && !brain.glancing {
             self.pet_brain_report(&key, cx);
@@ -319,13 +354,22 @@ impl Desktop {
     // ---------------------------------------------------------------------
 
     fn pet_brain_create(&mut self) {
+        let slug = self.pet_slug();
         let mut params = hermes_client_core::create(self.canonical, &Uuid::new_v4().to_string());
         params["profile"] = json!(PET_PROFILE);
-        self.pet.brain.creating = self.call("session.create", params, super::Call::Pet(PetCall::BrainCreate));
+        if let Some(persona) = self.settings.display.pet.souls.get(&slug).and_then(|soul| soul.persona.as_ref()) {
+            params["title"] = json!(brain_title(&persona.name));
+        }
+        if self.call("session.create", params, super::Call::Pet(PetCall::BrainCreate(slug.clone()))) {
+            self.pet.brain.creating = Some(slug);
+        }
     }
 
-    pub(super) fn pet_brain_created(&mut self, response: &Value, error: Option<&Value>, cx: &mut Context<Self>) {
-        self.pet.brain.creating = false;
+    pub(super) fn pet_brain_created(&mut self, slug: String, response: &Value, error: Option<&Value>, cx: &mut Context<Self>) {
+        if self.pet.brain.creating.as_deref() != Some(slug.as_str()) {
+            return;
+        }
+        self.pet.brain.creating = None;
         let runtime = string(response, "session_id");
         if let Some(error) = error {
             self.pet.error = Some(format!("{} · {}", tr("宠物大脑没能创建会话"), rpc_error(error)).into());
@@ -349,7 +393,7 @@ impl Desktop {
         self.sessions.insert(key.clone(), session);
         self.end_attach(&key);
         self.aliases.insert(runtime.to_owned(), key.clone());
-        let soul = self.pet_soul();
+        let soul = self.settings.display.pet.souls.entry(slug).or_default();
         soul.brain_session = Some(key.clone());
         soul.brain_born = false;
         soul.skill_version = 0;
@@ -471,10 +515,17 @@ impl Desktop {
 
     fn pet_brain_birth(&mut self, key: &str, cx: &mut Context<Self>) {
         let prefs = self.settings.display.pet.brain.clone();
-        let slug = self.pet_look();
+        let slug = self.pet_slug();
+        let look = self.pet_look();
         let soul = self.pet_soul().clone();
         let Some(persona) = soul.persona.as_ref() else { return };
-        let text = pet_mind::birth_message(
+        let files: Vec<_> = if prefs.evolve && self.pet.skills.use_attachment(PetSkill::Evolution) {
+            Self::pet_skill_file().into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        let installs = !files.is_empty();
+        let mut text = pet_mind::birth_message(
             &Birth {
                 persona,
                 slug: &slug,
@@ -484,10 +535,14 @@ impl Desktop {
                 known_moves: soul.learned.iter().map(|action| action.name.clone()).collect(),
                 device: pet_senses::device_name(),
             },
-            lang(),
+            installs, lang(),
         );
-        let files = if prefs.evolve { Self::pet_skill_file().into_iter().collect() } else { Vec::new() };
-        let installs = !files.is_empty();
+        if prefs.evolve {
+            text.push_str("\n\n");
+            text.push_str(&pet_mind::look_brief(&slug, &look, lang()));
+        }
+        text.push_str("\n\n");
+        text.push_str(&crate::pet_games::skill_brief(&slug, is_english(), false));
         let soul = self.pet_soul();
         soul.brain_born = true;
         if installs {
@@ -504,7 +559,7 @@ impl Desktop {
     }
 
     /// Queue every desktop move she doesn't know yet.
-    fn pet_want_all_poses(&mut self) {
+    pub(super) fn pet_want_all_poses(&mut self) {
         for (name, ..) in crate::pet_life::POSES {
             self.pet_want_pose(name);
         }
@@ -533,7 +588,8 @@ impl Desktop {
 
     fn pet_brain_report(&mut self, key: &str, cx: &mut Context<Self>) {
         let prefs = self.settings.display.pet.brain.clone();
-        let slug = self.pet_look();
+        let slug = self.pet_slug();
+        let look = self.pet_look();
         let asleep = self.pet.care.asleep;
         let idle = pet_senses::idle_secs();
         let owner = Some(if idle >= AWAY_AFTER_SECS {
@@ -546,12 +602,15 @@ impl Desktop {
         let window = self.pet.brain.reported_focus.clone().filter(|_| prefs.window);
         let soul = self.pet_soul().clone();
         let now = unix_now();
-        let skill_stale = prefs.evolve && soul.skill_version < SKILL_VERSION;
+        let skill_stale = prefs.evolve && self.pet.skills.use_attachment(PetSkill::Evolution)
+            && soul.skill_version < SKILL_VERSION;
         let mut evolution = None;
         let mut files = Vec::new();
+        let mut installs_evolution = false;
         if skill_stale {
             if let Some(path) = Self::pet_skill_file() {
                 files.push(path);
+                installs_evolution = true;
                 evolution = Some(pet_mind::evolution_brief(
                     &slug,
                     prefs.evolve_cap,
@@ -561,6 +620,8 @@ impl Desktop {
                 ));
             }
         } else if prefs.evolve
+            && (self.pet.skills.evolution_installed()
+                || self.pet.skills.use_attachment(PetSkill::Evolution) && soul.skill_version >= SKILL_VERSION)
             && self.pet.brain.urgent
             && prefs.evolutions_left(soul.evolutions_this_month(now)).is_none_or(|left| left > 0)
             && soul.announced_level > 0
@@ -593,11 +654,12 @@ impl Desktop {
         let habits = (habits_now != soul.rules_told).then(|| habits_now.clone());
         let games_now = self.pet_games_catalog();
         let games = (!games_now.is_empty() && games_now != soul.games_told).then(|| games_now.clone());
-        let games_skill_stale = soul.games_skill < crate::pet_games::SKILL_VERSION;
+        let games_skill_stale = self.pet.skills.use_attachment(PetSkill::Games)
+            && soul.games_skill < crate::pet_games::SKILL_VERSION;
         let mut games_skill = None;
         if games_skill_stale && let Some(path) = Self::pet_games_skill_file() {
             files.push(path);
-            games_skill = Some(crate::pet_games::skill_brief(&self.pet_slug(), is_english()));
+            games_skill = Some(crate::pet_games::skill_brief(&slug, is_english(), true));
         }
         let diary = {
             use chrono::Timelike;
@@ -610,7 +672,7 @@ impl Desktop {
         let dropped = std::mem::take(&mut brain.dropped);
         brain.urgent = false;
         let persona = std::mem::take(&mut brain.persona_dirty).then_some(()).and(soul.persona.as_ref());
-        let text = pet_mind::report_message(
+        let mut text = pet_mind::report_message(
             &Report {
                 time: now_label(),
                 vitals: &soul.vitals,
@@ -630,6 +692,10 @@ impl Desktop {
             },
             lang(),
         );
+        if prefs.evolve {
+            text.push_str("\n");
+            text.push_str(&pet_mind::look_brief(&slug, &look, lang()));
+        }
         {
             let soul = self.pet_soul();
             soul.contract = pet_mind::CONTRACT_VERSION;
@@ -643,8 +709,10 @@ impl Desktop {
             }
         }
         files.extend(glances.into_iter().map(|(path, _)| path));
-        if skill_stale && !files.is_empty() {
+        if installs_evolution {
             self.pet_soul().skill_version = SKILL_VERSION;
+        }
+        if installs_evolution || games_skill.is_some() {
             self.persist(cx);
         }
         self.pet_brain_send(key, text, files, cx);
@@ -960,10 +1028,17 @@ impl Desktop {
         brain.glancing = true;
         brain.glanced_focus = Some(describe.clone());
         let caption = format!("{} · {describe}", now_label());
+        let epoch = self.pet.connection_epoch;
         let task = cx.background_executor().spawn(async move { pet_senses::screenshot(GLANCE_SIDE) });
         cx.spawn(async move |view, cx| {
             let shot = task.await;
             let _ = view.update(cx, |this, _| {
+                if this.pet.connection_epoch != epoch {
+                    if let Ok((path, _)) = shot {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return;
+                }
                 let brain = &mut this.pet.brain;
                 brain.glancing = false;
                 brain.last_glance = Some(Instant::now());
@@ -1026,7 +1101,7 @@ impl Desktop {
     /// Moves already downloaded on this device load from disk at start.
     fn pet_load_cached_moves(&mut self) {
         let slug = self.pet_slug();
-        let Some(dir) = moves_dir(&slug) else { return };
+        let Some(dir) = self.pet_cache_dir("pet-moves").map(|dir| dir.join(&slug)) else { return };
         let learned = self.settings.display.pet.souls.get(&slug).map(|soul| soul.learned.clone()).unwrap_or_default();
         for action in learned {
             let look = self.pet_move_look(&action);
@@ -1099,6 +1174,8 @@ impl Desktop {
         let current = move_key(&look, &action.name);
         self.pet.brain.fetching.insert(key.clone());
         let path = action.image.clone();
+        let epoch = self.pet.connection_epoch;
+        let dir = self.pet_cache_dir("pet-moves").map(|dir| dir.join(&slug));
         // No session: with one, the gateway resolves the path inside that
         // session's workspace sandbox, where the pet's folder isn't.
         // A stalled download must not hold its slot (and every one queued
@@ -1111,6 +1188,9 @@ impl Desktop {
         cx.spawn(async move |view, cx| {
             let result = job.await;
             let _ = view.update(cx, |this, cx| {
+                if this.pet.connection_epoch != epoch {
+                    return;
+                }
                 this.pet.brain.fetching.remove(&key);
                 let bytes = match result {
                     Ok(Ok(url)) => crate::pet::data_uri_bytes(&url).ok_or_else(|| "bad data URL".to_owned()),
@@ -1123,7 +1203,7 @@ impl Desktop {
                     // shoves the page around.
                     Err(_) => return,
                 };
-                if let Some(dir) = moves_dir(&slug) {
+                if let Some(dir) = dir {
                     let _ = std::fs::create_dir_all(&dir);
                     // Older drawings of this move go (and pre-versioning copies).
                     let legacy = format!("{}.png", stem.trim_end_matches('@'));
@@ -1216,52 +1296,64 @@ impl Desktop {
     /// Desktop play used a pose she doesn't have yet: learn it soon (once).
     pub(super) fn pet_want_pose(&mut self, name: &str) {
         let prefs = &self.settings.display.pet.brain;
-        if !prefs.enabled || !prefs.evolve || crate::pet_life::pose(name).is_none() {
+        if !prefs.enabled || !prefs.evolve || !self.pet_share_ready() || crate::pet_life::pose(name).is_none() {
             return;
         }
-        let known = self
-            .settings
-            .display
-            .pet
-            .souls
-            .get(&self.pet_slug())
-            .is_some_and(|soul| soul.learned.iter().any(|action| action.name == name));
         let look = self.pet_look();
-        let queued = self.pet.brain.poses.iter().any(|wanted| matches!(wanted, Wanted::Pose(pose) if pose == name));
-        if known || queued || !self.pet_teach_free(&look, name) {
+        let queued = self.pet.brain.poses.iter().any(|wanted| wanted.target() == (look.as_str(), name));
+        if self.pet_knows_move(name) || queued || !self.pet_teach_free(&look, name) {
             return;
         }
-        self.pet.brain.poses.push_back(Wanted::Pose(name.to_owned()));
+        self.pet.brain.poses.push_back(Wanted::Pose { name: name.to_owned(), look, manual: false });
     }
 
     /// A move drawn before it carried its guide line (sitting, pushing,
     /// peeking, climbing, hanging) can't line up with a window edge: learn it once more.
     pub(super) fn pet_want_reseat(&mut self, name: &str) {
         let Some(since) = guide_since(name) else { return };
-        let prefs = &self.settings.display.pet.brain;
-        if !prefs.enabled || !prefs.evolve {
-            return;
-        }
         let look = self.pet_look();
-        let learned = self.settings.display.pet.souls.get(&self.pet_slug()).map(|soul| soul.learned.clone()).unwrap_or_default();
-        let stale = learned
-            .iter()
-            .any(|action| action.name == name && action.learned_at < since && self.pet_move_look(action) == look);
-        let queued = self.pet.brain.poses.iter().any(|wanted| matches!(wanted, Wanted::Pose(pose) if pose == name));
-        if stale && !queued && self.pet_teach_free(&look, name) {
-            self.pet.brain.poses.push_back(Wanted::Pose(name.to_owned()));
+        let Some(soul) = self.settings.display.pet.souls.get(&self.pet_slug()) else { return };
+        let stale = soul.learned.iter()
+            .find(|action| action.name == name && action.learned_at < since && self.pet_move_look(action) == look)
+            .cloned();
+        if let Some(action) = stale {
+            self.pet_want_redraw(action, &look);
+        }
+    }
+
+    fn pet_knows_move(&self, name: &str) -> bool {
+        self.settings.display.pet.souls.get(&self.pet_slug())
+            .is_some_and(|soul| soul.learned.iter().any(|action| action.name == name))
+    }
+
+    fn pet_wanted_move_needed(&self, wanted: &Wanted) -> bool {
+        let (look, name) = wanted.target();
+        match wanted {
+            Wanted::Pose { manual, .. } => self.pet_look() == look && (*manual || !self.pet_knows_move(name)),
+            Wanted::Redraw { manual, .. } => {
+                self.settings.display.pet.souls.get(&self.pet_slug()).is_some_and(|soul| {
+                    (look == self.pet_slug() || soul.outfits.iter().any(|outfit| outfit.slug == look))
+                        && (*manual || !soul.learned.iter().any(|action| {
+                            action.name == name && self.pet_move_look(action) == look
+                                && guide_since(name).is_none_or(|since| action.learned_at >= since)
+                        }))
+                })
+            }
         }
     }
 
     /// Teach the next wanted pose when the brain is idle. Redraws for one
     /// look go together in a single message: she draws them all in one turn.
     fn pet_teach_wanted(&mut self, cx: &mut Context<Self>) {
-        let Some(wanted) = self.pet.brain.poses.front().cloned() else { return };
-        if self.pet_brain_idle().is_none() {
+        if self.pet.brain.poses.is_empty() || self.pet_brain_idle().is_none() || !self.pet_share_for_teaching(cx) {
             return;
         }
+        let mut poses = std::mem::take(&mut self.pet.brain.poses);
+        poses.retain(|wanted| self.pet_wanted_move_needed(wanted));
+        self.pet.brain.poses = poses;
+        let Some(wanted) = self.pet.brain.poses.front().cloned() else { return };
         match wanted {
-            Wanted::Pose(name) => {
+            Wanted::Pose { name, .. } => {
                 if self.pet_brain_teach(&name, cx) {
                     self.pet.brain.poses.pop_front();
                 }
@@ -1273,7 +1365,7 @@ impl Desktop {
                     .poses
                     .iter()
                     .filter_map(|wanted| match wanted {
-                        Wanted::Redraw { action, look: wanted } if *wanted == look => Some(action.clone()),
+                        Wanted::Redraw { action, look: wanted, .. } if *wanted == look => Some(action.clone()),
                         _ => None,
                     })
                     .take(REDRAW_BATCH)
@@ -1283,7 +1375,7 @@ impl Desktop {
                     self.pet
                         .brain
                         .poses
-                        .retain(|wanted| !matches!(wanted, Wanted::Redraw { action, look: wanted } if *wanted == look && sent.contains(&action.name.as_str())));
+                        .retain(|wanted| !matches!(wanted, Wanted::Redraw { action, look: wanted, .. } if *wanted == look && sent.contains(&action.name.as_str())));
                 }
             }
         }
@@ -1292,16 +1384,16 @@ impl Desktop {
     /// A move she knows isn't drawn for this look yet: redraw it (once).
     pub(super) fn pet_want_redraw(&mut self, action: LearnedAction, look: &str) {
         let prefs = &self.settings.display.pet.brain;
-        if !prefs.enabled || !prefs.evolve {
+        if !prefs.enabled || !prefs.evolve || !self.pet_share_ready() {
             return;
         }
         let queued = self.pet.brain.poses.iter().any(|wanted| {
-            matches!(wanted, Wanted::Redraw { action: queued, look: wanted } if queued.name == action.name && wanted == look)
+            matches!(wanted, Wanted::Redraw { .. }) && wanted.target() == (look, action.name.as_str())
         });
         if queued || !self.pet_teach_free(look, &action.name) {
             return;
         }
-        self.pet.brain.poses.push_back(Wanted::Redraw { action, look: look.to_owned() });
+        self.pet.brain.poses.push_back(Wanted::Redraw { action, look: look.to_owned(), manual: false });
     }
 
     /// Every look of this pet should know every move she knows, drawn with
@@ -1356,7 +1448,8 @@ impl Desktop {
         let label = template.label.clone();
         let started = self.pet_brain_redraw(std::slice::from_ref(&template), &look, cx);
         if !started {
-            self.pet.brain.poses.push_front(Wanted::Redraw { action: template, look });
+            self.pet.brain.poses.retain(|wanted| wanted.target() != (look.as_str(), name));
+            self.pet.brain.poses.push_front(Wanted::Redraw { action: template, look, manual: true });
         }
         self.pet_say(
             if is_english() { format!("OK, I'll redraw “{label}”~") } else { format!("好，我重画「{label}」～") },
@@ -1419,10 +1512,7 @@ impl Desktop {
         brain.teaching.iter().any(|(_, teaching, _)| teaching == name)
             || self.pet_teach_waiting(&look, name)
             || brain.fetching.iter().any(|key| key.starts_with(&format!("{}@", move_key(&look, name))))
-            || brain.poses.iter().any(|wanted| match wanted {
-                Wanted::Pose(pose) => pose == name,
-                Wanted::Redraw { action, look: wanted_look } => action.name == name && *wanted_look == look,
-            })
+            || brain.poses.iter().any(|wanted| wanted.target() == (look.as_str(), name))
     }
 }
 
@@ -1431,15 +1521,18 @@ impl Desktop {
     /// queued right after what it is doing.
     pub(super) fn pet_teach_now_or_later(&mut self, name: &str, cx: &mut Context<Self>) {
         // Asked by hand: start over, whatever happened before.
-        let key = move_key(&self.pet_look(), name);
+        if !self.pet_share_ready() {
+            return;
+        }
+        let look = self.pet_look();
+        let key = move_key(&look, name);
         self.pet_soul().teach_log.remove(&key);
         if self.pet_brain_teach(name, cx) {
             return;
         }
         let brain = &mut self.pet.brain;
-        if !brain.poses.iter().any(|wanted| matches!(wanted, Wanted::Pose(pose) if pose == name)) {
-            brain.poses.push_front(Wanted::Pose(name.to_owned()));
-        }
+        brain.poses.retain(|wanted| wanted.target() != (look.as_str(), name));
+        brain.poses.push_front(Wanted::Pose { name: name.to_owned(), look, manual: true });
         let line = if is_english() { "Queued — I'll learn it right after this~" } else { "排上队啦，忙完这个就学～" };
         self.pet_say(line.to_owned(), None, BubbleKind::Info);
     }

@@ -69,7 +69,7 @@ impl fmt::Display for HttpFailure {
 
 impl std::error::Error for HttpFailure {}
 
-pub(crate) fn missing_history_endpoint(error: &anyhow::Error) -> bool {
+pub(crate) fn missing_api_endpoint(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<HttpFailure>()
         .is_some_and(HttpFailure::missing_endpoint)
