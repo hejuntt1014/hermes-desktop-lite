@@ -5,6 +5,8 @@
 //! (optionally) pushes a small window, and walks over to say hi to a resting
 //! cursor. Physics and geometry are in `pet_world`; Win32 in `pet_windows`.
 
+#[path = "pet_desktop/performance.rs"]
+mod performance;
 use crate::i18n::text as tr;
 
 use std::{
@@ -78,6 +80,11 @@ pub(super) enum Play {
     Music,
     Quiet,
     System,
+}
+
+enum AfterLanding {
+    Desktop(Play),
+    Action { name: String, look: String, member: Option<String> },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -172,6 +179,7 @@ pub(super) struct World {
     /// Last seen frame of the window being stood on.
     anchor: Option<Rect>,
     ledges: Vec<Ledge>,
+    buddy_ledges: Vec<Ledge>,
     wins: Vec<Win>,
     /// (work area, whole monitor) per display.
     screens: Vec<(Rect, Rect)>,
@@ -179,6 +187,9 @@ pub(super) struct World {
     last: Option<Instant>,
     rest_until: Option<Instant>,
     walk: Option<Walk>,
+    performance: Option<performance::Performance>,
+    learning: Option<(performance::Drawing, performance::Performance)>,
+    cursor_rest_fired: bool,
     rng: Rng,
     facing_left: bool,
     /// Cursor samples while held, for the throw: (seconds, x, y).
@@ -193,7 +204,7 @@ pub(super) struct World {
     /// What to do once she lands on this window (a game that starts on top).
     on_land: Option<(isize, Next)>,
     /// A game the owner asked for while she was in the air.
-    queued_play: Option<Play>,
+    queued_play: Option<AfterLanding>,
     pub hidden: bool,
     /// Hide for a moment (previewing "hide in full screen").
     pub hide_until: Option<Instant>,
@@ -253,22 +264,69 @@ impl Desktop {
     }
 
     fn pet_world_scan(&mut self, metrics: Metrics, now: Instant) {
-        let world = &mut self.pet.world;
-        if world.scanned.is_some_and(|at| now.duration_since(at) < SCAN_EVERY) {
+        if self.pet.world.scanned.is_some_and(|at| now.duration_since(at) < SCAN_EVERY) {
             return;
         }
+        let main_width = metrics.half * 2.6;
+        let buddy_width = self.pet_buddy_frame().map(|f| f.half_width * f.size * metrics.scale * 2.6);
+        let wins=pet_windows::windows(self.pet_window_handles());
+        let world = &mut self.pet.world;
         world.scanned = Some(now);
         world.screens = pet_windows::screens();
-        world.wins = pet_windows::windows(self.pet.view.overlay.as_ref().and_then(|overlay| overlay.hwnd).unwrap_or(0));
+        world.wins = wins;
         let works: Vec<Rect> = world.screens.iter().map(|(work, _)| *work).collect();
         let monitors: Vec<Rect> = world.screens.iter().map(|(_, monitor)| *monitor).collect();
         let mut ledges = pet_world::floors(&works);
         // Window tops to stand on (and to peek from).
         if self.settings.display.pet.play.windows || self.settings.display.pet.play.peek {
             let rects: Vec<(isize, Rect)> = world.wins.iter().map(|win| (win.id, win.rect)).collect();
-            ledges.extend(pet_world::window_ledges(&rects, &monitors, metrics.half * 2.6));
+            ledges.extend(pet_world::window_ledges(&rects, &monitors, buddy_width.unwrap_or(main_width).min(main_width)));
+        }
+        world.buddy_ledges.clear();
+        if let Some(width) = buddy_width {
+            world.buddy_ledges.extend(ledges.iter().copied().filter(|l| matches!(l.ground, Ground::Floor(_)) || l.right - l.left >= width));
+            ledges.retain(|l| matches!(l.ground, Ground::Floor(_)) || l.right - l.left >= main_width);
         }
         world.ledges = ledges;
+    }
+
+    /// Check the visible seam alongside her sprite. Include the distance of
+    /// the next nudge so she stops before the contact slides behind a window.
+    fn pet_push_edge_visible(&self, id: isize, rect: Rect, dir: f32, feet: f32, dx: f32, metrics: Metrics) -> bool {
+        let edge = if dir > 0. { rect.left } else { rect.right };
+        let body = metrics.h - metrics.gap;
+        let palms = feet - body * 0.525;
+        if palms < rect.top || palms >= rect.bottom { return false; }
+        let band = Rect {
+            left: edge + dx.min(0.) - 1.,
+            right: edge + dx.max(0.) + 1.,
+            top: (feet - body).max(rect.top),
+            bottom: feet.min(rect.bottom),
+        };
+        self.pet.world.screens.iter().any(|(work, _)| {
+            band.left >= work.left && band.right <= work.right && band.top >= work.top && band.bottom <= work.bottom
+        }) && pet_windows::exposed(id, band, self.pet_window_handles())
+    }
+
+    fn pet_push_stand(&self, rect: Rect, dir: f32, pull: bool, metrics: Metrics) -> f32 {
+        let edge = if dir > 0. { rect.left } else { rect.right };
+        let pose = if pull && self.pet.move_rows.contains_key("pull") { "pull" } else { "push" };
+        self.pet_edge_x(pose, dir < 0., edge, metrics).unwrap_or(edge - dir * metrics.half)
+    }
+
+    fn pet_finish_push(&mut self, now: Instant) {
+        if self.pet.world.ground.is_none() {
+            self.pet_world_fall(None);
+        } else {
+            self.pet.world.mode = Mode::Grounded;
+            self.pet_rest_a_while(now);
+        }
+    }
+
+    pub(super) fn pet_buddy_scene(&self) -> (&[Ledge], Rect, Body, Option<Ground>) {
+        let world = &self.pet.world;
+        let ledges = if world.buddy_ledges.is_empty() { &world.ledges } else { &world.buddy_ledges };
+        (ledges, self.pet_world_bounds(), world.body, world.ground)
     }
 
     fn pet_world_bounds(&self) -> Rect {
@@ -289,7 +347,7 @@ impl Desktop {
     /// The pose for a named move: learned (mirrored when facing left), else
     /// the built-in fallback.
     pub(super) fn pet_pose(&self, name: &str, left: bool, fallback: PetState) -> Pose {
-        let learned = if left {
+        let learned = if !self.pet_pose_available(name) { None } else if left {
             self.pet.move_rows.get(&format!("{name}~")).or_else(|| self.pet.move_rows.get(name))
         } else {
             self.pet.move_rows.get(name)
@@ -313,9 +371,14 @@ impl Desktop {
 
     /// Start of a drag on the desktop: the pet is lifted.
     pub(super) fn pet_world_lift(&mut self) {
+        self.pet.care.queued_emote = None;
         self.pet_want_pose("held");
         let world = &mut self.pet.world;
         world.mode = Mode::Held;
+        world.performance = None;
+        world.queued_play = None;
+        world.on_land = None;
+        world.showing_until = None;
         world.walk = None;
         world.samples.clear();
         world.clip = None;
@@ -374,7 +437,13 @@ impl Desktop {
         self.pet_world_cursor(metrics, now);
         self.pet.world.moving = false;
         if self.pet_world_quiet(metrics, cx) {
+            self.pet.world.performance = None;
             return None;
+        }
+        if self.pet.world.performance.as_ref().is_some_and(|run| run.needs_companion)
+            && !self.pet_companion_present() {
+            self.pet_stop_routine();
+            self.pet_world_interrupt(cx);
         }
         let gravity = pet_world::GRAVITY * metrics.scale;
         if self.pet.world.mode != Mode::Grounded {
@@ -731,30 +800,26 @@ impl Desktop {
                 return Some(pose);
             }
             Mode::Pushing { target, until, dir, pull, carried } => {
-                // Pulled all the way back on screen: done.
-                let home = pull
-                    && pet_windows::window(target).is_some_and(|rect| {
-                        let bounds = self.pet_world_bounds();
-                        rect.left >= bounds.left && rect.right <= bounds.right
-                    });
-                if now >= until || home || pet_windows::window(target).is_none() {
-                    if self.pet.world.ground.is_none() {
-                        // Pushed from up a slope: nothing under her now.
-                        self.pet_world_fall(None);
-                    } else {
-                        self.pet.world.mode = Mode::Grounded;
-                        self.pet_rest_a_while(now);
-                    }
-                    return None;
-                }
                 let step = if pull { -dir } else { dir } * PUSH_SPEED * metrics.scale * dt;
                 let total = carried + step;
                 let whole = total.trunc();
-                if whole != 0. {
-                    pet_windows::nudge_window(target, whole, 0.);
+                let contact = pet_windows::window(target).and_then(|rect| {
+                    let bounds = self.pet_world_bounds();
+                    let home = pull && rect.left >= bounds.left && rect.right <= bounds.right;
+                    let x = self.pet_push_stand(rect, dir, pull, metrics);
+                    (!home && now < until && (self.pet.world.body.x - x).abs() <= 2. * metrics.scale
+                        && self.pet_push_edge_visible(target, rect, dir, self.pet.world.body.y, whole, metrics)).then_some(x)
+                });
+                let Some(x) = contact else {
+                    self.pet_finish_push(now);
+                    return None;
+                };
+                if whole != 0. && !pet_windows::nudge_window(target, whole, 0.) {
+                    self.pet_finish_push(now);
+                    return None;
                 }
                 self.pet.world.mode = Mode::Pushing { target, until, dir, pull, carried: total - whole };
-                let (x, y) = (self.pet.world.body.x + step, self.pet.world.body.y);
+                let (x, y) = (x + whole, self.pet.world.body.y);
                 self.pet_place_feet(x, y, metrics, cx);
                 self.pet.world.moving = true;
                 // Pulling has its own move once she has learned it.
@@ -768,16 +833,16 @@ impl Desktop {
                 return Some(pose);
             }
             Mode::Ramp { from, to, started, secs, target, dir, pull } => {
+                if !pet_windows::window(target).is_some_and(|rect| self.pet_push_edge_visible(target, rect, dir, to.1, 0., metrics)) {
+                    self.pet_world_fall(None);
+                    return None;
+                }
                 let t = (now.duration_since(started).as_secs_f32() / secs).min(1.);
                 let (x, y) = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
                 self.pet_place_feet(x, y, metrics, cx);
                 self.pet.world.moving = true;
-                if t >= 1. || pet_windows::window(target).is_none() {
-                    if pet_windows::window(target).is_some() {
-                        self.pet_world_arrive(Next::Push { target, dir, pull }, metrics, now);
-                    } else {
-                        self.pet_world_fall(None);
-                    }
+                if t >= 1. {
+                    self.pet_world_arrive(Next::Push { target, dir, pull }, metrics, now);
                     return None;
                 }
                 return Some(self.pet_run_pose(to.0 < from.0));
@@ -794,10 +859,14 @@ impl Desktop {
     fn pet_world_grounded(&mut self, state: PetState, metrics: Metrics, dt: f32, now: Instant, cx: &mut Context<Self>) -> (Option<Pose>, bool) {
         // Grounded: ride along with the window underfoot.
         if !self.pet_world_follow_ground(metrics, cx) {
+            self.pet.world.performance = None;
             return (None, false);
         }
         if self.pet.world.dizzy_until.is_some_and(|until| now < until) {
             return (Some(self.pet_pose("dizzy", false, PetState::Failed)), false);
+        }
+        if let Some(performance) = self.pet.world.performance.take() {
+            return (self.pet_performance_tick(performance, Some(metrics), dt, now, cx), false);
         }
         let showing = self.pet.world.showing_until.is_some_and(|until| now < until);
         match self.pet.world.walk {
@@ -953,7 +1022,14 @@ impl Desktop {
         // A game asked for mid-air starts now that she stands.
         if let Some(kind) = self.pet.world.queued_play.take() {
             self.pet.world.dizzy_until = None;
-            self.pet_preview_play(kind, cx);
+            match kind {
+                AfterLanding::Desktop(play) => self.pet_preview_play(play, cx),
+                AfterLanding::Action { name, look, member } if look == self.pet_look() => {
+                    self.pet_stop_routine();
+                    if let Some(id)=member { self.with_member(&id, |this|this.pet_request_manual_action(&name)); } else { self.pet_request_manual_action(&name); }
+                }
+                AfterLanding::Action { .. } => {}
+            }
         }
         let _ = metrics;
     }
@@ -1042,12 +1118,23 @@ impl Desktop {
 
     fn pet_world_walk(&mut self, walk: Walk, metrics: Metrics, dt: f32, now: Instant, cx: &mut Context<Self>) -> Option<Pose> {
         let (x, y) = (self.pet.world.body.x, self.pet.world.body.y);
+        let contact = match walk.then {
+            Next::Push { target, dir, .. } => Some((target, dir, y)),
+            Next::RampPush { target, dir, y, .. } => Some((target, dir, y)),
+            _ => None,
+        };
+        if let Some((target, dir, feet)) = contact
+            && !pet_windows::window(target).is_some_and(|rect| self.pet_push_edge_visible(target, rect, dir, feet, 0., metrics))
+        {
+            self.pet.world.walk = None;
+            self.pet_rest_a_while(now);
+            return None;
+        }
         let speed = pet_roam::WALK_SPEED * metrics.scale * if walk.carry { 1.6 } else { 1. };
         let to = match self.pet_walkable(metrics) {
             Some((left, right, _)) => walk.to.clamp(left, right.max(left)),
             None => walk.to,
         };
-        let step = speed * dt;
         let left = to < x;
         self.pet.world.facing_left = left;
         if walk.carry {
@@ -1055,15 +1142,11 @@ impl Desktop {
             pet_windows::set_cursor(x + grip, y - metrics.h * 0.45);
             self.pet.world.cursor_still = Some(now);
         }
-        if (to - x).abs() <= step.max(0.5) {
-            self.pet_place_feet(to, y, metrics, cx);
+        if self.pet_advance(to, speed * dt, metrics, cx) {
             self.pet.world.walk = None;
             self.pet_world_arrive(walk.then, metrics, now);
             return None;
         }
-        let nx = x + step * if left { -1. } else { 1. };
-        self.pet_place_feet(nx, y, metrics, cx);
-        self.pet.world.moving = true;
         Some(self.pet_run_pose(left))
     }
 
@@ -1169,6 +1252,17 @@ impl Desktop {
                 world.mode = Mode::Peeking { target: taskbar, started: now, cycles, edge, left_edge: false, below: true, ground, drop: 0. };
             }
             Next::Push { target, dir, pull } => {
+                let Some(rect) = pet_windows::window(target)
+                    .filter(|rect| self.pet_push_edge_visible(target, *rect, dir, self.pet.world.body.y, 0., metrics))
+                else {
+                    self.pet_finish_push(now);
+                    return;
+                };
+                let stand = self.pet_push_stand(rect, dir, pull, metrics);
+                if (self.pet.world.body.x - stand).abs() > 2. * metrics.scale {
+                    self.pet_finish_push(now);
+                    return;
+                }
                 self.pet_want_pose("push");
                 if pull {
                     self.pet_want_pose("pull");
@@ -1178,11 +1272,7 @@ impl Desktop {
                     self.pet_want_guide(name);
                 }
                 // Hands on the window's edge, where the guide line was drawn.
-                if let Some(rect) = pet_windows::window(target)
-                    && let Some(x) = self.pet_edge_x(name, dir < 0., if dir > 0. { rect.left } else { rect.right }, metrics)
-                {
-                    self.pet.world.body.x = x;
-                }
+                self.pet.world.body.x = stand;
                 let world = &mut self.pet.world;
                 let until = now + Duration::from_millis(if pull { 4000 } else { 1300 });
                 world.mode = Mode::Pushing { target, until, dir, pull, carried: 0. };
@@ -1363,16 +1453,20 @@ impl Desktop {
                 if force.is_none() && rise > 520. * s {
                     continue;
                 }
-                for (edge, dir) in [(win.rect.left, 1.), (win.rect.right, -1.)] {
+                for dir in [1., -1.] {
                     // Its far side already off screen: pushing would lose it,
                     // so she pulls it back instead (and likes doing that more).
                     let far = if dir > 0. { win.rect.right > bounds.right } else { win.rect.left < bounds.left };
                     let weight = if far { 9. } else { 4. };
-                    let stand = edge - dir * metrics.half;
+                    let stand = self.pet_push_stand(win.rect, dir, far, metrics);
                     if stand - metrics.half < bounds.left || stand + metrics.half > bounds.right || (stand - x).abs() > reach(900.) {
                         continue;
                     }
-                    if rise < 12. * s {
+                    let at_ground = rise < 12. * s;
+                    if !self.pet_push_edge_visible(win.id, win.rect, dir, if at_ground { y } else { feet }, 0., metrics) {
+                        continue;
+                    }
+                    if at_ground {
                         if stand >= left && stand <= right {
                             options.push((stand, Next::Push { target: win.id, dir, pull: far }, weight));
                         }
@@ -1441,6 +1535,7 @@ impl Desktop {
     }
 
     pub(super) fn pet_preview_play(&mut self, kind: Play, cx: &mut Context<Self>) {
+        self.pet.world.performance = None;
         let now = Instant::now();
         let say = |this: &mut Self, zh: &str, en: &str| {
             this.pet_say(if is_english() { en } else { zh }.to_owned(), None, BubbleKind::Info);
@@ -1474,7 +1569,7 @@ impl Desktop {
             }
             _ if !self.pet_world_interrupt(cx) => {
                 // In the air: play it the moment she lands.
-                self.pet.world.queued_play = Some(kind);
+                self.pet.world.queued_play = Some(AfterLanding::Desktop(kind));
                 say(self, "落地就来～", "Right after I land~");
             }
             _ => {
@@ -1493,7 +1588,7 @@ impl Desktop {
                         Play::Climb => ("这里没有能爬的墙", "No wall to climb here"),
                         Play::Peek => ("身边没有能躲的窗口", "No window beside me to hide behind"),
                         Play::Taskbar => ("我得站在任务栏上才能躲下去", "I need to be on the taskbar to hide behind it"),
-                        Play::Push => ("身边没有能推的窗口（最大化的窗口推不动）", "No window beside me to push (maximised ones won't budge)"),
+                        Play::Push => ("附近没有露出可推边缘的窗口", "No movable window with an exposed edge nearby"),
                         _ => ("现在做不了", "Can't right now"),
                     };
                     say(self, zh, en);
@@ -1522,9 +1617,17 @@ impl Desktop {
         let world = &mut self.pet.world;
         let moved = world.cursor.is_none_or(|(x, y)| (x - cursor.0).abs() + (y - cursor.1).abs() > 3.);
         if moved {
+            world.cursor_rest_fired = false;
             world.cursor = Some(cursor);
             world.cursor_still = Some(now);
         }
+        if !world.cursor_rest_fired && world.mode == Mode::Grounded && world.walk.is_none() && world.performance.is_none()
+            && world.cursor_still.is_some_and(|at| now.duration_since(at) >= CURSOR_REST)
+        {
+            world.cursor_rest_fired = true;
+            self.pet_habit(crate::pet_rules::On::CursorRest);
+        }
+        let world = &mut self.pet.world;
         let center = (world.body.x, world.body.y - metrics.h * 0.4);
         let near = ((cursor.0 - center.0).powi(2) + (cursor.1 - center.1).powi(2)).sqrt() < 220. * metrics.scale;
         if near && !world.cursor_near {
@@ -1567,6 +1670,7 @@ impl Desktop {
     /// Forget the desktop world (placement changed, overlay closed).
     pub(super) fn pet_world_reset(&mut self) {
         self.pet_unclip();
+        self.pet.view.pair_shift = [0.; 2];
         self.pet.world = World::default();
     }
 }
@@ -1576,6 +1680,13 @@ impl Desktop {
     /// Off the ground (falling, climbing, hanging, peeking…): moves wait.
     pub(super) fn pet_world_airborne(&self) -> bool {
         self.pet_world_active() && !matches!(self.pet.world.mode, Mode::Grounded | Mode::Settle)
+    }
+
+    pub(super) fn pet_defer_until_landing(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        if !self.pet_world_airborne() || self.pet_world_interrupt(cx) { return false; }
+        self.pet.world.performance = None;
+        self.pet.world.queued_play = Some(AfterLanding::Action { name: name.to_owned(), look: self.pet_look(), member:self.pet_action_needs_companion(name).then(||self.pet.cast.current.clone()) });
+        true
     }
 
     /// Stop a game in progress for one the owner asked for: come out from

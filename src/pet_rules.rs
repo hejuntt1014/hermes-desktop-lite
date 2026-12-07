@@ -12,6 +12,7 @@ use serde_json::Value;
 pub enum On {
     /// Now and then: on average once every `every` minutes.
     Random,
+    CursorRest,
     /// Lite opened (or the pet came back on screen).
     Start,
     /// The owner returned after at least `min` minutes away.
@@ -56,7 +57,8 @@ pub enum On {
 
 /// (wire name, kind, zh, en): the names the brain writes, and how a person
 /// reads them.
-const KINDS: [(&str, On, &str, &str); 25] = [
+const KINDS: [(&str, On, &str, &str); 26] = [
+    ("cursor_rest", On::CursorRest, "鼠标停稳时", "when the cursor rests"),
     ("random", On::Random, "随机", "now and then"),
     ("start", On::Start, "Lite 打开时", "when Lite opens"),
     ("back", On::Back, "主人回来时", "when the owner comes back"),
@@ -158,7 +160,7 @@ impl MoveRule {
         let ascii = |text: String| -> String {
             text.to_lowercase()
                 .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == ':')
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == ':' || *c == '.')
                 .take(40)
                 .collect()
         };

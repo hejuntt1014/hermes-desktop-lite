@@ -1,0 +1,101 @@
+{
+  "shoulder_visit": {
+    "label": "爬上肩膀",
+    "needs_companion": true,
+    "steps": [
+      {
+        "physics": {
+          "beats": [
+            {
+              "actor": "companion",
+              "ms": 480,
+              "motion": {
+                "op": "touch",
+                "at": "hand",
+                "contact": [
+                  0.25,
+                  0.04
+                ]
+              },
+              "arc": 0.4,
+              "owner_pose": "offer_paw",
+              "owner_frame": 2,
+              "companion_pose": "move"
+            },
+            {
+              "actor": "companion",
+              "ms": 480,
+              "motion": {
+                "op": "touch",
+                "at": "elbow",
+                "contact": [
+                  0.4,
+                  0.04
+                ]
+              }
+            },
+            {
+              "actor": "companion",
+              "ms": 540,
+              "motion": {
+                "op": "attach",
+                "at": "shoulder",
+                "contact": [
+                  0.34,
+                  0.0
+                ]
+              }
+            },
+            {
+              "actor": "owner",
+              "ms": 650,
+              "motion": {
+                "op": "hold"
+              },
+              "companion_pose": "idle"
+            },
+            {
+              "actor": "owner",
+              "ms": 1150,
+              "motion": {
+                "op": "place",
+                "offset": [
+                  0.36,
+                  0
+                ]
+              },
+              "owner_pose": "run"
+            },
+            {
+              "actor": "owner",
+              "ms": 1250,
+              "motion": {
+                "op": "hold"
+              },
+              "owner_pose": "idle"
+            },
+            {
+              "actor": "owner",
+              "ms": 1000,
+              "motion": {
+                "op": "release"
+              },
+              "owner_pose": "run"
+            },
+            {
+              "actor": "companion",
+              "ms": 650,
+              "motion": {
+                "op": "release"
+              },
+              "arc": 0.36,
+              "owner_pose": "offer_paw",
+              "owner_frame": 2,
+              "companion_pose": "move"
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

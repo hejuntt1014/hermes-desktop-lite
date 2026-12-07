@@ -89,15 +89,20 @@ impl Desktop {
             let pick = (self.pet.habits.rng.next() * candidates.len() as f64) as usize;
             let rule = candidates.swap_remove(pick.min(candidates.len() - 1));
             // A roll that misses still counts: the rule sits out its cooldown.
-            self.pet.habits.fired.insert(rule.id.clone(), now);
             if self.pet.habits.rng.next() as f32 > rule.chance() {
+                self.pet.habits.fired.insert(rule.id, now);
                 continue;
             }
             if self.pet_habit_play(&rule.play) {
+                if matches!(on, On::Idle | On::Busy) { self.pet.habits.stretch.insert(rule.id.clone()); }
                 self.pet.habits.last = Some(now);
                 if !rule.say.is_empty() && self.pet.bubble.is_none() {
                     self.pet_say(rule.say.clone(), None, BubbleKind::Info);
+                    // So her next reply doesn't say the same thing again.
+                    let (id, say) = (&rule.id, &rule.say);
+                    self.pet_brain_aside(crate::i18n::format_text!("你的习惯 {id} 刚说了：「{say}」", "Your habit {id} just said: “{say}”"));
                 }
+                self.pet.habits.fired.insert(rule.id, now);
                 return true;
             }
         }
@@ -105,7 +110,8 @@ impl Desktop {
     }
 
     fn pet_habit_playable(&self, name: &str) -> bool {
-        world_play(name).is_some() || EMOTES.contains(&name) || self.pet.move_rows.contains_key(name)
+        if !self.pet_action_available(name) || self.pet_behavior(name).is_some() && !self.pet_free_for_habit() { return false; }
+        name.strip_prefix("game:").is_some_and(|id| self.pet_game(id).is_some()) || self.pet_behavior(name).is_some() || world_play(name).is_some() || EMOTES.contains(&name) || self.pet.move_rows.contains_key(name)
     }
 
     fn pet_habit_play(&mut self, name: &str) -> bool {
@@ -116,21 +122,27 @@ impl Desktop {
             self.pet_game_invite(crate::pet_games::Invite { game: game.to_owned(), say: None }, false);
             return true;
         }
-        // A game move (peek, push, climb, sit…) is the whole game or nothing:
-        // its strip alone, played on the spot, would make no sense.
-        if let Some(play) = world_play(name) {
-            return self.pet_world_try(play);
+        if self.pet_action_needs_companion(name) {
+            let visible=self.visible_members();
+            if visible.is_empty() {return false;}
+            let index=visible.iter().position(|id|id==&self.pet.cast.last_partner).map_or(0,|i|(i+1)%visible.len());
+            let id=&visible[index];
+            if self.with_member(id,|this|this.pet_request_action(name))==Some(true) {
+                self.pet.cast.last_partner=id.clone();return true;
+            }
+            return false;
         }
-        self.pet_play_emote(name);
-        true
+        self.pet_request_action(name)
     }
 
     /// Settings → a habit's "try": the same thing the habit does, with the
     /// games' own feedback when one can't start.
     pub(super) fn pet_habit_try(&mut self, name: &str, label: &str, cx: &mut gpui::Context<Self>) {
-        match world_play(name) {
-            Some(play) => self.pet_preview_play(play, cx),
-            None => self.pet_perform(name, label, cx),
+        if name.starts_with("game:") {
+            self.pet_habit_play(name);
+            self.pet_repaint(cx);
+        } else {
+            self.pet_perform(name, label, cx);
         }
     }
 
@@ -150,7 +162,8 @@ impl Desktop {
         }
         let rules = self.pet_rules();
         let now = Instant::now();
-        if !std::mem::replace(&mut self.pet.habits.started, true) {
+        if !self.pet.habits.started && self.pet_share_ready() && self.pet_free_for_habit() {
+            self.pet.habits.started = true;
             self.pet_habit(On::Start);
         }
         self.pet_habits_presence(&rules, now);
@@ -185,9 +198,7 @@ impl Desktop {
                 .filter(|rule| rule.kind() == Some(On::Idle) && u64::from(rule.minutes(10)) <= away && !habits.stretch.contains(&rule.id))
                 .map(|rule| rule.id.clone())
                 .collect();
-            if !due.is_empty() && self.pet_habit_if(On::Idle, |rule| due.contains(&rule.id)) {
-                self.pet.habits.stretch.extend(due);
-            }
+            if !due.is_empty() { self.pet_habit_if(On::Idle, |rule| due.contains(&rule.id)); }
             return;
         }
         habits.working_since.get_or_insert(now);
@@ -204,10 +215,7 @@ impl Desktop {
             .filter(|rule| rule.kind() == Some(On::Busy) && u64::from(rule.minutes(60)) <= worked && !stretch.contains(&rule.id))
             .map(|rule| rule.id.clone())
             .collect();
-        if !due.is_empty() && self.pet_habit_if(On::Busy, |rule| due.contains(&rule.id)) {
-            // Once per stretch: the next one starts after a real break.
-            self.pet.habits.stretch.extend(due);
-        }
+        if !due.is_empty() { self.pet_habit_if(On::Busy, |rule| due.contains(&rule.id)); }
     }
 
     fn pet_habits_app(&mut self) {
@@ -236,7 +244,7 @@ impl Desktop {
 }
 
 /// Moves that are desktop games rather than a strip played in place.
-fn world_play(name: &str) -> Option<Play> {
+pub(super) fn world_play(name: &str) -> Option<Play> {
     Some(match name {
         "climb" | "hang" => Play::Climb,
         "peek" => Play::Peek,

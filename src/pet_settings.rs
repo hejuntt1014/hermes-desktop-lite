@@ -3,6 +3,9 @@
 //! pet), then three tabs keep the rest short: how it behaves on screen,
 //! what its brain may do, and which pet to keep.
 
+#[path = "pet_settings/household.rs"]
+mod household;
+
 use crate::i18n::text as tr;
 
 use gpui::{AnimationExt as _, AnyElement, Context, Div, IntoElement, SharedString, Stateful, div, prelude::*, px};
@@ -166,7 +169,7 @@ impl Desktop {
         });
     }
 
-    pub(super) fn pet_preferences(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn pet_preferences(&self, window: &mut gpui::Window, cx: &mut Context<Self>) -> Div {
         let mut page = div().flex().flex_col().pb_4().child(self.pet_hero(cx));
         page = page.children(self.pet_adopt_offer(cx));
         if let Some(error) = &self.pet.error {
@@ -226,7 +229,7 @@ impl Desktop {
             );
         page = page.child(tabs);
         match tab {
-            PetTab::Companion => page.children(self.pet_companion_tab(cx)),
+            PetTab::Companion => page.children(self.pet_companion_tab(window, cx)),
             PetTab::Brain => page.children(self.pet_brain_tab(cx)),
             PetTab::Pets => page.child(self.pet_gallery_grid(cx)),
         }
@@ -405,7 +408,7 @@ impl Desktop {
     }
 
     /// How the pet lives on screen.
-    fn pet_companion_tab(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn pet_companion_tab(&self, window: &mut gpui::Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let prefs = &self.settings.display.pet;
         let mut cards = Vec::new();
         let mut look = card(tr("显示"), None)
@@ -431,21 +434,37 @@ impl Desktop {
                 true,
             ));
         if let Some(slider) = self.pet_scale_slider() {
+            let scale = self.pet.meta.scale.clamp(crate::pet::MIN_SCALE, crate::pet::MAX_SCALE);
+            if (slider.read(cx).value().end() - scale).abs() > f32::EPSILON {
+                slider.update(cx, |state, cx| state.set_value(scale, window, cx));
+            }
+            let step = |id, symbol: &'static str, delta, limit| {
+                gpui_component::button::Button::new(id)
+                    .ghost()
+                    .small()
+                    .w(px(26.))
+                    .h(px(26.))
+                    .p_0()
+                    .disabled(scale == limit)
+                    .child(symbol)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pet_resize_to(this.pet.meta.scale + delta, cx);
+                    }))
+            };
             look = look.child(row(
                 tr("宠物大小"),
                 Some(tr("也可以按住 Ctrl 在宠物上滚动滚轮调整。")),
                 div()
-                    .w(px(220.))
+                    .w(px(240.))
                     .flex()
                     .items_center()
                     .gap_2()
                     .child(div().flex_1().child(Slider::new(&slider)))
                     .child(
-                        div()
-                            .w(px(38.))
-                            .text_size(px(11.))
-                            .text_color(ink(MUTED))
-                            .child(format!("{:.0}%", self.pet.meta.scale * 100.)),
+                        div().flex().items_center().rounded(px(6.)).border_1().border_color(rgb(CARD_LINE))
+                            .child(step("pet-scale-minus", "−", -0.01, crate::pet::MIN_SCALE))
+                            .child(div().w(px(38.)).text_center().text_size(px(12.)).child(format!("{:.0}%", scale * 100.)))
+                            .child(step("pet-scale-plus", "+", 0.01, crate::pet::MAX_SCALE)),
                     ),
                 true,
             ));
@@ -465,6 +484,7 @@ impl Desktop {
             Some(hd_note),
             Switch::new("pet-hd").small().checked(prefs.hd).on_click(cx.listener(|this, checked: &bool, window, cx| {
                 this.settings.display.pet.hd = *checked;
+                if !*checked { this.pet.hd.cancel(); }
                 this.persist(cx);
                 this.pet_decode(window, cx);
                 cx.notify();
@@ -575,7 +595,7 @@ impl Desktop {
         };
         use super::pet_desktop::Play;
         cards.push(
-            card(tr("桌面玩法"), Some(tr("放到桌面上时生效").into()))
+            card(tr("桌面互动开关"), Some(tr("放到桌面上时生效").into()))
                 .child(
                     div()
                         .py_3()
@@ -649,10 +669,11 @@ impl Desktop {
         let mut seen = std::collections::HashSet::new();
         learned.retain(|action| seen.insert(action.name.clone()));
         let mut moves = card(
-            tr("学会的动作"),
-            Some(if learned.is_empty() { tr("它会在好感升级时自己学新动作").into() } else { tr("点一下让它做给你看，画得不对就右键让它重画").into() }),
+            tr("主宠动作"),
+            Some(if learned.is_empty() { tr("它会在好感升级时自己学新动作").into() } else { tr("点击表演，Shift + 点击预览动作帧，右键重画").into() }),
         );
-        let mut chips = div().py_3().flex().flex_wrap().gap_2();
+        let mut solo_moves = Vec::new();
+        let mut partner_poses = Vec::new();
         for (index, (key, zh, en)) in [
             ("wave", "招手", "Wave"),
             ("jump", "开心", "Happy"),
@@ -662,26 +683,40 @@ impl Desktop {
         .into_iter()
         .enumerate()
         {
-            chips = chips.child(
+            let chips = if self.pet_action_needs_companion(key) { &mut partner_poses } else { &mut solo_moves };
+            let Some(target)=self.manual_target(key) else {
+                chips.push(companion_required_chip(("pet-builtin-move",index),if is_english(){en}else{zh}).into_any_element());
+                continue;
+            };
+            chips.push(
                 chip(("pet-builtin-move", index), if is_english() { en } else { zh }, false)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(target.listener(cx, move |this, _, _, cx| {
                         this.pet_perform(key, if is_english() { en } else { zh }, cx);
                         cx.notify();
-                    })),
+                    })).into_any_element(),
             );
         }
         let mut waiting = false;
         for (index, action) in learned.iter().enumerate() {
             let (name, label) = (action.name.clone(), action.label.clone());
+            let chips = if self.pet_action_needs_companion(&name) { &mut partner_poses } else { &mut solo_moves };
             let ready = self.pet.move_rows.contains_key(&name);
+            let Some(target)=self.manual_target(&name) else {
+                chips.push(companion_required_chip(("pet-move",index),label).into_any_element());
+                continue;
+            };
             let chip = if self.pet_move_pending(&name) {
                 pending_chip(("pet-move", index), label).into_any_element()
             } else if ready {
                 let redo = name.clone();
                 let redo_label = label.clone();
                 chip(("pet-move", index), format!("✨ {label}"), true)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.pet_perform(&name, &label, cx);
+                    .on_click(target.listener(cx, move |this, event: &gpui::ClickEvent, window, cx| {
+                        if event.modifiers().shift {
+                            this.pet_preview_frames(&name, cx);
+                        } else {
+                            this.pet_show_performance(&name, &label, window, cx);
+                        }
                         cx.notify();
                     }))
                     .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, _, window, cx| {
@@ -696,19 +731,39 @@ impl Desktop {
                         cx.notify();
                     }))
                     .into_any_element()
-            } else if self.pet_move_pending(&name) {
-                pending_chip(("pet-move", index), label).into_any_element()
             } else {
-                // Not drawn for this look and not queued (self-evolution off).
-                waiting = true;
-                waiting_chip(("pet-move", index), label).into_any_element()
+                // Not drawn for this look and not queued.
+                waiting |= !self.pet_action_needs_companion(&name);
+                waiting_chip(("pet-move", index), label).cursor_pointer()
+                    .on_click(target.listener(cx, move |this, _, _, cx| this.pet_request_missing_pose(&name, cx))).into_any_element()
             };
-            chips = chips.child(chip);
+            chips.push(chip);
         }
-        moves = moves.child(chips);
+        moves = moves.child(div().py_3().flex().flex_wrap().gap_2().children(solo_moves));
         // Said once under the chips, not as a hover tip that pops over the page.
         if waiting {
             moves = moves.child(div().pb_2().text_size(px(11.)).text_color(ink(MUTED)).child(tr("灰色的动作这套造型还没画；打开「自我进化」后会自动补画")));
+        }
+        let mut solo_routines = Vec::new();
+        let mut partner_routines = Vec::new();
+        for (index, (id, label)) in self.pet_routine_labels().into_iter().enumerate() {
+            if seen.contains(&id) {
+                continue;
+            }
+            let key = ("pet-routine", index);
+            let buttons = if self.pet_action_needs_companion(&id) { &mut partner_routines } else { &mut solo_routines };
+            let button = match self.manual_target(&id) {
+                None => companion_required_chip(key, label),
+                Some(target) if self.pet_learning_routine(&id, target.member()) => pending_chip(key, label),
+                Some(target) => chip(key, label.clone(), true).on_click(target.listener(cx, move |this, _, window, cx| {
+                    this.pet_show_performance(&id, &label, window, cx);
+                })),
+            };
+            buttons.push(button.into_any_element());
+        }
+        if !solo_routines.is_empty() {
+            moves = moves.child(div().text_size(px(12.)).text_color(ink(MUTED)).child(tr("连续表演")))
+                .child(div().py_2().flex().flex_wrap().gap_2().children(solo_routines));
         }
         let teachable: Vec<_> = crate::pet_life::POSES
             .iter()
@@ -716,7 +771,7 @@ impl Desktop {
             .collect();
         let has_brain = self.settings.display.pet.brain.enabled && self.pet_brain_key().is_some();
         if !teachable.is_empty() && has_brain {
-            let mut teach = div().pb_3().flex().flex_wrap().gap_2();
+            let mut teach = Vec::new();
             for (index, (name, zh, en, _, _)) in teachable.into_iter().enumerate() {
                 let name = *name;
                 let label = if is_english() { *en } else { *zh };
@@ -739,9 +794,10 @@ impl Desktop {
                         }))
                         .into_any_element()
                 };
-                teach = teach.child(chip);
+                if self.pet_action_needs_companion(name) { partner_poses.push(chip); } else { teach.push(chip); }
             }
-            moves = moves
+            if !teach.is_empty() {
+                moves = moves
                 .child(
                     div()
                         .pt_2()
@@ -752,9 +808,13 @@ impl Desktop {
                         .text_color(ink(MUTED))
                         .child(tr("教它新姿势")),
                 )
-                .child(teach);
+                .child(div().pb_3().flex().flex_wrap().gap_2().children(teach));
+            }
         }
         cards.push(moves.into_any_element());
+        if let Some(family) = self.pet_household_card(partner_routines, partner_poses, cx) {
+            cards.push(family);
+        }
         cards.push(self.pet_habits_card(&learned, cx).into_any_element());
         cards.push(self.pet_games_card(cx).into_any_element());
         if let Some(wardrobe) = self.pet_wardrobe_card(cx) {
@@ -814,11 +874,14 @@ impl Desktop {
                     .child(tr("还没有习惯。大脑学会动作后会自己配上；也可以跟它说「每天早上 9 点跟我打招呼」。")),
             );
         }
+        let routines = self.pet_routine_labels();
         for (index, rule) in rules.into_iter().enumerate() {
             let label = learned
                 .iter()
                 .find(|action| action.name == rule.play)
                 .map(|action| action.label.clone())
+                .or_else(|| routines.iter().find(|(id, _)| id == &rule.play).map(|(_, label)| label.clone()))
+                .or_else(|| household::care_label(&rule.play).map(str::to_owned))
                 .unwrap_or_else(|| rule.play.clone());
             let text = rule.describe(&label, is_english());
             let (play, toggle_id, remove_id) = (rule.play.clone(), rule.id.clone(), rule.id.clone());
@@ -843,7 +906,7 @@ impl Desktop {
                             }),
                     )
                     .child(
-                        div()
+                        if let Some(target)=self.manual_target(&play) { div()
                             .id(("pet-habit-try", index))
                             .px_2()
                             .rounded(px(6.))
@@ -852,10 +915,10 @@ impl Desktop {
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(0xeef3ff)))
                             .child(tr("试试"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(target.listener(cx, move |this, _, _, cx| {
                                 this.pet_habit_try(&play, &label, cx);
                                 cx.notify();
-                            })),
+                            })).into_any_element() } else { companion_required_chip(("pet-habit-try",index),tr("试试")).into_any_element() },
                     )
                     .child(
                         div()
@@ -1012,7 +1075,7 @@ impl Desktop {
         let idea = self.pet.games.idea.as_ref().map(|input| input.read(cx).value().to_string()).unwrap_or_default();
         let known: Vec<String> = self.pet.games.catalog.iter().map(|game| game.id.clone()).collect();
         let text = crate::pet_games::make_request(&idea, &self.pet_slug(), &known, is_english());
-        if self.pet_brain_tell(text, cx) {
+        if self.pet_brain_tell(text, Vec::new(), cx) {
             self.pet.games.idea = None;
             self.pet.games.making = Some(std::time::Instant::now());
             self.pet.games.sync.soon();
@@ -1190,7 +1253,7 @@ impl Desktop {
             rhythm = rhythm
                 .child(row(
                     tr("每月最多进化"),
-                    Some(tr("每次进化会调用几次图像模型。")),
+                    Some(tr("她和小伙伴共用额度。领养和长大各计一次，每次可生成多张图。")),
                     segments(
                         "pet-set-evolve-cap",
                         [(0u32, tr("不限")), (1, "1"), (2, "2"), (4, "4"), (8, "8")],
@@ -1251,7 +1314,7 @@ impl Desktop {
         models.loading = true;
         models.error = None;
         let job = self.runtime.spawn(async move {
-            super::model_controls::Catalog::fetch(&gateway, crate::pet::PET_PROFILE, refresh).await
+            super::model_controls::Catalog::fetch(&gateway, crate::pet::BRAIN_PROFILE, refresh).await
         });
         cx.spawn(async move |view, cx| {
             let result = job.await;
@@ -1579,6 +1642,11 @@ fn pending_chip(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) 
 }
 
 /// A move this look doesn't have (and nobody is drawing): greyed out.
+fn companion_required_chip(id:impl Into<gpui::ElementId>,label:impl Into<SharedString>) -> Stateful<Div> {
+    div().id(id).rounded_full().px_2().py_1().text_size(px(12.)).text_color(ink(MUTED)).opacity(0.65).child(label.into())
+        .tooltip(|window,cx| gpui_component::tooltip::Tooltip::new(if is_english() {"The selected companion must be present"} else {"需要所选小伙伴在场"}).build(window,cx))
+}
+
 fn waiting_chip(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)

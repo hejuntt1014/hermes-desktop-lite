@@ -1,11 +1,11 @@
 //! Desktop pet core: the activity → animation priority, the gateway's
-//! spritesheet payload, and the decoded sprite art. Pure and UI-free so the
-//! rules stay unit-testable; `app/pet_*` owns the timers, windows and RPCs.
+//! spritesheet payload, and the decoded sprite art. The rules and pixel preparation run without a window;
+//! finished pages acquire their GPU lifetime on publication; `app/pet_*` owns the timers, windows and RPCs.
 //!
 //! The priority order mirrors `agent/pet/state.py` on the gateway so Lite,
 //! the TUI and the official desktop all show the same pose for the same work.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::{Arc, OnceLock}};
 
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -26,9 +26,14 @@ pub const MIN_SCALE: f32 = 0.1;
 pub const MAX_SCALE: f32 = 3.0;
 const DEFAULT_FRAMES: u32 = 8;
 
-/// The pet always follows the default profile: one mascot for the whole app,
-/// however many profiles the open tabs use.
+/// The pet's files (looks, moves, games, shared records) live in the default
+/// profile: one mascot for the whole app, however many profiles the open tabs use.
 pub const PET_PROFILE: &str = "default";
+
+/// The brain talks in a profile of its own, so Hermes' after-turn reviews of
+/// its perception reports never grow skills or memories in the profile the
+/// owner works in, and the owner's skills and memories stay out of the pet.
+pub const BRAIN_PROFILE: &str = "lite-pet";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PetState {
@@ -234,6 +239,21 @@ impl SheetLayout {
         self.rows.iter().position(|row| row == name)
     }
 
+    /// Limit learned strips independently of the base sheet. A large custom
+    /// single-frame pet with no learned rows keeps its full native resolution.
+    pub fn display_cell(&self, requested: (u32, u32), has_moves: bool) -> (u32, u32) {
+        let (w, h) = if requested.0 >= self.frame_w || requested.1 >= self.frame_h {
+            (self.frame_w, self.frame_h)
+        } else {
+            (requested.0.max(1), requested.1.max(1))
+        };
+        if has_moves {
+            fit_texture_cell(w, h, crate::pet_moves::MAX_FRAMES as u32, 2)
+        } else {
+            (w, h)
+        }
+    }
+
     /// Row for `state`; idle (row 0) when the sheet has no such row.
     pub fn state_row(&self, state: PetState) -> usize {
         state
@@ -293,14 +313,17 @@ impl SheetPayload {
 
 /// The decoded sheet, resampled once to the on-screen cell size so drawing is
 /// a clipped offset into one texture rather than per-frame images.
+#[derive(Clone)]
 pub struct PetArt {
-    pub image: Arc<RenderImage>,
+    base: Arc<PetPage>,
+    moves: Vec<MovePage>,
+    footing: (u32, u32),
     /// Cell size in device pixels.
     pub cell_w: u32,
     pub cell_h: u32,
     pub cols: u32,
     pub rows: u32,
-    alpha: Vec<u8>,
+
     /// (rest, blink) idle frames when the sheet has a blink: standing pets
     /// hold the rest frame and blink instead of looping the idle sway.
     pub blink: Option<(u32, u32)>,
@@ -308,10 +331,50 @@ pub struct PetArt {
     pub foot_gap: f32,
     /// Half the painted body width, as a fraction of the cell width.
     pub body_half: f32,
+    /// Painted height of the standing pet, relative to one cell.
+    pub body_height: f32,
     /// Where guide lines put each learned move's seat or wall edge.
     pub guides: std::collections::HashMap<String, crate::pet_moves::Guides>,
     /// Her main colour (0xRRGGBB): the game frame and its stickers follow it.
     pub accent: u32,
+}
+
+/// One immutable GPU image. Base poses share a page; each learned move shares a
+/// page with its mirror. Hit testing reads the very same pixels that are painted.
+pub struct PetPage {
+    pub image: Arc<RenderImage>,
+    pub cols: u32,
+    pub rows: u32,
+    lifetime: OnceLock<gpui::Entity<()>>,
+}
+
+impl PetPage {
+    fn new(mut rgba: image::RgbaImage, w: u32, h: u32) -> Arc<Self> {
+        let (cols, rows) = (rgba.width() / w, rgba.height() / h);
+        for pixel in rgba.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        Arc::new(Self {
+            image: Arc::new(RenderImage::new([Frame::new(rgba)])),
+            cols,
+            rows,
+            lifetime: OnceLock::new(),
+        })
+    }
+
+    fn publish(&self, cx: &mut gpui::App) {
+        self.lifetime
+            .get_or_init(|| crate::media::image_lifetime(self.image.clone(), cx));
+    }
+}
+
+#[derive(Clone)]
+struct MovePage {
+    name: String,
+    source: Arc<Vec<u8>>,
+    frames: u32,
+    page: Arc<PetPage>,
+    guide: crate::pet_moves::Guides,
 }
 
 /// Her main colour: the most common clearly coloured hue in the first idle
@@ -487,133 +550,168 @@ pub fn clear_key_fringe(sheet: &mut image::RgbaImage) {
     }
 }
 
+fn fit_texture_cell(w: u32, h: u32, cols: u32, rows: u32) -> (u32, u32) {
+    let fit = (MAX_TEXTURE as f32 / (rows * h) as f32).min(MAX_TEXTURE as f32 / (cols * w) as f32);
+    if fit < 1. { (((w as f32 * fit) as u32).max(1), ((h as f32 * fit) as u32).max(1)) }
+    else { (w, h) }
+}
+
 impl PetArt {
     pub fn decode(bytes: &[u8], layout: &SheetLayout, device_scale: f32) -> Result<Self> {
         let cell = |side: u32| (side as f32 * device_scale).round() as u32;
-        Ok(Self::decode_with_moves(bytes, layout, (cell(layout.frame_w), cell(layout.frame_h)), &[])?.0)
+        Self::decode_base(bytes, layout, (cell(layout.frame_w), cell(layout.frame_h)))
     }
 
-    /// Decode the sheet with learned moves appended as extra rows below it.
-    /// `moves` are `(name, strip image bytes, expected frames)`; returns each
-    /// move that could be fitted as `(name, row, frames)`. `cell` is one
-    /// frame's size on screen in device pixels: everything is resampled to it
-    /// (never past the sheet's own cell), so a frame draws pixel for pixel.
-    pub fn decode_with_moves(
-        bytes: &[u8],
-        layout: &SheetLayout,
-        cell: (u32, u32),
-        moves: &[(String, Arc<Vec<u8>>, u32)],
-    ) -> Result<(Self, Vec<(String, usize, u32)>)> {
+    pub fn decode_base(bytes: &[u8], layout: &SheetLayout, cell: (u32, u32)) -> Result<Self> {
         use image::imageops;
-
         let format = image::guess_format(bytes).context("unknown spritesheet format")?;
         let mut sheet = crate::media::decode_raster(bytes, format)?.into_rgba8();
         clear_key_fringe(&mut sheet);
-        let (frame_w, frame_h) = (layout.frame_w, layout.frame_h);
-        let base_cols = (sheet.width() / frame_w).max(1);
-        let base_rows = (sheet.height() / frame_h).max(1);
-        // Never upsample past the sheet (the GPU scales up cleanly enough),
-        // and keep the whole texture, a mirrored row per move included,
-        // within what the GPU takes.
-        let (mut cell_w, mut cell_h) = if cell.0 >= frame_w || cell.1 >= frame_h {
-            (frame_w, frame_h)
+        let (fw, fh) = (layout.frame_w, layout.frame_h);
+        let (cols, rows) = (sheet.width() / fw, sheet.height() / fh);
+        anyhow::ensure!(cols > 0 && rows > 0, "sheet is smaller than one frame");
+        let (w, h) = layout.display_cell(cell, false);
+        let (w, h) = fit_texture_cell(w, h, cols, rows);
+        let base = if sheet.dimensions() == (cols * fw, rows * fh) {
+            sheet
         } else {
-            (cell.0.max(1), cell.1.max(1))
+            imageops::crop_imm(&sheet, 0, 0, cols * fw, rows * fh).to_image()
         };
-        let most_cols = if moves.is_empty() { base_cols } else { base_cols.max(crate::pet_moves::MAX_FRAMES as u32) };
-        let most_rows = base_rows + 2 * moves.len() as u32;
-        let fit = (MAX_TEXTURE as f32 / (most_rows * cell_h) as f32).min(MAX_TEXTURE as f32 / (most_cols * cell_w) as f32);
-        if fit < 1. {
-            cell_w = ((cell_w as f32 * fit) as u32).max(1);
-            cell_h = ((cell_h as f32 * fit) as u32).max(1);
-        }
-        let base = imageops::crop_imm(&sheet, 0, 0, base_cols * frame_w, base_rows * frame_h).to_image();
-        let base = if (cell_w, cell_h) == (frame_w, frame_h) {
+        let idle = layout.state_row(PetState::Idle).min(rows as usize - 1);
+        let original_idle = imageops::crop_imm(&base, 0, idle as u32 * fh, fw, fh).to_image();
+        let (height, foot) = crate::pet_moves::footing(&original_idle, fw, fh);
+        let scaled = |value: u32| (value as f32 * h as f32 / fh as f32).round() as u32;
+        let footing = (scaled(height), scaled(foot));
+        let base = if (w, h) == (fw, fh) {
             base
         } else {
-            imageops::resize(&base, base_cols * cell_w, base_rows * cell_h, FilterType::CatmullRom)
+            imageops::resize(&base, cols * w, rows * h, FilterType::CatmullRom)
         };
-        let mut fitted = Vec::new();
-        let mut guides = std::collections::HashMap::new();
-        // Moves are cut from their own (large) drawings straight to the cell,
-        // standing like her idle pose does at that size.
-        let idle = layout.state_row(PetState::Idle) as u32;
-        let footing = {
-            let idle_cell = imageops::crop_imm(&sheet, 0, idle * frame_h, frame_w, frame_h).to_image();
-            let (height, foot) = crate::pet_moves::footing(&idle_cell, frame_w, frame_h);
-            let size = |value: u32| (value as f32 * cell_h as f32 / frame_h as f32).round() as u32;
-            (size(height), size(foot))
-        };
-        let strips: Vec<(String, image::RgbaImage)> = moves
-            .iter()
-            .filter_map(|(name, bytes, frames)| {
-                let (strip, guide) = crate::pet_moves::fit_strip(bytes, cell_w, cell_h, *frames, footing).ok()?;
-                guides.insert(name.clone(), guide);
-                // Every move also gets a mirrored row ("name~") so it can face
-                // either way: each cell flips on its own, frames keep order.
-                let mut mirrored = strip.clone();
-                for index in 0..strip.width() / cell_w {
-                    let flipped = imageops::flip_horizontal(&imageops::crop_imm(&strip, index * cell_w, 0, cell_w, cell_h).to_image());
-                    imageops::replace(&mut mirrored, &flipped, i64::from(index * cell_w), 0);
-                }
-                Some([(name.clone(), strip), (format!("{name}~"), mirrored)])
-            })
-            .flatten()
-            .collect();
-        let width = strips.iter().map(|(_, strip)| strip.width()).fold(base.width(), u32::max);
-        let mut pixels = image::RgbaImage::new(width, base.height() + strips.len() as u32 * cell_h);
-        imageops::replace(&mut pixels, &base, 0, 0);
-        for (index, (name, strip)) in strips.into_iter().enumerate() {
-            let row = base_rows as usize + index;
-            imageops::replace(&mut pixels, &strip, 0, i64::from(row as u32 * cell_h));
-            fitted.push((name, row, strip.width() / cell_w));
-        }
-        let cols = width / cell_w;
-        let rows = base_rows + fitted.len() as u32;
-        let alpha: Vec<u8> = pixels.pixels().map(|pixel| pixel.0[3]).collect();
-        let idle = idle as usize;
-        let (foot_gap, body_half) = body_metrics(&alpha, (cols * cell_w) as usize, cell_w, cell_h, idle as u32);
+        let idle_cell = imageops::crop_imm(&base, 0, idle as u32 * h, w, h).to_image();
+        let alpha: Vec<_> = idle_cell.pixels().map(|p| p[3]).collect();
+        let (foot_gap, body_half) = body_metrics(&alpha, w as usize, w, h, 0);
         let blink = blink_frame(
-            &pixels,
+            &base,
             idle as u32,
             layout.frames_in_row(idle, Some(PetState::Idle)).min(cols),
-            cell_w,
-            cell_h,
+            w,
+            h,
         );
-        let accent = accent_color(&pixels, cell_w, cell_h, idle as u32);
-        for pixel in pixels.pixels_mut() {
-            pixel.0.swap(0, 2);
+        let accent = accent_color(&base, w, h, idle as u32);
+        Ok(Self {
+            base: PetPage::new(base, w, h),
+            moves: Vec::new(),
+            footing,
+            cell_w: w,
+            cell_h: h,
+            cols,
+            rows,
+            blink,
+            foot_gap,
+            body_half,
+            body_height: footing.0 as f32 / h as f32,
+            guides: HashMap::new(),
+            accent,
+        })
+    }
+
+    pub fn with_moves(mut self, moves: &[(String, Arc<Vec<u8>>, u32)]) -> Self {
+        let prior = std::mem::take(&mut self.moves);
+        self.guides.clear();
+        for (name, bytes, frames) in moves {
+            let entry =
+                if let Some(old) = prior.iter().find(|m| {
+                    m.name == *name && m.frames == *frames && Arc::ptr_eq(&m.source, bytes)
+                }) {
+                    old.clone()
+                } else {
+                    let (w, h) = (self.cell_w, self.cell_h);
+                    let Ok((strip, guide)) =
+                        crate::pet_moves::fit_strip(bytes, w, h, *frames, self.footing)
+                    else {
+                        continue;
+                    };
+                    let mut page = image::RgbaImage::new(strip.width(), 2 * h);
+                    image::imageops::replace(&mut page, &strip, 0, 0);
+                    for col in 0..strip.width() / w {
+                        let mirrored = image::imageops::flip_horizontal(
+                            &*image::imageops::crop_imm(&strip, col * w, 0, w, h),
+                        );
+                        image::imageops::replace(&mut page, &mirrored, (col * w) as i64, h as i64);
+                    }
+                    MovePage {
+                        name: name.clone(),
+                        source: bytes.clone(),
+                        frames: *frames,
+                        page: PetPage::new(page, w, h),
+                        guide,
+                    }
+                };
+            self.guides.insert(name.clone(), entry.guide);
+            self.moves.push(entry);
         }
-        Ok((
-            Self {
-                image: Arc::new(RenderImage::new([Frame::new(pixels)])),
-                cell_w,
-                cell_h,
-                cols,
-                rows,
-                alpha,
-                blink,
-                foot_gap,
-                body_half,
-                guides,
-                accent,
-            },
-            fitted,
-        ))
+        self
+    }
+
+    pub fn publish(&self, cx: &mut gpui::App) {
+        self.base.publish(cx);
+        for m in &self.moves {
+            m.page.publish(cx);
+        }
+    }
+
+    pub fn move_rows(&self) -> HashMap<String, (usize, u32)> {
+        self.moves
+            .iter()
+            .enumerate()
+            .flat_map(|(i, m)| {
+                let row = self.base.rows as usize + i * 2;
+                [
+                    (m.name.clone(), (row, m.page.cols)),
+                    (format!("{}~", m.name), (row + 1, m.page.cols)),
+                ]
+            })
+            .collect()
+    }
+
+    pub fn page(&self, row: usize) -> (&PetPage, u32) {
+        if let Some(i) = row.checked_sub(self.base.rows as usize)
+            && let Some(m) = self.moves.get(i / 2)
+        {
+            return (&m.page, (i % 2) as u32);
+        }
+        (&self.base, row.min(self.base.rows as usize - 1) as u32)
     }
 
     /// Whether the sprite has paint under a point (device pixels inside the
     /// cell) — the desktop overlay lets clicks through everywhere else.
+    /// Tip of a right-facing outstretched limb in the lower half of a sprite.
+    pub fn low_reach(&self, row: usize, col: u32, top: f32) -> (f32, f32) {
+        let w = self.cell_w;
+        let h = self.cell_h;
+        for x in (w / 2..w).rev() {
+            let mut total = 0;
+            let mut count = 0;
+            for y in (h as f32 * top) as u32..h {
+                if self.opaque_at(row, col, x as f32, y as f32) {
+                    total += y;
+                    count += 1;
+                }
+            }
+            if count >= 2 { return (x as f32 / w as f32, total as f32 / (count * h) as f32); }
+        }
+        (0.5, 0.85)
+    }
+
     pub fn opaque_at(&self, row: usize, col: u32, x: f32, y: f32) -> bool {
         if x < 0. || y < 0. || x >= self.cell_w as f32 || y >= self.cell_h as f32 {
             return false;
         }
-        let px = col.min(self.cols - 1) * self.cell_w + x as u32;
-        let py = (row as u32).min(self.rows - 1) * self.cell_h + y as u32;
-        let stride = (self.cols * self.cell_w) as usize;
-        self.alpha
-            .get(py as usize * stride + px as usize)
-            .is_some_and(|alpha| *alpha > 24)
+        let (page, row) = self.page(row);
+        let px = col.min(page.cols - 1) * self.cell_w + x as u32;
+        let py = row * self.cell_h + y as u32;
+        let index = py as usize * (page.cols * self.cell_w) as usize + px as usize;
+        page.image.as_bytes(0).and_then(|pixels| pixels.get(4 * index + 3)).is_some_and(|a| *a > 24)
     }
 }
 
@@ -745,6 +843,53 @@ mod tests {
         assert!(!art.opaque_at(0, 0, 25., 25.));
         assert!(!art.opaque_at(0, 1, 2., 2.));
         assert!(!art.opaque_at(0, 1, -1., 25.));
+    }
+
+    #[test]
+    fn standalone_custom_cells_are_not_limited_by_unrelated_action_strip_widths() {
+        let layout = SheetLayout { frame_w: 2048, frame_h: 2048, ..Default::default() };
+        assert_eq!(layout.display_cell((2048, 2048), false), (2048, 2048));
+        assert!(layout.display_cell((2048, 2048), true).0 * crate::pet_moves::MAX_FRAMES as u32 <= MAX_TEXTURE);
+    }
+
+    #[test]
+    fn learning_and_replacing_a_move_preserves_unaffected_pages_and_hit_masks() {
+        let base = PetArt::decode(crate::pet_bundle::SHEET, &SheetLayout::default(), 0.33).unwrap();
+        let dance = (
+            "dance".to_owned(),
+            Arc::new(include_bytes!("../assets/pet/xiaoke/dance.webp").to_vec()),
+            8,
+        );
+        let sit = (
+            "sit".to_owned(),
+            Arc::new(include_bytes!("../assets/pet/xiaoke/sit.webp").to_vec()),
+            4,
+        );
+        let first = base.clone().with_moves(std::slice::from_ref(&dance));
+        let both = first.clone().with_moves(&[dance.clone(), sit.clone()]);
+        let rows = both.move_rows();
+        assert!(Arc::ptr_eq(&base.base, &both.base));
+        assert!(Arc::ptr_eq(&first.moves[0].page, &both.moves[0].page));
+        let (row, frames) = rows["dance"];
+        assert_eq!(rows["dance~"], (row + 1, frames));
+        let mut hit = false;
+        for y in 0..both.cell_h {
+            for x in 0..both.cell_w {
+                let solid = both.opaque_at(row, 0, x as f32, y as f32);
+                hit |= solid;
+                assert_eq!(
+                    solid,
+                    both.opaque_at(row + 1, 0, (both.cell_w - 1 - x) as f32, y as f32)
+                );
+            }
+        }
+        assert!(hit);
+        let replaced = both
+            .clone()
+            .with_moves(&[("dance".into(), sit.1.clone(), sit.2), sit]);
+        assert!(!Arc::ptr_eq(&both.moves[0].page, &replaced.moves[0].page));
+        assert!(Arc::ptr_eq(&both.moves[1].page, &replaced.moves[1].page));
+        assert!(replaced.with_moves(&[]).move_rows().is_empty());
     }
 
     #[test]

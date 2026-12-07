@@ -13,7 +13,7 @@ use std::{
 
 use base64::Engine;
 use gpui::{
-    AnyElement, Context, Div, Entity, ObjectFit, PathPromptOptions, RenderImage, SharedString, Stateful, Task,
+    AnyElement, Context, Div, Entity, ObjectFit, PathPromptOptions, SharedString, Stateful, Task,
     Window, div, img, prelude::*, px,
 };
 use gpui_component::input::InputState;
@@ -58,7 +58,7 @@ enum Stage {
 
 struct Reference {
     data_uri: String,
-    preview: Arc<RenderImage>,
+    preview: super::media_view::MediaTexture,
     name: SharedString,
 }
 
@@ -96,7 +96,7 @@ pub(super) struct Generate {
     token: Option<String>,
     cancel_token: Option<String>,
     expected: u32,
-    drafts: Vec<(u32, Arc<RenderImage>)>,
+    drafts: Vec<(u32, super::media_view::MediaTexture)>,
     picked: Option<u32>,
     progress: Option<(u32, u32)>,
     step: SharedString,
@@ -325,17 +325,15 @@ impl Desktop {
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    Ok::<_, anyhow::Error>(Reference {
-                        data_uri,
-                        preview,
-                        name: name.into(),
-                    })
+                    Ok::<_, anyhow::Error>((data_uri, preview, name))
                 })
                 .await;
             let _ = view.update(cx, |this, cx| {
                 match loaded {
-                    Ok(reference) => {
-                        this.pet.generate.reference = Some(reference);
+                    Ok((data_uri, preview, name)) => {
+                        this.pet.generate.reference = Some(Reference {
+                            data_uri, preview: super::media_view::MediaTexture::new(preview, cx), name: name.into(),
+                        });
                         this.pet.generate.error = None;
                     }
                     Err(error) => this.pet.generate.error = Some(error.to_string().into()),
@@ -425,7 +423,7 @@ impl Desktop {
                 if let Some(image) = image
                     && !generate.drafts.iter().any(|(existing, _)| *existing == index)
                 {
-                    generate.drafts.push((index, image));
+                    generate.drafts.push((index, super::media_view::MediaTexture::new(image, cx)));
                     generate.drafts.sort_by_key(|(index, _)| *index);
                     if generate.picked.is_none() {
                         generate.picked = Some(index);
@@ -588,8 +586,9 @@ impl Desktop {
             let job = cx.spawn(async move |view, cx| {
                 let art = decode.await.ok();
                 let _ = view.update(cx, |this, cx| {
-                    if let Some(hatched) = this.pet.generate.hatched.as_mut() {
-                        hatched.art = art.map(Arc::new);
+                    if this.pet.generate.run == run
+                        && let Some(hatched) = this.pet.generate.hatched.as_mut() {
+                        hatched.art = art.map(|art| { art.publish(cx); Arc::new(art) });
                     }
                     cx.notify();
                 });
@@ -784,7 +783,7 @@ impl Desktop {
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(img(reference.preview.clone()).size(px(56.)).rounded(px(6.)))
+                .child(img(reference.preview.pixels.clone()).size(px(56.)).rounded(px(6.)))
                 .child(div().flex_1().text_size(px(12.)).text_color(ink(0x475569)).child(reference.name.clone()))
                 .child(control("pet-reference-clear", tr("移除")).on_click(cx.listener(|this, _, _, cx| {
                     this.pet.generate.reference = None;
@@ -934,7 +933,7 @@ impl Desktop {
                             cx.notify();
                         }))
                     })
-                    .child(img(image.clone()).size(image_size).object_fit(ObjectFit::Contain))
+                    .child(img(image.pixels.clone()).size(image_size).object_fit(ObjectFit::Contain))
             }))
     }
 
@@ -975,7 +974,7 @@ impl Desktop {
         let picked = generate
             .picked
             .and_then(|picked| generate.drafts.iter().find(|(index, _)| *index == picked))
-            .map(|(_, image)| image.clone());
+            .map(|(_, image)| image.pixels.clone());
         div()
             .size_full()
             .flex()

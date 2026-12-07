@@ -4,25 +4,30 @@ use crate::i18n::text as tr;
 
 use std::{
     collections::{HashMap, HashSet},
+    ops::Range,
+    rc::Rc,
     time::Duration,
 };
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, Entity, SharedString, Stateful, div, prelude::*,
-    px,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, ListAlignment, ListState, ScrollHandle,
+    SharedString, Stateful, Window, div, list, prelude::*, px,
 };
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
     icons,
     session::{Row, Tool, compact_preview},
+    session_timing::format_duration,
     style::{MESSAGE_INSET, MUTED, SCAFFOLD_INK},
 };
 
 use super::{
     Desktop,
     clarify::completed_questions,
+    media_view::TranscriptImages,
     timeline::{ToolGroup, tool_group},
     view::{icon_button, svg_symbol},
 };
@@ -43,8 +48,10 @@ pub(super) struct ToolHistory {
 pub(super) fn tool_run(
     start: usize,
     tools: Vec<Tool>,
+    images: &TranscriptImages<'_>,
     entity: &Entity<Desktop>,
-    app: &App,
+    window: &mut Window,
+    app: &mut App,
 ) -> AnyElement {
     let desktop = entity.read(app);
     let open = desktop.tool_history.groups.contains(&start);
@@ -110,12 +117,9 @@ pub(super) fn tool_run(
                     .pl_2()
                     .border_l_1()
                     .border_color(rgb(0xe4e9ef))
-                    .children(
-                        tools
-                            .into_iter()
-                            .enumerate()
-                            .map(|(offset, tool)| tool_row(start + offset, tool, entity, app)),
-                    ),
+                    .children(tools.into_iter().enumerate().map(|(offset, tool)| {
+                        tool_row(start + offset, tool, images, entity, window, app)
+                    })),
             )
         })
         .into_any_element()
@@ -124,18 +128,36 @@ pub(super) fn tool_run(
 pub(super) fn tool_row(
     index: usize,
     tool: Tool,
+    images: &TranscriptImages<'_>,
     entity: &Entity<Desktop>,
-    app: &App,
+    window: &mut Window,
+    app: &mut App,
 ) -> AnyElement {
+    let desktop = entity.read(app);
+    let key = desktop.selected.as_deref().unwrap_or_default();
+    let duration = tool
+        .done
+        .then(|| {
+            tool.duration.or_else(|| {
+                desktop
+                    .transcript_timings(key)?
+                    .tools
+                    .get(&tool.id)
+                    .copied()
+            })
+        })
+        .flatten()
+        .map(|duration| badge(format_duration(duration), false));
     if tool.name.as_ref() == "clarify"
         && tool.done
         && let Some(answers) = completed_questions(&tool.output)
     {
-        return answers.into_any_element();
+        return div()
+            .child(answers)
+            .children(duration.map(|duration| duration.px(px(MESSAGE_INSET))))
+            .into_any_element();
     }
-    let desktop = entity.read(app);
     let open = desktop.expanded.contains(&index);
-    let key = desktop.selected.as_deref().unwrap_or_default();
     let missing = open && tool.done && tool.output.is_empty() && !tool.id.is_empty();
     let fetch = if missing {
         desktop
@@ -148,6 +170,7 @@ pub(super) fn tool_row(
     };
     let retry = matches!(fetch, Some(FetchState::Failed(_)));
     let show_fetch = missing && (retry || fetch.is_none());
+    let scope = open.then(|| format!("tool-details-{key}-{index}-{}", tool.id));
     let title = tool_title(&tool);
     let icon = match tool_group(&tool) {
         Some(ToolGroup::Commands) => icons::TERMINAL,
@@ -164,19 +187,19 @@ pub(super) fn tool_row(
     } else if !tool.done {
         Some(badge(tr("运行中"), false))
     } else {
-        tool.duration.filter(|_| open).map(|seconds| {
-            badge(
-                crate::i18n::format_text!("{seconds:.1} 秒", "{seconds:.1} s"),
-                false,
-            )
-        })
+        None
     };
+    let thumbnail = tool
+        .input_image
+        .as_ref()
+        .and_then(|image| images.tool_thumbnail(image, entity, app));
     div()
         .id(("tool-entry", index))
         .w_full()
         .child(
             disclosure(("tool-call", index), open, title, icon)
                 .children(state)
+                .children(duration)
                 .on_click(move |_, _, app| {
                     let _ = weak.update(app, |desktop, cx| {
                         desktop.hold_transcript_row_position(index);
@@ -188,29 +211,32 @@ pub(super) fn tool_row(
                     });
                 }),
         )
-        .when(open, |row| {
+        .children(thumbnail.map(|image| div().ml_4().px_2().pb_1().child(image)))
+        .when_some(scope, |row, scope| {
             let id = tool.id.clone();
-            row.child(tool_details(tool, fetch).when(show_fetch, |details| {
-                details.child(
-                    div()
-                        .id("read-tool-result")
-                        .text_size(px(11.))
-                        .text_color(ink(0x2459a9))
-                        .cursor_pointer()
-                        .px_2()
-                        .py_1()
-                        .child(if retry {
-                            tr("重试读取结果")
-                        } else {
-                            tr("读取已保存结果")
-                        })
-                        .on_click(move |_, _, app| {
-                            let _ = weak_retry.update(app, |this, cx| {
-                                this.load_tool_result(index, &id, true, cx)
-                            });
-                        }),
-                )
-            }))
+            row.child(
+                tool_details(&scope, tool, fetch, window, app).when(show_fetch, |details| {
+                    details.child(
+                        div()
+                            .id("read-tool-result")
+                            .text_size(px(11.))
+                            .text_color(ink(0x2459a9))
+                            .cursor_pointer()
+                            .px_2()
+                            .py_1()
+                            .child(if retry {
+                                tr("重试读取结果")
+                            } else {
+                                tr("读取已保存结果")
+                            })
+                            .on_click(move |_, _, app| {
+                                let _ = weak_retry.update(app, |this, cx| {
+                                    this.load_tool_result(index, &id, true, cx)
+                                });
+                            }),
+                    )
+                }),
+            )
         })
         .into_any_element()
 }
@@ -313,7 +339,13 @@ fn command_preview(tool: &Tool) -> SharedString {
         .unwrap_or_default()
 }
 
-fn tool_details(tool: Tool, fetch: Option<FetchState>) -> Div {
+fn tool_details(
+    scope: &str,
+    tool: Tool,
+    fetch: Option<FetchState>,
+    window: &mut Window,
+    app: &mut App,
+) -> Div {
     let params: Option<Value> = serde_json::from_str(&tool.args).ok();
     let param_body = match tool.name.as_ref() {
         "terminal" | "execute_code" => params
@@ -330,6 +362,12 @@ fn tool_details(tool: Tool, fetch: Option<FetchState>) -> Div {
     let output = result
         .as_ref()
         .and_then(|data| {
+            if tool.name.as_ref() == "vision_analyze" {
+                return data["analysis"]
+                    .as_str()
+                    .filter(|text| !text.is_empty())
+                    .map(SharedString::from);
+            }
             matches!(tool.name.as_ref(), "terminal" | "execute_code").then_some(())?;
             let stdout = data["output"]
                 .as_str()
@@ -373,29 +411,38 @@ fn tool_details(tool: Tool, fetch: Option<FetchState>) -> Div {
         .flex_col()
         .when(!tool.args.is_empty(), |card| {
             card.child(tool_section(
+                scope,
                 tr("参数"),
                 "copy-args",
                 param_body,
                 tool.args,
                 None,
+                window,
+                app,
             ))
         })
         .when(!tool.diff.is_empty(), |card| {
             card.child(tool_section(
+                scope,
                 tr("变更"),
                 "copy-diff",
                 tool.diff.clone(),
                 tool.diff,
                 None,
+                window,
+                app,
             ))
         })
         .when(!tool.output.is_empty(), |card| {
             card.child(tool_section(
+                scope,
                 tr("结果"),
                 "copy-result",
                 output,
                 tool.output,
                 exit,
+                window,
+                app,
             ))
         })
         .children(pending.map(|text| {
@@ -409,22 +456,16 @@ fn tool_details(tool: Tool, fetch: Option<FetchState>) -> Div {
 }
 
 fn tool_section(
+    scope: &str,
     label: &'static str,
     copy_id: &'static str,
     display: SharedString,
     raw: SharedString,
     exit: Option<i64>,
+    window: &mut Window,
+    app: &mut App,
 ) -> Div {
-    const VISIBLE_BYTES: usize = 24_000;
-    let shown = if display.len() > VISIBLE_BYTES {
-        format!(
-            "{}\n…",
-            &display[..display.floor_char_boundary(VISIBLE_BYTES)]
-        )
-        .into()
-    } else {
-        display
-    };
+    let body = tool_section_body(format!("{scope}-{copy_id}"), display, window, app);
     div()
         .w_full()
         .child(
@@ -447,19 +488,175 @@ fn tool_section(
                         }),
                 ),
         )
-        .child(
-            div()
-                .id(label)
-                .max_h(px(160.))
-                .overflow_scroll()
-                .px_2()
-                .py_1()
-                .font_family(crate::theme::code_family())
-                .text_size(px(12.))
-                .line_height(px(18.))
-                .text_color(ink(0x354153))
-                .child(shown),
-        )
+        .child(body)
+}
+
+fn tool_section_body(id: String, text: SharedString, window: &mut Window, app: &mut App) -> Div {
+    let scrollbar_id = format!("{id}-bar");
+    let body = div()
+        .relative()
+        .font_family(crate::theme::code_family())
+        .text_size(px(12.))
+        .line_height(px(18.))
+        .text_color(ink(0x354153));
+    if text.len() > 24_000 {
+        let state = window.use_keyed_state(format!("{id}-chunks"), app, |_, _| {
+            ToolText::new(text.clone())
+        });
+        if state.read(app).text != text {
+            state.update(app, |state, _| *state = ToolText::new(text));
+        }
+        let ToolText {
+            text,
+            chunks,
+            list: scroll,
+        } = state.read(app);
+        let (text, chunks, scroll) = (text.clone(), chunks.clone(), scroll.clone());
+        return body
+            .child(
+                div()
+                    .id(id)
+                    .on_scroll({
+                        let scroll = scroll.clone();
+                        move |_, _, cx| {
+                            if scroll.max_offset_for_scrollbar().y > px(0.) {
+                                cx.stop_propagation();
+                            }
+                        }
+                    })
+                    .child(
+                        list(scroll.clone(), move |index, _, _| {
+                            let chunk = &text[chunks[index].clone()];
+                            div()
+                                .w_full()
+                                .child(chunk.strip_suffix('\n').unwrap_or(chunk).to_owned())
+                                .into_any_element()
+                        })
+                        .h(px(160.))
+                        .px_2()
+                        .pr(px(16.))
+                        .py_1(),
+                    ),
+            )
+            .child(
+                Scrollbar::vertical(&scroll)
+                    .id(scrollbar_id)
+                    .mode(ScrollbarMode::Always),
+            );
+    }
+
+    let scroll = window
+        .use_keyed_state(format!("{id}-scroll"), app, |_, _| ScrollHandle::new())
+        .read(app)
+        .clone();
+    body.child(
+        div()
+            .id(id)
+            .max_h(px(160.))
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .on_scroll({
+                let scroll = scroll.clone();
+                move |_, _, cx| {
+                    if scroll.max_offset().y > px(0.) {
+                        cx.stop_propagation();
+                    }
+                }
+            })
+            .px_2()
+            .pr(px(16.))
+            .py_1()
+            .child(div().w_full().flex_none().child(text)),
+    )
+    .child(
+        Scrollbar::vertical(&scroll)
+            .id(scrollbar_id)
+            .mode(ScrollbarMode::Always),
+    )
+}
+
+struct ToolText {
+    text: SharedString,
+    chunks: Rc<Vec<Range<usize>>>,
+    list: ListState,
+}
+
+impl ToolText {
+    fn new(text: SharedString) -> Self {
+        let chunks = Rc::new(text_chunks(&text));
+        let list = ListState::new(chunks.len(), ListAlignment::Top, px(120.));
+        Self { text, chunks, list }
+    }
+}
+
+fn text_chunks(text: &str) -> Vec<Range<usize>> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let limit = text.floor_char_boundary((start + 2048).min(text.len()));
+        let end = if limit < text.len() {
+            text[start..limit]
+                .rfind('\n')
+                .map_or(limit, |line| start + line + 1)
+        } else {
+            limit
+        };
+        chunks.push(start..end);
+        start = end;
+    }
+    chunks
+}
+
+#[cfg(test)]
+mod tool_detail_tests {
+    use super::{Tool, text_chunks};
+    use crate::media::ImageSource;
+    use serde_json::json;
+
+    #[test]
+    fn long_result_chunks_preserve_every_byte_including_multibyte_lines_and_the_tail() {
+        let input = format!("{}\n{}\nEND", "第 1 行\n".repeat(3_000), "宽".repeat(3_000));
+        let chunks = text_chunks(&input);
+        assert!(chunks.len() > 10);
+        assert!(chunks.iter().all(|part| part.len() <= 2048));
+        assert_eq!(
+            chunks
+                .into_iter()
+                .map(|part| &input[part])
+                .collect::<String>(),
+            input
+        );
+    }
+
+    #[test]
+    fn only_the_vision_tool_input_is_used_as_its_thumbnail() {
+        let args = json!({"image_url": "/workspace/check.jpg", "question": "Compare other.jpg."});
+        let live = Tool::from_payload(&json!({"name":"vision_analyze","args":args}), false);
+        let image = live.input_image.unwrap();
+        assert!(
+            matches!(image.source, ImageSource::Gateway(path) if path.as_ref() == "/workspace/check.jpg")
+        );
+        let stored = Tool::from_payload(
+            &json!({"name":"vision_analyze","arguments":args.to_string()}),
+            true,
+        );
+        assert!(
+            matches!(stored.input_image.unwrap().source, ImageSource::Gateway(path) if path.as_ref() == "/workspace/check.jpg")
+        );
+        assert!(
+            Tool::from_payload(&json!({"name":"terminal","args":args}), false)
+                .input_image
+                .is_none()
+        );
+        assert!(
+            Tool::from_payload(
+                &json!({"name":"vision_analyze","args":{"question":"look.jpg"}}),
+                false
+            )
+            .input_image
+            .is_none()
+        );
+    }
 }
 
 impl Desktop {

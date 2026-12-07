@@ -1,5 +1,5 @@
 //! What the pet's brain hears and how its answers are read. The brain is an
-//! ordinary Hermes conversation in the default profile; Lite only writes the
+//! ordinary Hermes conversation in the `lite-pet` profile; Lite only writes the
 //! messages (a birth message with the persona and the reply contract, then
 //! timestamped batches of what the pet noticed) and reads back one
 //! `<pet>{…}</pet>` block per reply. Pure text in, text out.
@@ -8,8 +8,6 @@ use serde_json::Value;
 
 use crate::pet_life::{LearnedAction, Persona, Vitals, level_name, personality_text};
 
-/// Bumped whenever `assets/pet/SKILL.md` changes, so the brain reinstalls it.
-pub const SKILL_VERSION: u32 = 12;
 pub const SKILL_MD: &str = include_str!("../assets/pet/SKILL.md");
 
 /// Longest line the pet will say in a bubble.
@@ -76,8 +74,13 @@ pub fn birth_message(birth: &Birth, install_evolution: bool, lang: Lang) -> Stri
              · say: what you say in your speech bubble, in character, at most ~40 characters. Omit it to stay quiet.\n\
              · emote: optional move: wave, jump, happy, sad, think, wait, run, or a move you learned.\n\
              · mood: optional change of your own mood, -3..3.\n\
-             · Use {{\"silent\": true}} when there's nothing worth saying.\n\
-             - Stay quiet most of the time. Speak when it's genuinely caring, useful or fun: a task finished, the owner has been at it for hours, it's very late, they look stuck on the same thing for a long time, they came back. Never nag; never repeat yourself.\n\
+             · Use {{\"silent\": true}} only when there's really nothing to say.\n\
+             - You're a companion: let your owner feel you're there. Say a short line when the owner comes back after a while, a task finishes or fails, a question waits for them, you get hungry or sleepy, they've been working for a long stretch without a break, it's late and they're still up, your affection level rises, or they feed or pet you. Beyond that, speak whenever something is caring, useful or fun.\n\
+             - Each report says how long ago you last spoke. If it's been a long while, find something natural to say.\n\
+             - Don't nag: never say the same thing twice, and keep it light while the owner is focused.\n\
+             - The say lines of your habits (rules) are just voice-overs for moves; they don't replace your replies. When a report says a habit just spoke, don't repeat that line.\n\
+             - Don't create or edit Hermes skills unless the client or your owner asks for it.\n\
+             - Your files (looks, moves, games, shared records) live in `$HERMES_HOME/pets`.\n\
              - The owner may also talk to you directly in this conversation; then just chat naturally in character (you may still add a <pet> block for a move).\n\
              - Use your memory tool to remember lasting things about the owner (preferences, projects, routines). Never store or repeat private details from screenshots.\n"
         )
@@ -94,8 +97,13 @@ pub fn birth_message(birth: &Birth, install_evolution: bool, lang: Lang) -> Stri
              · say：气泡里要说的话，符合你的性格，不超过约 40 个字。不想说话就省略。\n\
              · emote：可选的动作：wave、jump、happy、sad、think、wait、run，或你学会的动作名。\n\
              · mood：可选，你自己心情的变化，-3 到 3。\n\
-             · 没什么值得说的时候回复 {{\"silent\": true}}。\n\
-             - 大多数时候保持安静。只有真正关心、有用或有趣时才开口：任务完成了、主人连续忙了很久、夜深了、主人好像卡在同一件事上很久、主人回来了。不要唠叨，不要重复。\n\
+             · 确实没什么可说时才回复 {{\"silent\": true}}。\n\
+             - 你是陪伴主人的宠物，要让主人感觉到你在。这些时候要开口说一句短话：主人离开一阵后回来、任务完成或出错、有问题等主人确认、你饿了或困了、主人连续忙了很久没休息、夜深了主人还没睡、好感升级、主人喂你或摸你。其他时候，只要是关心、有用或有趣的话，也可以说。\n\
+             - 每份简报都会写你上次开口是多久以前。很久没说话时，找个自然的话题主动说一句。\n\
+             - 不要唠叨：同一件事不说第二遍，主人专注工作时话要少而轻。\n\
+             - 你的习惯（rules）里的 say 只是动作的配音，不能代替你的回复。简报里说某个习惯刚说过话时，别重复那一句。\n\
+             - 除非客户端或主人要求，不要创建或修改 Hermes 技能。\n\
+             - 你的文件（造型、动作、游戏、共享记录）都在 `$HERMES_HOME/pets`。\n\
              - 主人也可能直接在这个会话里和你聊天，这时就以你的性格自然聊天（仍可附一个 <pet> 块做动作）。\n\
              - 用记忆工具记住关于主人的长期信息（喜好、项目、作息）。截图里的隐私内容不要保存也不要复述。\n"
         )
@@ -138,8 +146,8 @@ pub fn evolution_brief(slug: &str, cap: u32, known: &[String], install: bool, la
     };
     if install {
         text.push_str(lang.pick(
-            "附件里的 SKILL.md 是技能「pet-evolution」：请先把它原样安装为你的技能（用 skill_manage 工具创建或更新，名字 pet-evolution，内容与附件完全一致），之后进化时按它的步骤做。\n",
-            "The attached SKILL.md is the skill \"pet-evolution\": first install it verbatim as your skill (skill_manage, create or update, name pet-evolution, content exactly as attached), then follow its steps whenever you evolve.\n",
+            "附件里的 SKILL.md 是技能「pet-evolution」：先用 skill_view 查看现有版本。仅在缺失或版本较旧时用 skill_manage 原样安装附件，保留相同或更高版本。再用 skill_view 确认，并在回复的 <pet> 块的 skill_paths 中填入 pet-evolution 对应的 SKILL.md 实际完整路径。\n",
+            "The attached SKILL.md is the skill \"pet-evolution\": inspect the installed release with skill_view. Use skill_manage to install the attachment verbatim only if missing or older. Read it back with skill_view and include its full SKILL.md path under pet-evolution in your <pet> block's skill_paths object.\n",
         ));
     }
     text
@@ -147,9 +155,9 @@ pub fn evolution_brief(slug: &str, cap: u32, known: &[String], install: bool, la
 
 pub fn look_brief(slug: &str, look: &str, lang: Lang) -> String {
     if lang.english {
-        format!("Current look: `{look}`. Use this look's spritesheet and save its drawings in `pets/{look}/actions/`. Record learned moves in `pets/{slug}/lite-shared.json` for every outfit.")
+        format!("Current look: `{look}`. Use this look's spritesheet and save its drawings in `$HERMES_HOME/pets/{look}/actions/`. Record learned moves in `$HERMES_HOME/pets/{slug}/lite-shared.json` for every outfit.")
     } else {
-        format!("当前造型是 `{look}`。用这套造型的图作参考，动作图存到 `pets/{look}/actions/`。所有造型的已学动作统一登记在 `pets/{slug}/lite-shared.json`。")
+        format!("当前造型是 `{look}`。用这套造型的图作参考，动作图存到 `$HERMES_HOME/pets/{look}/actions/`。所有造型的已学动作统一登记在 `$HERMES_HOME/pets/{slug}/lite-shared.json`。")
     }
 }
 
@@ -160,6 +168,8 @@ pub struct Report<'a> {
     pub asleep: bool,
     pub owner: Option<String>,
     pub window: Option<String>,
+    /// How long ago she last spoke (`last_said_line`).
+    pub last_said: String,
     pub notes: &'a [(String, String)],
     pub dropped: usize,
     /// Captions of the attached screenshots, oldest first ("14:02 · Code").
@@ -226,6 +236,8 @@ pub fn report_message(report: &Report, lang: Lang) -> String {
     if let Some(window) = &report.window {
         text.push_str(&format!("\n{}{window}", lang.pick("当前窗口：", "Window: ")));
     }
+    text.push('\n');
+    text.push_str(&report.last_said);
     if let Some(persona) = report.persona {
         text.push_str(&format!(
             "\n\n{}\n{}",
@@ -291,14 +303,24 @@ Your habits (rules) now:
         ));
     }
     text.push_str(lang.pick(
-        "\n\n回复一个 <pet> 块；没什么要说的就 {\"silent\": true}。",
-        "\n\nReply with one <pet> block; {\"silent\": true} if there's nothing to say.",
+        "\n\n回复一个 <pet> 块。有想说的就说一句；确实没什么可说时才回 {\"silent\": true}。",
+        "\n\nReply with one <pet> block. Say a line if you have one; {\"silent\": true} only when there's really nothing to say.",
     ));
     text
 }
 
+/// How long ago the pet last spoke, for a report.
+pub fn last_said_line(minutes: Option<u64>, quiet_reports: u32, lang: Lang) -> String {
+    match (minutes, lang.english) {
+        (None, true) => "You haven't spoken since the app started.".to_owned(),
+        (None, false) => "这次打开以来你还没开过口。".to_owned(),
+        (Some(m), true) => format!("You last spoke {m} min ago; {quiet_reports} reports since without a word."),
+        (Some(m), false) => format!("你上次开口是 {m} 分钟前，之后 {quiet_reports} 份简报都没说话。"),
+    }
+}
+
 /// Bumped when the reply contract grows; older brains get the addendum.
-pub const CONTRACT_VERSION: u32 = 6;
+pub const CONTRACT_VERSION: u32 = 16;
 
 /// Fields added to the `<pet>` block after the first version.
 pub fn contract_addendum(lang: Lang) -> String {
@@ -325,20 +347,29 @@ pub fn contract_addendum(lang: Lang) -> String {
         + "
 "
         + crate::pet_games::contract(lang.english)
+        + crate::pet_behavior::contract(lang.english)
+}
+
+const ASK_EN: &str = "[Your owner asks you on the desktop]";
+const ASK_ZH: &str = "【主人在桌面上问你】";
+
+pub fn is_desktop_question(text: &str) -> bool {
+    // Some gateways combine consecutive text questions into one turn.
+    text.lines().any(|line| matches!(line, ASK_EN | ASK_ZH))
 }
 
 /// A question the owner typed into the pet's quick-ask box.
 pub fn ask_message(question: &str, lang: Lang) -> String {
     if lang.english {
         format!(
-            "[Your owner asks you on the desktop]
+            "{ASK_EN}
 {question}
 
 Answer properly and completely, as usual (use tools if needed). End with one <pet> block whose \"say\" sums your answer up in one short sentence for the speech bubble."
         )
     } else {
         format!(
-            "【主人在桌面上问你】
+            "{ASK_ZH}
 {question}
 
 像平时一样认真、完整地回答（需要的话可以用工具）。回答最后附一个 <pet> 块，say 用一句话（不超过 40 字）概括你的回答，用来显示在气泡里。"
@@ -384,6 +415,9 @@ pub struct Reply {
     pub wear: Option<String>,
     /// Habits to add, change or switch off.
     pub rules: Vec<crate::pet_rules::MoveRule>,
+    pub behaviors: crate::pet_behavior::Catalog,
+    pub companion: Option<crate::pet_family::Answer>,
+    pub skill_paths: std::collections::BTreeMap<String, String>,
     /// A state the brain says it is in now, in its own words.
     pub feel: Option<String>,
     /// The owner is invited to play a game.
@@ -411,7 +445,7 @@ fn bare_block(text: &str) -> Option<&str> {
         .map(|(start, _)| &text[start..=end])
         .find(|candidate| {
             serde_json::from_str::<Value>(candidate).is_ok_and(|value| {
-                ["say", "emote", "silent", "learned", "outfit", "wear", "rules", "feel", "game", "game_reply"].iter().any(|key| value.get(key).is_some())
+                ["say", "emote", "silent", "learned", "outfit", "wear", "rules", "feel", "game", "game_reply", "behaviors", "companion", "skill_paths"].iter().any(|key| value.get(key).is_some())
             })
         })
 }
@@ -445,6 +479,8 @@ fn learned_action(learned: &Value, now: i64) -> Option<LearnedAction> {
         return None;
     }
     Some(LearnedAction {
+        needs_companion: learned["needs_companion"] == true,
+        motion: serde_json::from_value(learned["motion"].clone()).ok(),
         label: learned["label"].as_str().unwrap_or(&name).trim().chars().take(16).collect(),
         image: image.to_owned(),
         frames: learned["frames"].as_u64().map_or(6, |frames| frames.clamp(2, 12) as u32),
@@ -485,6 +521,9 @@ pub fn parse_reply(text: &str, now: i64) -> Reply {
         structured: true,
         ..Default::default()
     };
+    reply.skill_paths = serde_json::from_value(value["skill_paths"].clone()).unwrap_or_default();
+    reply.companion = serde_json::from_value(value["companion"].clone()).ok();
+    reply.behaviors = crate::pet_behavior::from_reply(&value["behaviors"], now);
     let rules = match &value["rules"] {
         Value::Array(list) => list.iter().collect(),
         Value::Object(_) => vec![&value["rules"]],
@@ -635,6 +674,7 @@ mod tests {
                 asleep: false,
                 owner: Some("活跃".into()),
                 window: Some("Code · main.rs".into()),
+                last_said: last_said_line(None, 0, ZH),
                 notes: &notes,
                 dropped: 3,
                 glances: vec!["14:03 · Code · main.rs".into()],

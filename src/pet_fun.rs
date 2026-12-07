@@ -145,9 +145,8 @@ impl Desktop {
             self.pet_want_pose("dance");
             self.pet_habit(crate::pet_rules::On::Music);
             if self.settings.display.pet.brain.notices {
-                self.pet_brain_note(
+                self.pet_brain_aside(
                     if is_english() { format!("The owner is listening to “{song}”") } else { format!("主人在听《{song}》") },
-                    false,
                 );
             }
         } else if fun.next_dance.is_some_and(|at| now >= at) {

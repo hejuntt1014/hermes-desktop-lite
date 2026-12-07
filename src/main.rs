@@ -14,6 +14,8 @@ mod media;
 mod pet;
 mod pet_egg;
 mod pet_life;
+mod pet_family;
+mod pet_behavior;
 mod pet_mind;
 mod pet_moves;
 mod pet_hd;
@@ -29,6 +31,7 @@ mod reasoning;
 mod session;
 mod session_activity;
 mod session_colors;
+mod session_timing;
 mod session_todos;
 mod settings;
 mod style;
@@ -40,6 +43,7 @@ mod voice;
 mod voice_audio;
 mod voice_live;
 mod wallpapers;
+mod winter;
 
 use anyhow::Result;
 use gpui::{AppContext, KeyBinding, Size, Styled, TitlebarOptions, WindowOptions, px};
@@ -112,14 +116,6 @@ fn main() -> Result<()> {
                     .map(|s| s.display.language)
                     .unwrap_or_default(),
             );
-            if let Err(error) =
-                cx.text_system()
-                    .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
-                        "../assets/fonts/HermesLiteDisplay.ttf"
-                    ))])
-            {
-                eprintln!("Could not load the Hermes Lite display font: {error}");
-            }
             let (open_find, next_find, previous_find) = if cfg!(target_os = "macos") {
                 ("cmd-f", "cmd-g", "cmd-shift-g")
             } else {

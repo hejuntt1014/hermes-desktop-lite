@@ -1,5 +1,5 @@
-//! The pet's brain: one ordinary Hermes conversation per pet and device in the default
-//! profile, fed by Lite. Everything the pet notices lands in a timestamped
+//! The pet's brain: one ordinary Hermes conversation per pet and device in its own
+//! `lite-pet` profile (see `pet_brain_home`), fed by Lite. Everything the pet notices lands in a timestamped
 //! inbox; a slow pump batches it into one report per cooldown (sooner for
 //! urgent things), attaches a screenshot when allowed, and reads the brain's
 //! `<pet>` block back into speech, moves and mood. The conversation is a
@@ -21,9 +21,9 @@ use uuid::Uuid;
 
 use crate::{
     i18n::is_english,
-    pet::PET_PROFILE,
+    pet::{BRAIN_PROFILE, PET_PROFILE},
     pet_life::{LearnedAction, PetSoul},
-    pet_mind::{self, Birth, Lang, Report, SKILL_VERSION},
+    pet_mind::{self, Birth, Lang, Report},
     pet_senses::{self, Focus},
     session::{Session, string},
     settings::{LaunchOptions, Prepared},
@@ -60,13 +60,14 @@ struct Waiting {
 #[derive(Clone)]
 enum Wanted {
     Pose { name: String, look: String, manual: bool },
+    Routine { name: String, look: String, context: String },
     Redraw { action: LearnedAction, look: String, manual: bool },
 }
 
 impl Wanted {
     fn target(&self) -> (&str, &str) {
         match self {
-            Self::Pose { name, look, .. } => (look, name),
+            Self::Pose { name, look, .. } | Self::Routine { name, look, .. } => (look, name),
             Self::Redraw { action, look, .. } => (look, &action.name),
         }
     }
@@ -114,6 +115,24 @@ pub(super) struct Brain {
     dirty: bool,
     /// The moves being drawn right now: (look/name key, name, label).
     teaching: Vec<(String, String, String)>,
+    charge_teaching: bool,
+    next_habit_review: Option<Instant>,
+    /// The look and household briefs last sent; resent only when they change.
+    look_told: Option<String>,
+    household_told: Option<String>,
+    planning_habits: bool,
+    /// When a report last got a spoken line back, and reports since without one.
+    last_said: Option<Instant>,
+    quiet_reports: u32,
+    /// The inbox holds something worth a report of its own (not only window
+    /// switches and songs, which ride along or wait longer).
+    noteworthy: bool,
+    /// Since when the owner has been at the computer without a break.
+    busy_since: Option<Instant>,
+    /// Minutes of that stretch already reported.
+    busy_told: u64,
+    /// The night (its evening's date) a late-night note went out for.
+    late_told: String,
     /// Learned moves being downloaded.
     fetching: HashSet<String>,
     /// Downloaded move strips by name.
@@ -151,7 +170,7 @@ impl Brain {
 }
 
 /// "🐾 小可酱的小脑袋 · DESKTOP-PC": every computer's Lite grows its own
-/// brain in the shared default profile, so the device keeps them apart.
+/// brain in the shared `lite-pet` profile, so the device keeps them apart.
 fn brain_title(name: &str) -> String {
     format!("🐾 {name}{} · {}", tr("的小脑袋"), pet_senses::device_name())
 }
@@ -205,6 +224,12 @@ fn drawn_since(name: &str) -> Option<i64> {
     }
 }
 
+const QUESTION_ID_PREFIX: &str = "pet-ask-";
+
+pub(super) fn is_question_id(id: &str) -> bool {
+    id.starts_with(QUESTION_ID_PREFIX)
+}
+
 impl Desktop {
     /// The soul on screen: an outfit maps back to the pet it belongs to.
     pub(super) fn pet_slug(&self) -> String {
@@ -243,19 +268,37 @@ impl Desktop {
 
     /// Something the pet noticed. Urgent notes are reported sooner.
     pub(super) fn pet_brain_note(&mut self, text: String, urgent: bool) {
+        if self.pet_brain_inbox(text) {
+            self.pet.brain.noteworthy = true;
+            self.pet.brain.urgent |= urgent;
+        }
+    }
+
+    /// Background noticed in passing (a window switch, a song): it rides
+    /// along with the next report and never earns one quickly by itself.
+    pub(super) fn pet_brain_aside(&mut self, text: String) {
+        self.pet_brain_inbox(text);
+    }
+
+    fn pet_brain_inbox(&mut self, text: String) -> bool {
         if !self.pet_brain_ready() {
-            return;
+            return false;
         }
         let brain = &mut self.pet.brain;
         if brain.inbox.last().is_some_and(|(_, last)| *last == text) {
-            return;
+            return false;
         }
         brain.inbox.push((now_label(), text));
         if brain.inbox.len() > INBOX_CAP {
             brain.inbox.remove(0);
             brain.dropped += 1;
         }
-        brain.urgent |= urgent;
+        true
+    }
+
+    fn pet_brain_spoke(&mut self) {
+        self.pet.brain.last_said = Some(Instant::now());
+        self.pet.brain.quiet_reports = 0;
     }
 
     pub(super) fn pet_brain_persona_changed(&mut self) {
@@ -285,6 +328,7 @@ impl Desktop {
         let brain = &mut self.pet.brain;
         brain.creating = None;
         brain.waiting = None;
+        brain.owner_turn = false;
         brain.attach_failures = 0;
         brain.fetching.clear();
         brain.glancing = false;
@@ -298,9 +342,15 @@ impl Desktop {
         }
         self.pet_outfit_pending(cx);
         self.pet_share_tick(cx);
+        self.pet_household_beat(cx);
         self.pet_habits_tick();
         self.pet_games_tick(cx);
         if !self.pet_brain_ready() {
+            return;
+        }
+        self.pet_brain_senses(cx);
+        // Skills and conversations go to the brain's own profile: wait for it.
+        if !self.pet_brain_home_ready(cx) {
             return;
         }
         self.pet_check_skill(PetSkill::Games, cx);
@@ -308,7 +358,6 @@ impl Desktop {
         if evolve {
             self.pet_check_skill(PetSkill::Evolution, cx);
         }
-        self.pet_brain_senses(cx);
         let Some(key) = self.pet_brain_key().map(str::to_owned) else {
             if self.pet.brain.creating.is_none() {
                 self.pet_brain_create();
@@ -319,7 +368,8 @@ impl Desktop {
             return;
         }
         self.pet_brain_title(&key, cx);
-        self.pet_brain_read(&key);
+        self.pet_brain_read(&key, cx);
+        self.send_legacy_pet_questions(cx);
         if self.pet.brain.waiting.is_some() || self.pet.brain.owner_turn {
             return;
         }
@@ -332,26 +382,29 @@ impl Desktop {
             self.pet_brain_birth(&key, cx);
             return;
         }
-        let soul = &self.settings.display.pet.souls[&self.pet_slug()];
-        let games_attachment = self.pet.skills.use_attachment(PetSkill::Games)
-            && soul.games_skill < crate::pet_games::SKILL_VERSION;
-        let legacy_evolution = self.pet.skills.use_attachment(PetSkill::Evolution);
-        let evolution_attachment = evolve && legacy_evolution && soul.skill_version < SKILL_VERSION;
+        if !session.queued.is_empty() { return; }
+        let games_attachment = self.pet.skills.needs_attachment(PetSkill::Games);
+        let evolution_attachment = evolve && self.pet.skills.needs_attachment(PetSkill::Evolution);
         let send_skill = games_attachment || evolution_attachment;
-        if !send_skill && self.pet.brain.inbox.is_empty() && !self.pet.brain.persona_dirty {
+        if !send_skill && !self.pet.brain.noteworthy && !self.pet.brain.persona_dirty {
             self.pet_teach_wanted(cx);
             if self.pet.brain.waiting.is_some() {
                 return;
             }
         }
+        if self.pet_household_request(cx) { return; }
         let level_up = self.pet_brain_level_up();
+        let plan = self.pet_routines_needing_habits();
+        let family_changed = self.pet_family_brief() != self.pet.brain.household_told;
         let brain = &self.pet.brain;
         let cooldown = Duration::from_secs(u64::from(self.settings.display.pet.brain.report_secs.max(30)));
         let since = brain.last_sent.map_or(Duration::MAX, |at| at.elapsed());
-        let due = (send_skill || !brain.inbox.is_empty() || brain.persona_dirty)
-            && (since >= cooldown || ((brain.urgent || level_up) && since >= URGENT_GAP));
+        // Only window switches and songs: worth a report after a longer wait.
+        let asides = !brain.inbox.is_empty() && since >= cooldown * 3;
+        let due = (send_skill || brain.noteworthy || asides || brain.persona_dirty || family_changed || !plan.is_empty())
+            && (since >= cooldown || ((brain.urgent || level_up || !plan.is_empty()) && since >= URGENT_GAP));
         if due && !brain.glancing {
-            self.pet_brain_report(&key, cx);
+            self.pet_brain_report(&key, &plan, cx);
         }
     }
 
@@ -362,7 +415,7 @@ impl Desktop {
     fn pet_brain_create(&mut self) {
         let slug = self.pet_slug();
         let mut params = hermes_client_core::create(self.canonical, &Uuid::new_v4().to_string());
-        params["profile"] = json!(PET_PROFILE);
+        params["profile"] = json!(BRAIN_PROFILE);
         if let Some(title) = self.pet_brain_wanted_title(None) {
             params["title"] = json!(title);
         }
@@ -391,18 +444,18 @@ impl Desktop {
             .to_owned();
         let mut session = Session::default();
         session.replace_snapshot(response, self.canonical, false);
-        session.profile = PET_PROFILE.to_owned();
+        session.profile = BRAIN_PROFILE.to_owned();
         if !self.canonical {
             session.epoch = self.process_epoch.clone();
         }
         session.parked.extend(self.unbound.remove(runtime).unwrap_or_default());
         self.sessions.insert(key.clone(), session);
-        self.end_attach(&key);
+        self.end_attach(&key, cx);
         self.aliases.insert(runtime.to_owned(), key.clone());
         let soul = self.settings.display.pet.souls.entry(slug).or_default();
         soul.brain_session = Some(key.clone());
+        soul.brain_profile = BRAIN_PROFILE.to_owned();
         soul.brain_born = false;
-        soul.skill_version = 0;
         self.pet.brain.attach_failures = 0;
         self.persist(cx);
         self.pet.brain.titled = false;
@@ -442,7 +495,7 @@ impl Desktop {
         let Some(gateway) = self.gateway.clone() else { return };
         let title = title.to_owned();
         let id = key.to_owned();
-        let job = self.runtime.spawn(async move { gateway.patch_session(&id, PET_PROFILE, json!({"title": title})).await });
+        let job = self.runtime.spawn(async move { gateway.patch_session(&id, BRAIN_PROFILE, json!({"title": title})).await });
         // The gateway announces the new title (session.updated); the list follows.
         cx.background_executor().spawn(async move { let _ = job.await; }).detach();
     }
@@ -451,7 +504,7 @@ impl Desktop {
     fn pet_brain_attached(&mut self, key: &str) -> bool {
         let session = self.sessions.entry(key.to_owned()).or_default();
         if session.profile.is_empty() {
-            session.profile = PET_PROFILE.to_owned();
+            session.profile = BRAIN_PROFILE.to_owned();
         }
         if session.attached {
             self.pet.brain.attach_failures = 0;
@@ -489,9 +542,20 @@ impl Desktop {
             return;
         }
         self.pet.brain.waiting = Some(Waiting { since: Instant::now() });
+        self.pet.brain.planning_habits = false;
         self.pet.brain.last_sent = Some(Instant::now());
-        let prepared = Prepared {
-            id: Uuid::new_v4().to_string(),
+        let text = self.pet_paths(&text);
+        self.start_submission(key.to_owned(), Self::prepare_pet_message(text, files), cx);
+    }
+
+    fn prepare_pet_message(text: String, files: Vec<PathBuf>) -> Prepared {
+        let id = if pet_mind::is_desktop_question(&text) {
+            format!("{QUESTION_ID_PREFIX}{}", Uuid::new_v4())
+        } else {
+            Uuid::new_v4().to_string()
+        };
+        Prepared {
+            id,
             text,
             legacy: false,
             launch: LaunchOptions::default(),
@@ -502,23 +566,22 @@ impl Desktop {
             picture_urls: Default::default(),
             queued: false,
             skill: None,
-        };
-        self.start_submission(key.to_owned(), prepared, cx);
+        }
     }
 
-    fn pet_skill_file() -> Option<PathBuf> {
+    fn pet_skill_file(&self) -> Option<PathBuf> {
         let dir = std::env::temp_dir().join("hermes-pet-skill");
         std::fs::create_dir_all(&dir).ok()?;
         let path = dir.join("SKILL.md");
-        std::fs::write(&path, pet_mind::SKILL_MD).ok()?;
+        std::fs::write(&path, self.pet_paths(pet_mind::SKILL_MD)).ok()?;
         Some(path)
     }
 
-    fn pet_games_skill_file() -> Option<PathBuf> {
+    fn pet_games_skill_file(&self) -> Option<PathBuf> {
         let dir = std::env::temp_dir().join("hermes-pet-skill");
         std::fs::create_dir_all(&dir).ok()?;
         let path = dir.join("pet-games-SKILL.md");
-        std::fs::write(&path, crate::pet_games::SKILL_MD).ok()?;
+        std::fs::write(&path, self.pet_paths(crate::pet_games::SKILL_MD)).ok()?;
         Some(path)
     }
 
@@ -528,8 +591,8 @@ impl Desktop {
         let look = self.pet_look();
         let soul = self.pet_soul().clone();
         let Some(persona) = soul.persona.as_ref() else { return };
-        let files: Vec<_> = if prefs.evolve && self.pet.skills.use_attachment(PetSkill::Evolution) {
-            Self::pet_skill_file().into_iter().collect()
+        let files: Vec<_> = if prefs.evolve && self.pet.skills.needs_attachment(PetSkill::Evolution) {
+            self.pet_skill_file().into_iter().collect()
         } else {
             Vec::new()
         };
@@ -547,19 +610,23 @@ impl Desktop {
             installs, lang(),
         );
         if prefs.evolve {
+            let brief = pet_mind::look_brief(&slug, &look, lang());
             text.push_str("\n\n");
-            text.push_str(&pet_mind::look_brief(&slug, &look, lang()));
+            text.push_str(&brief);
+            self.pet.brain.look_told = Some(brief);
         }
         text.push_str("\n\n");
         text.push_str(&crate::pet_games::skill_brief(&slug, is_english(), false));
         let soul = self.pet_soul();
         soul.brain_born = true;
-        if installs {
-            soul.skill_version = SKILL_VERSION;
-        }
         soul.announced_level = soul.vitals.level();
         soul.contract = pet_mind::CONTRACT_VERSION;
+        // A new brain has heard none of these yet: the next report restates them.
+        soul.rules_told.clear();
+        soul.games_told.clear();
+        self.pet.brain.household_told = None;
         self.pet.brain.persona_dirty = false;
+        if installs { self.pet.skills.sent_attachment(PetSkill::Evolution); }
         self.persist(cx);
         self.pet_brain_send(key, text, files, cx);
         // A new pet learns all her desktop moves straight away, one per turn,
@@ -570,7 +637,7 @@ impl Desktop {
     /// Queue every desktop move she doesn't know yet.
     pub(super) fn pet_want_all_poses(&mut self) {
         for (name, ..) in crate::pet_life::POSES {
-            self.pet_want_pose(name);
+            if !matches!(name, "crawl" | "tiptoe" | "wash_face" | "offer_paw" | "hold_companion") { self.pet_want_pose(name); }
         }
     }
 
@@ -595,7 +662,26 @@ impl Desktop {
         true
     }
 
-    fn pet_brain_report(&mut self, key: &str, cx: &mut Context<Self>) {
+    fn pet_routines_needing_habits(&self) -> Vec<String> {
+        if !self.settings.display.pet.play.habits || self.pet.brain.next_habit_review.is_some_and(|t| Instant::now() < t) {
+            return Vec::new();
+        }
+        let Some(soul) = self.settings.display.pet.souls.get(&self.pet_slug()) else { return Vec::new() };
+        self.pet_habit_routines().into_iter().filter(|(id, _)| self.pet_action_available(id)
+            && !soul.rules.iter().any(|r| r.play == *id)).map(|(id, label)| format!("{id} ({label})")).collect()
+    }
+
+    fn pet_habit_routines(&self) -> Vec<(String, String)> {
+        let mut routines = self.pet_routine_labels();
+        if self.pet_companion_present() {
+            routines.extend([("family.nuzzle", "Nuzzle / 蹭蹭"), ("family.share", "Share a treat / 分零食")]
+                .map(|(id,label)| (id.to_owned(),label.to_owned())));
+        }
+        if self.visible_members().len()>1 {routines.push(("family.play_all".into(),"大家一起玩 / Play together".into()));}
+        routines
+    }
+
+    fn pet_brain_report(&mut self, key: &str, plan: &[String], cx: &mut Context<Self>) {
         let prefs = self.settings.display.pet.brain.clone();
         let slug = self.pet_slug();
         let look = self.pet_look();
@@ -611,13 +697,12 @@ impl Desktop {
         let window = self.pet.brain.reported_focus.clone().filter(|_| prefs.window);
         let soul = self.pet_soul().clone();
         let now = unix_now();
-        let skill_stale = prefs.evolve && self.pet.skills.use_attachment(PetSkill::Evolution)
-            && soul.skill_version < SKILL_VERSION;
+        let skill_stale = prefs.evolve && self.pet.skills.needs_attachment(PetSkill::Evolution);
         let mut evolution = None;
         let mut files = Vec::new();
         let mut installs_evolution = false;
         if skill_stale {
-            if let Some(path) = Self::pet_skill_file() {
+            if let Some(path) = self.pet_skill_file() {
                 files.push(path);
                 installs_evolution = true;
                 evolution = Some(pet_mind::evolution_brief(
@@ -629,14 +714,13 @@ impl Desktop {
                 ));
             }
         } else if prefs.evolve
-            && (self.pet.skills.evolution_installed()
-                || self.pet.skills.use_attachment(PetSkill::Evolution) && soul.skill_version >= SKILL_VERSION)
+            && self.pet.skills.evolution_installed()
             && self.pet.brain.urgent
-            && prefs.evolutions_left(soul.evolutions_this_month(now)).is_none_or(|left| left > 0)
+            && prefs.evolutions_left(soul.evolution_slots_used(now)).is_none_or(|left| left > 0)
             && soul.announced_level > 0
             && self.pet.brain.inbox.iter().any(|(_, note)| note.contains("Lv"))
         {
-            let left = prefs.evolutions_left(soul.evolutions_this_month(now));
+            let left = prefs.evolutions_left(soul.evolution_slots_used(now));
             evolution = Some(match (left, is_english()) {
                 (None, true) => "You may learn one new move now if you like (pet-evolution skill).".to_owned(),
                 (None, false) => "如果你愿意，现在可以学一个新动作（用 pet-evolution 技能）。".to_owned(),
@@ -656,17 +740,25 @@ impl Desktop {
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         let addendum = (soul.contract < pet_mind::CONTRACT_VERSION).then(|| pet_mind::contract_addendum(lang()));
         // No habits yet but moves to give them: say so once, so she sets some.
-        let habits_now = match crate::pet_rules::summary(&soul.rules, is_english()) {
+        let mut habits_now = match crate::pet_rules::summary(&soul.rules, is_english()) {
             none if none.is_empty() && !soul.learned.is_empty() => tr("（还没有，给你会的动作配几条吧）").to_owned(),
             summary => summary,
         };
+        let routines: Vec<_> = self.pet_habit_routines().into_iter()
+            .filter(|(id, _)| self.pet_action_available(id))
+            .map(|(id, label)| format!("- {id} ({label})"))
+            .collect();
+        if !routines.is_empty() {
+            habits_now.push_str(if is_english() { "\nAvailable routines (emote or rules.play):\n" }
+                else { "\n可调用的组合动作（emote 或 rules.play）：\n" });
+            habits_now.push_str(&routines.join("\n"));
+        }
         let habits = (habits_now != soul.rules_told).then(|| habits_now.clone());
         let games_now = self.pet_games_catalog();
         let games = (!games_now.is_empty() && games_now != soul.games_told).then(|| games_now.clone());
-        let games_skill_stale = self.pet.skills.use_attachment(PetSkill::Games)
-            && soul.games_skill < crate::pet_games::SKILL_VERSION;
+        let games_skill_stale = self.pet.skills.needs_attachment(PetSkill::Games);
         let mut games_skill = None;
-        if games_skill_stale && let Some(path) = Self::pet_games_skill_file() {
+        if games_skill_stale && let Some(path) = self.pet_games_skill_file() {
             files.push(path);
             games_skill = Some(crate::pet_games::skill_brief(&slug, is_english(), true));
         }
@@ -680,6 +772,14 @@ impl Desktop {
         let notes = std::mem::take(&mut brain.inbox);
         let dropped = std::mem::take(&mut brain.dropped);
         brain.urgent = false;
+        brain.noteworthy = false;
+        let last_said = pet_mind::last_said_line(
+            brain.last_said.map(|at| at.elapsed().as_secs() / 60),
+            brain.quiet_reports,
+            lang(),
+        );
+        // Counted as quiet until her reply says something.
+        brain.quiet_reports += 1;
         let persona = std::mem::take(&mut brain.persona_dirty).then_some(()).and(soul.persona.as_ref());
         let mut text = pet_mind::report_message(
             &Report {
@@ -688,6 +788,7 @@ impl Desktop {
                 asleep,
                 owner,
                 window,
+                last_said,
                 notes: &notes,
                 dropped,
                 glances: glances.iter().map(|(_, caption)| caption.clone()).collect(),
@@ -701,52 +802,101 @@ impl Desktop {
             },
             lang(),
         );
-        if prefs.evolve {
-            text.push_str("\n");
-            text.push_str(&pet_mind::look_brief(&slug, &look, lang()));
+        let look_now = prefs.evolve.then(|| pet_mind::look_brief(&slug, &look, lang()));
+        if look_now != self.pet.brain.look_told {
+            if let Some(brief) = &look_now {
+                text.push_str("\n");
+                text.push_str(brief);
+            }
+            self.pet.brain.look_told = look_now;
         }
         {
             let soul = self.pet_soul();
             soul.contract = pet_mind::CONTRACT_VERSION;
             soul.rules_told = habits_now;
             soul.games_told = games_now;
-            if games_skill.is_some() {
-                soul.games_skill = crate::pet_games::SKILL_VERSION;
-            }
             if diary {
                 soul.diary_asked = today;
             }
         }
+        let family_now = self.pet_family_brief();
+        if family_now != self.pet.brain.household_told {
+            if let Some(family) = &family_now { text.push_str(family); }
+            self.pet.brain.household_told = family_now;
+        }
+        if !plan.is_empty() {
+            self.pet.brain.next_habit_review = Some(Instant::now() + Duration::from_secs(3600));
+            text.push_str(crate::pet_rules::contract(is_english()));
+            text.push_str(if is_english() { "\nChoose an appropriate trigger yourself for each of these routines. Return rules now using each exact routine ID as play, a gentle chance and cooldown. Prefer a fitting moment (back, idle, busy, time, fed…) over random; a random rule should come every 60 minutes or more with chance at most 0.5, and different routines shouldn't all share one trigger. Preserve all existing and disabled habits.\n" }
+                else { "\n请你按自己的性格，为下面每个玩法选一条合适的触发条件，本次用 rules 返回，play 填完整玩法 ID。安排温和的概率和冷却。优先挑合适的时机（back、idle、busy、time、fed……），少用 random；用 random 时 every 至少 60 分钟、chance 不超过 0.5，不要让好几个玩法都用同一种触发。保留已有、停用和删除的习惯。\n" });
+            text.push_str(&plan.join("\n"));
+        }
         files.extend(glances.into_iter().map(|(path, _)| path));
         if installs_evolution {
-            self.pet_soul().skill_version = SKILL_VERSION;
+            self.pet.skills.sent_attachment(PetSkill::Evolution);
         }
-        if installs_evolution || games_skill.is_some() {
-            self.persist(cx);
-        }
+        if games_skill.is_some() { self.pet.skills.sent_attachment(PetSkill::Games); }
         self.pet_brain_send(key, text, files, cx);
+        self.pet.brain.planning_habits = !plan.is_empty();
     }
 
-    /// The owner asked the pet something from its quick-ask box: the brain
-    /// answers in its own conversation. Returns false when it can't take the
-    /// question right now (no brain yet, or it is busy thinking).
-    pub(super) fn pet_brain_ask(&mut self, question: &str, cx: &mut Context<Self>) -> bool {
-        self.pet_brain_ask_with(question, Vec::new(), cx)
+    fn quick_ask_target(&self) -> Result<(&str, &str), &'static str> {
+        if !self.settings.display.pet.brain.enabled {
+            return Err(tr("请先在桌面宠物设置中开启大脑"));
+        }
+        if self.out.is_none() {
+            return Err(tr("网关未连接，连接后按 Enter 提问"));
+        }
+        let connecting = tr("正在连接宠物大脑，连上后按 Enter 提问");
+        let key = self.pet_brain_key().ok_or(connecting)?;
+        let session = self.sessions.get(key).filter(|s| s.attached && !s.runtime.is_empty()).ok_or(connecting)?;
+        Ok((key, &session.runtime))
+    }
+
+    pub(super) fn pet_submit_question(&mut self, question: &str) -> bool {
+        let Ok((key, runtime)) = self.quick_ask_target() else { return false };
+        let params = json!({
+            "session_id": runtime,
+            "profile": BRAIN_PROFILE,
+            "text": pet_mind::ask_message(question, lang()),
+            "submission_id": format!("{QUESTION_ID_PREFIX}{}", Uuid::new_v4()),
+        });
+        self.pet_call("prompt.submit", params, PetCall::QuickAsk(key.to_owned()))
+    }
+
+    // Migrate questions saved by older clients using the same submission path.
+    fn send_legacy_pet_questions(&mut self, cx: &mut Context<Self>) {
+        if self.pet_soul().legacy_questions.is_empty() { return; }
+        let mut old = std::mem::take(&mut self.pet_soul().legacy_questions);
+        while let Some(question) = old.front() {
+            if !self.pet_submit_question(question) { break; }
+            old.pop_front();
+        }
+        self.pet_soul().legacy_questions = old;
+        self.persist(cx);
+    }
+
+    pub(super) fn pet_question_started(&mut self, key: &str) {
+        if self.pet_brain_key() == Some(key) { self.pet.brain.asking = true; }
+    }
+
+    fn pet_brain_send_question(&mut self, key: &str, question: &str, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.pet.brain.asking = true;
+        self.pet_brain_send(key, pet_mind::ask_message(question, lang()), files, cx);
     }
 
     /// Ask the brain something on the owner's behalf, with attachments.
     pub(super) fn pet_brain_ask_with(&mut self, question: &str, files: Vec<PathBuf>, cx: &mut Context<Self>) -> bool {
         let Some(key) = self.pet_brain_idle() else { return false };
-        self.pet.brain.asking = true;
-        self.pet_brain_send(&key, pet_mind::ask_message(question, lang()), files, cx);
+        self.pet_brain_send_question(&key, question, files, cx);
         true
     }
 
     /// Tell the brain something on the owner's behalf; its reply is read
     /// like any other. False when it can't take a message right now.
-    pub(super) fn pet_brain_tell(&mut self, text: String, cx: &mut Context<Self>) -> bool {
+    pub(super) fn pet_brain_tell(&mut self, text: String, files: Vec<PathBuf>, cx: &mut Context<Self>) -> bool {
         let Some(key) = self.pet_brain_idle() else { return false };
-        self.pet_brain_send(&key, text, Vec::new(), cx);
+        self.pet_brain_send(&key, text, files, cx);
         true
     }
 
@@ -777,23 +927,32 @@ impl Desktop {
 
     /// The brain conversation, when it can take a message right now.
     fn pet_brain_idle(&self) -> Option<String> {
-        if !self.pet_brain_ready() {
-            return None;
-        }
-        let key = self.pet_brain_key()?.to_owned();
-        let idle = self.sessions.get(&key).is_some_and(|session| {
-            session.attached && !session.running && !session.submitting && !session.loading
-        });
-        (idle && self.pet.brain.waiting.is_none()).then_some(key)
+        if !self.pet_brain_ready() { return None; }
+        let key = self.pet_brain_key()?;
+        let session = self.sessions.get(key)?;
+        (session.attached && !session.running && !session.submitting && !session.loading
+            && !session.uncertain && !self.pet.brain.owner_turn && self.pet.brain.waiting.is_none())
+            .then(|| key.to_owned())
+    }
+
+    pub(super) fn pet_quick_hint(&self) -> &'static str {
+        self.quick_ask_target().err().unwrap_or_else(|| tr("Enter 问它，回答会冒泡 · 点气泡看完整回答"))
     }
 
     /// The owner asks the pet to learn a pose now (Settings → moves).
-    pub(super) fn pet_brain_teach(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
-        let Some(&(name, zh, en, prompt, frames)) = crate::pet_life::pose(name) else { return false };
+    fn pet_brain_teach(&mut self, name: &str, routine: Option<&str>, cx: &mut Context<Self>) -> bool {
+        if self.settings.display.pet.brain.evolve && !self.pet.skills.evolution_installed() { return false; }
+        let (zh, en, prompt, frames) = match (crate::pet_life::pose(name), routine) {
+            (Some(&(_, zh, en, prompt, frames)), _) => (zh, en, prompt, frames),
+            (None, Some(brief)) => (name, name, brief, 6),
+            _ => return false,
+        };
         let Some(key) = self.pet_brain_idle() else { return false };
         let look = self.pet_look();
         let soul = self.pet_slug();
-        let text = if is_english() {
+        let text = if let Some(brief) = routine {
+            format!("Use pet-evolution to draw the owner pose `{name}` for look `{look}`, {frames} frames. Drawing: {prompt}. Role in the routine: {brief}. Keep its exact ID. Use this look's reference sheet, record learned in $HERMES_HOME/pets/{soul}/lite-shared.json and return learned with look={look}. A travel step needs a right-facing seamless gait. Preserve the routine and its rules.")
+        } else if is_english() {
             format!(
                 "Your owner wants you to learn a new move \"{en}\": name it `{name}`, {frames} frames, drawing: {prompt}. Draw it on the look you wear now (slug `{look}`, reference: the first cell of $HERMES_HOME/pets/{look}/spritesheet.webp). Learn it now with the pet-evolution skill (this one doesn't count against any limit), record it in $HERMES_HOME/pets/{soul}/lite-shared.json (skill step 5), then include the learned field with \"look\": \"{look}\" and the same \"learned_at\" in your <pet> block, plus a rule or two in \"rules\" for when you do it by yourself."
             )
@@ -802,7 +961,11 @@ impl Desktop {
                 "主人想让你学一个新动作「{zh}」：name 用 `{name}`，{frames} 帧，画面：{prompt}。照你现在穿的造型画（slug `{look}`，参考 $HERMES_HOME/pets/{look}/spritesheet.webp 的第一格）。请现在就按 pet-evolution 技能学（这次不占次数上限），学完按技能第 5 步记到 $HERMES_HOME/pets/{soul}/lite-shared.json，再在 <pet> 块里带上 learned 字段，加上 \"look\": \"{look}\" 和同一个 \"learned_at\"，再用 rules 字段给它配一两条自己做的时机。"
             )
         };
+        let text = if matches!(name, "offer_paw" | "hold_companion") {
+            format!("{text}\nThis companion gesture must set needs_companion:true in the learned reply and shared record.")
+        } else { text };
         self.pet_teach_sent(&look, name, if is_english() { en } else { zh });
+        self.pet.brain.charge_teaching = routine.is_some();
         self.pet_brain_send(&key, text, Vec::new(), cx);
         self.pet_say(
             if is_english() { format!("Off to learn “{en}”~") } else { format!("我去学「{zh}」啦～") },
@@ -832,7 +995,16 @@ impl Desktop {
             let today = chrono::Local::now().format("%Y-%m-%d").to_string();
             self.pet_soul().write_diary(today, text);
         }
-        if !reply.rules.is_empty() && crate::pet_rules::apply(&mut self.pet_soul().rules, reply.rules.clone()) {
+        if !reply.behaviors.is_empty() && crate::pet_behavior::merge(&mut self.pet_soul().behaviors, &reply.behaviors) {
+            self.pet.share.soon();
+            self.pet.brain.dirty = true;
+        }
+        let mut rules = reply.rules.clone();
+        if std::mem::take(&mut self.pet.brain.planning_habits) {
+            let known = &self.pet_soul().rules;
+            rules.retain(|r| !known.iter().any(|k| k.id == r.id || k.play == r.play));
+        }
+        if !rules.is_empty() && crate::pet_rules::apply(&mut self.pet_soul().rules, rules) {
             // She already knows what she just wrote.
             let told = crate::pet_rules::summary(&self.pet_soul().rules, is_english());
             self.pet_soul().rules_told = told;
@@ -847,14 +1019,43 @@ impl Desktop {
         }
     }
 
+    fn pet_reply_actions(&mut self, reply: &pet_mind::Reply, requested: bool, free_drawing: bool, cx: &mut Context<Self>) {
+        let look = self.pet_look();
+        let drawings: Vec<_> = reply.learned.iter().filter(|a| a.look.is_empty() || a.look == look)
+            .map(|a| a.name.clone()).collect();
+        // Redraws for other looks and explicitly taught poses have no evolution cost.
+        let mut charged=free_drawing;
+        for drawing in &reply.learned {
+            let new_evolution=!charged && !self.pet_soul().learned.iter().any(|a|a.name==drawing.name);
+            self.pet_learn(drawing.clone(),new_evolution,cx);
+            charged |= new_evolution;
+        }
+        use crate::pet_family::CareCommand::*;
+        let command=reply.companion.as_ref();
+        if command.and_then(|a|a.care).is_some_and(|care|matches!(care,Feed|Play|Share|Rest|Nuzzle|Hug)) {return;}
+        let partner=command.filter(|a|a.care.is_none()).map(|a|a.ticket.clone());
+        if drawings.is_empty() {
+            if let Some(action) = &reply.emote {
+                let mut play=|this:&mut Self| {
+                    if requested { this.pet_perform(action,action,cx); } else {this.pet_request_action(action);}
+                };
+                if let Some(id)=&partner {if self.visible_members().contains(id) { self.with_member(id,play); }}
+                else {play(self);}
+            }
+        } else if !drawings.iter().any(|name| self.pet_waits_for_drawing(name)) && let Some(action) = reply.emote.as_ref().or_else(|| drawings.first()) {
+            self.pet.care.queued_emote = Some(super::pet_care::PendingPerformance {
+                action: action.clone(), look, drawings, partner, until: Instant::now() + Duration::from_secs(120),
+            });
+        }
+    }
+
     fn pet_brain_answered(&mut self, key: &str, payload: &Value, cx: &mut Context<Self>) {
         self.pet_soul().vitals.love(0.8);
         let answer = string(payload, "text");
         let reply = pet_mind::parse_reply(answer, unix_now());
         self.pet_brain_extras(&reply);
-        if let Some(emote) = &reply.emote {
-            self.pet_play_emote(emote);
-        }
+        self.pet_household_answer(reply.companion.as_ref(), cx);
+        self.pet_reply_actions(&reply, true, false, cx);
         let said = reply.say.or_else(|| pet_mind::gist(answer)).unwrap_or_else(|| tr("想好啦，点我看看～").to_owned());
         // The answer stays up until it is read; tapping it opens the full reply.
         self.pet_say(said, Some(key.to_owned()), BubbleKind::Answer);
@@ -866,7 +1067,7 @@ impl Desktop {
 
     /// Watch the brain conversation between turns: notice the owner chatting
     /// with the pet directly, and give up on a reply that never comes.
-    fn pet_brain_read(&mut self, key: &str) {
+    fn pet_brain_read(&mut self, key: &str, cx: &mut Context<Self>) {
         let Some(session) = self.sessions.get(key) else { return };
         let busy = session.running || session.submitting;
         let failed = session.error.is_some() || session.turn_error.is_some();
@@ -883,8 +1084,10 @@ impl Desktop {
         if brain.waiting.as_ref().is_some_and(|waiting| waiting.since.elapsed() > limit || failed) {
             brain.waiting = None;
             brain.owner_turn = false;
+            brain.asking = false;
             // A drawing that errored or never answered counts as a failure.
             self.pet_teach_settled(&[]);
+            self.pet_handle_family_job(None, cx);
         }
     }
 
@@ -896,12 +1099,22 @@ impl Desktop {
             return;
         }
         // Whatever was being drawn is finished (learned) or failed.
-        let learned: Vec<String> = pet_mind::parse_reply(string(payload, "text"), unix_now()).learned.into_iter().map(|action| action.name).collect();
+        let reply = pet_mind::parse_reply(string(payload,"text"),unix_now());
+        let look = self.pet_look();
+        let learned: Vec<_> = reply.learned.iter().map(|a| move_key(if a.look.is_empty() { &look } else { &a.look }, &a.name)).collect();
+        let free_drawing=!self.pet.brain.teaching.is_empty() && !std::mem::take(&mut self.pet.brain.charge_teaching);
         self.pet_teach_settled(&learned);
         let owner_turn = std::mem::take(&mut self.pet.brain.owner_turn) || self.pet.brain.waiting.is_none();
-        let asked = std::mem::take(&mut self.pet.brain.asking);
+        let started_as_question = std::mem::take(&mut self.pet.brain.asking);
+        let asked = payload["persisted_turn"]["submission_id"].as_str()
+            .or_else(|| payload["submission_id"].as_str())
+            .is_some_and(is_question_id) || started_as_question;
         let game_asked = std::mem::take(&mut self.pet.brain.game_asking);
         self.pet.brain.waiting = None;
+        if let Some(session) = self.sessions.get(key) {
+            self.pet.skills.confirm_attachments(session, &reply.skill_paths);
+        }
+        if self.pet_handle_family_job(reply.companion.as_ref(),cx) {return;}
         if game_asked {
             let answer = string(payload, "text");
             let reply = pet_mind::parse_reply(answer, unix_now());
@@ -911,7 +1124,7 @@ impl Desktop {
             };
             self.pet_game_answer(reply.game_reply.clone().or_else(|| reply.say.clone().map(Value::from)).or_else(fallback));
             if let Some(emote) = &reply.emote {
-                self.pet_play_emote(emote);
+                self.pet_request_action(emote);
             }
             if reply.game_reply.is_some()
                 && let Some(say) = reply.say
@@ -922,6 +1135,7 @@ impl Desktop {
             return;
         }
         if asked {
+            self.pet_brain_spoke();
             self.pet_brain_answered(key, payload, cx);
             return;
         }
@@ -933,8 +1147,10 @@ impl Desktop {
         if answer.trim().is_empty() {
             return;
         }
+        if owner_turn || reply.say.is_some() {
+            self.pet_brain_spoke();
+        }
         self.pet_brain_title(key, cx);
-        let reply = pet_mind::parse_reply(answer, unix_now());
         if owner_turn && !reply.structured {
             self.schedule_save(cx);
             return;
@@ -943,12 +1159,8 @@ impl Desktop {
             self.pet_soul().vitals.nudge_mood(mood);
         }
         self.pet_brain_extras(&reply);
-        for learned in reply.learned.clone() {
-            self.pet_learn(learned, cx);
-        }
-        if let Some(emote) = &reply.emote {
-            self.pet_play_emote(emote);
-        }
+        self.pet_household_answer(reply.companion.as_ref(), cx);
+        self.pet_reply_actions(&reply, owner_turn, free_drawing, cx);
         if let Some(say) = reply.say {
             // Tapping what the pet said opens its conversation, to answer it.
             self.pet_say(say, Some(key.to_owned()), BubbleKind::Info);
@@ -982,6 +1194,7 @@ impl Desktop {
                 true,
             );
         }
+        self.pet_brain_stretch_and_night(idle, now);
         if !prefs.window {
             return;
         }
@@ -1000,12 +1213,44 @@ impl Desktop {
         let describe = focus.describe();
         if held >= WINDOW_SETTLE && self.pet.brain.reported_focus.as_deref() != Some(describe.as_str()) {
             self.pet.brain.reported_focus = Some(describe.clone());
-            self.pet_brain_note(
+            self.pet_brain_aside(
                 if is_english() { format!("The owner switched to {describe}") } else { format!("主人切到了「{describe}」") },
-                false,
             );
         }
         self.pet_brain_glance(&focus, describe, held, idle, now, cx);
+    }
+
+    /// A long stretch at the computer without a break (every 90 minutes of
+    /// it), and the owner still up late at night (once a night).
+    fn pet_brain_stretch_and_night(&mut self, idle: u64, now: Instant) {
+        use chrono::Timelike;
+        const STRETCH_MIN: u64 = 90;
+        if idle >= AWAY_AFTER_SECS {
+            self.pet.brain.busy_since = None;
+            self.pet.brain.busy_told = 0;
+            return;
+        }
+        let minutes = self.pet.brain.busy_since.get_or_insert(now).elapsed().as_secs() / 60;
+        if minutes >= self.pet.brain.busy_told + STRETCH_MIN {
+            self.pet.brain.busy_told = minutes;
+            self.pet_brain_note(
+                crate::i18n::format_text!(
+                    "主人已经连续用了约 {minutes} 分钟电脑，中间没离开过",
+                    "The owner has been at the computer for about {minutes} min without a break"
+                ),
+                false,
+            );
+        }
+        let local = chrono::Local::now();
+        let night = (local - chrono::Duration::hours(6)).format("%Y-%m-%d").to_string();
+        if idle < 60 && (local.hour() >= 23 || local.hour() < 5) && self.pet.brain.late_told != night {
+            let time = local.format("%H:%M");
+            self.pet.brain.late_told = night;
+            self.pet_brain_note(
+                crate::i18n::format_text!("已经 {time} 了，主人还在电脑前", "It's {time} and the owner is still at the computer"),
+                false,
+            );
+        }
     }
 
     /// Decide whether to glance at the screen now. Two triggers, both
@@ -1092,7 +1337,7 @@ impl Desktop {
         if look == self.pet_slug() { format!("{name}@") } else { format!("{look}__{name}@") }
     }
 
-    fn pet_learn(&mut self, mut action: LearnedAction, cx: &mut Context<Self>) {
+    fn pet_learn(&mut self, mut action: LearnedAction, charge:bool, cx: &mut Context<Self>) {
         if action.look.is_empty() {
             // Drawn on whatever she wears now.
             action.look = self.pet_look();
@@ -1101,10 +1346,10 @@ impl Desktop {
         self.pet_soul().teach_log.remove(&key);
         let slug = self.pet_slug();
         self.pet_note_pets_root(&action.image);
-        self.pet_soul().learn(action.clone());
+        if charge { self.pet_soul().learn(action.clone()); } else {self.pet_soul().remember_drawing(action.clone());}
         self.persist(cx);
         self.pet_share_sync(cx);
-        self.pet_fetch_move(slug, action, true, cx);
+        self.pet_fetch_move(slug, action, cx);
     }
 
     /// Moves already downloaded on this device load from disk at start.
@@ -1146,7 +1391,7 @@ impl Desktop {
             }
             let key = drawing_key(&self.pet_move_look(action), &action.name, action.learned_at);
             if !self.pet.brain.moves.contains_key(&key) && !self.pet.brain.fetching.contains(&key) {
-                self.pet_fetch_move(slug.clone(), action.clone(), false, cx);
+                self.pet_fetch_move(slug.clone(), action.clone(), cx);
             }
         }
         self.pet_queue_redraws();
@@ -1174,14 +1419,14 @@ impl Desktop {
         }
     }
 
-    fn pet_fetch_move(&mut self, slug: String, action: LearnedAction, show: bool, cx: &mut Context<Self>) {
+    fn pet_fetch_move(&mut self, slug: String, action: LearnedAction, cx: &mut Context<Self>) {
         let Some(gateway) = self.gateway.clone() else { return };
         let look = self.pet_move_look(&action);
         let key = drawing_key(&look, &action.name, action.learned_at);
         let file = self.pet_move_file(&look, &action.name, action.learned_at);
         let stem = self.pet_move_stem(&look, &action.name);
         let current = move_key(&look, &action.name);
-        self.pet.brain.fetching.insert(key.clone());
+        if self.pet.brain.moves.contains_key(&key) || !self.pet.brain.fetching.insert(key.clone()) { return; }
         let path = action.image.clone();
         let epoch = self.pet.connection_epoch;
         let dir = self.pet_cache_dir("pet-moves").map(|dir| dir.join(&slug));
@@ -1203,6 +1448,11 @@ impl Desktop {
                 this.pet.brain.fetching.remove(&key);
                 let bytes = match result {
                     Ok(Ok(url)) => crate::pet::data_uri_bytes(&url).ok_or_else(|| "bad data URL".to_owned()),
+                    Ok(Err(error)) if crate::gateway::is_not_found(&error) && this.pet_waits_for_drawing(&action.name)
+                        && this.pet_look() == look && this.pet_brain_ready() && this.settings.display.pet.brain.evolve => {
+                        this.pet_redraw_now(&action.name, cx);
+                        return;
+                    }
                     Ok(Err(error)) => Err(format!("{error:#}")),
                     Err(error) => Err(error.to_string()),
                 };
@@ -1210,7 +1460,13 @@ impl Desktop {
                     Ok(bytes) => bytes,
                     // Quietly: the next sync tries again, and a banner here only
                     // shoves the page around.
-                    Err(_) => return,
+                    Err(error) => {
+                        if this.pet_look() == look && this.pet_waits_for_drawing(&action.name) {
+                            this.pet_stop_routine();
+                            this.pet_say(error, None, BubbleKind::Info);
+                        }
+                        return;
+                    }
                 };
                 if let Some(dir) = dir {
                     let _ = std::fs::create_dir_all(&dir);
@@ -1235,10 +1491,6 @@ impl Desktop {
                 this.pet_sync_moves(cx);
                 if this.pet_look() == look {
                     this.pet_redecode(cx);
-                    // Just learned: show it off. Catching up on old drawings: quietly.
-                    if show {
-                        this.pet.care.queued_emote = Some(action.name.clone());
-                    }
                 }
             });
         })
@@ -1281,7 +1533,7 @@ impl Desktop {
             .unwrap_or_default();
         self.close_settings(window, cx);
         if let Some(summary) = crate::session::Summary::from_wire(&json!({
-            "id": key, "profile": PET_PROFILE, "title": format!("🐾 {name}"),
+            "id": key, "profile": BRAIN_PROFILE, "title": format!("🐾 {name}"),
         })) {
             self.open_session(&summary, true, window, cx);
         }
@@ -1293,7 +1545,6 @@ impl Desktop {
         let soul = self.pet_soul();
         soul.brain_session = None;
         soul.brain_born = false;
-        soul.skill_version = 0;
         self.pet.brain.waiting = None;
         self.pet.brain.owner_turn = false;
         self.persist(cx);
@@ -1302,6 +1553,42 @@ impl Desktop {
 }
 
 impl Desktop {
+    pub(super) fn pet_can_draw_routine(&self) -> bool {
+        let brain = &self.settings.display.pet.brain;
+        brain.evolve && self.pet_brain_ready() && self.settings.display.pet.souls.get(&self.pet_slug())
+            .is_some_and(|s| brain.evolutions_left(s.evolution_slots_used(unix_now())) != Some(0))
+    }
+
+    pub(super) fn pet_acquire_routine_drawing(&mut self, name: &str, manual: bool, cx: &mut Context<Self>) -> bool {
+        let look = self.pet_look();
+        let slug = self.pet_slug();
+        let Some(soul) = self.settings.display.pet.souls.get(&slug) else { return false };
+        if let Some(action) = soul.learned.iter().find(|a| a.name == name && self.pet_move_look(a) == look).cloned() {
+            self.pet_fetch_move(slug, action, cx);
+            self.pet_redecode(cx);
+            return true;
+        }
+        if self.pet_move_pending(name) { return true; }
+        if !manual && !self.pet_teach_free(&look, name) { return false; }
+        let known = self.pet_knows_move(name);
+        if !self.pet_brain_ready() || !self.settings.display.pet.brain.evolve || (!known && !self.pet_can_draw_routine()) {
+            self.pet_say(if is_english() { format!("Can't draw {name} now. Check the brain, evolution and remaining allowance.") }
+                else { format!("现在画不了「{name}」，请检查宠物大脑、自我进化和剩余额度。") }, None, BubbleKind::Info);
+            return false;
+        }
+        let brief = self.pet_routine_labels().into_iter().filter_map(|(id,label)| {
+            let steps = self.pet_behavior(&id)?;
+            steps.iter().find(|step| step.owner_drawings().contains(&name))
+                .map(|step| format!("{label} ({id}): {}", serde_json::to_string(step).unwrap_or_default()))
+        }).collect::<Vec<_>>().join("; ");
+        if manual { self.pet_soul().teach_log.remove(&move_key(&look,name)); }
+        if known { self.pet_queue_redraws(); }
+        else { self.pet.brain.poses.push_front(Wanted::Routine { name: name.to_owned(), look, context: brief }); }
+        self.pet_say(if is_english() { format!("I'll learn {name} and continue the routine.") }
+            else { format!("等我画好「{name}」就接着演～") }, None, BubbleKind::Info);
+        true
+    }
+
     /// Desktop play used a pose she doesn't have yet: learn it soon (once).
     pub(super) fn pet_want_pose(&mut self, name: &str) {
         let prefs = &self.settings.display.pet.brain;
@@ -1338,6 +1625,7 @@ impl Desktop {
     fn pet_wanted_move_needed(&self, wanted: &Wanted) -> bool {
         let (look, name) = wanted.target();
         match wanted {
+            Wanted::Routine { .. } => self.pet_look() == look && !self.pet_knows_move(name) && self.pet_waits_for_drawing(name),
             Wanted::Pose { manual, .. } => self.pet_look() == look && (*manual || !self.pet_knows_move(name)),
             Wanted::Redraw { manual, .. } => {
                 self.settings.display.pet.souls.get(&self.pet_slug()).is_some_and(|soul| {
@@ -1362,8 +1650,13 @@ impl Desktop {
         self.pet.brain.poses = poses;
         let Some(wanted) = self.pet.brain.poses.front().cloned() else { return };
         match wanted {
+            Wanted::Routine { name, context, .. } => {
+                if !self.pet_can_draw_routine() { self.pet.brain.poses.pop_front(); self.pet_stop_routine();
+                    self.pet_say(if is_english() { "Drawing is unavailable now." } else { "当前无法生成动作，请检查自我进化和剩余额度。" }.into(), None, BubbleKind::Info); }
+                else if self.pet_brain_teach(&name, Some(&context), cx) { self.pet.brain.poses.pop_front(); }
+            }
             Wanted::Pose { name, .. } => {
-                if self.pet_brain_teach(&name, cx) {
+                if self.pet_brain_teach(&name, None, cx) {
                     self.pet.brain.poses.pop_front();
                 }
             }
@@ -1469,7 +1762,7 @@ impl Desktop {
 
     fn pet_brain_redraw(&mut self, actions: &[LearnedAction], look: &str, cx: &mut Context<Self>) -> bool {
         let soul = self.pet_slug();
-        if actions.is_empty() {
+        if actions.is_empty() || self.settings.display.pet.brain.evolve && !self.pet.skills.evolution_installed() {
             return false;
         }
         let Some(key) = self.pet_brain_idle() else { return false };
@@ -1493,9 +1786,9 @@ impl Desktop {
                     })
                     .unwrap_or_default();
                 if is_english() {
-                    format!("- \"{label}\": name `{name}`, {frames} frames, old drawing {image}, save as pets/{look}/actions/{name}.png.{guide}")
+                    format!("- \"{label}\": name `{name}`, {frames} frames, old drawing {image}, save as $HERMES_HOME/pets/{look}/actions/{name}.png.{guide}")
                 } else {
-                    format!("- 「{label}」：name `{name}`，{frames} 帧，旧版动作图 {image}，存成 pets/{look}/actions/{name}.png。{guide}")
+                    format!("- 「{label}」：name `{name}`，{frames} 帧，旧版动作图 {image}，存成 $HERMES_HOME/pets/{look}/actions/{name}.png。{guide}")
                 }
             })
             .collect::<Vec<_>>()
@@ -1519,7 +1812,8 @@ impl Desktop {
     pub(super) fn pet_move_pending(&self, name: &str) -> bool {
         let look = self.pet_look();
         let brain = &self.pet.brain;
-        brain.teaching.iter().any(|(_, teaching, _)| teaching == name)
+        let key = move_key(&look, name);
+        brain.teaching.iter().any(|(teaching_key, _, _)| teaching_key == &key)
             || self.pet_teach_waiting(&look, name)
             || brain.fetching.iter().any(|key| key.starts_with(&format!("{}@", move_key(&look, name))))
             || brain.poses.iter().any(|wanted| wanted.target() == (look.as_str(), name))
@@ -1537,7 +1831,7 @@ impl Desktop {
         let look = self.pet_look();
         let key = move_key(&look, name);
         self.pet_soul().teach_log.remove(&key);
-        if self.pet_brain_teach(name, cx) {
+        if self.pet_brain_teach(name, None, cx) {
             return;
         }
         let brain = &mut self.pet.brain;
@@ -1592,6 +1886,7 @@ impl Desktop {
     }
 
     fn pet_teach_sent(&mut self, look: &str, name: &str, label: &str) {
+        self.pet.brain.charge_teaching = false;
         let key = move_key(look, name);
         let now = unix_now();
         let log = self.pet_soul().teach_log.entry(key.clone()).or_default();
@@ -1611,10 +1906,11 @@ impl Desktop {
         let now = unix_now();
         let (mut missed, mut gave_up) = (Vec::new(), false);
         for (key, name, label) in teaching {
-            if learned.contains(&name) {
+            if learned.contains(&key) {
                 self.pet_soul().teach_log.remove(&key);
                 continue;
             }
+            if key == move_key(&self.pet_look(), &name) && self.pet_waits_for_drawing(&name) { self.pet_stop_routine(); }
             let log = self.pet_soul().teach_log.entry(key).or_default();
             log.failures += 1;
             log.failed = now;

@@ -386,8 +386,10 @@ impl Desktop {
                 self.list.remeasure_items(0..self.visible_count);
             }
             self.view_revision = self.view_revision.wrapping_add(1);
-            self.turn_rail.jumped = None;
+            let previous_turns = self.turns.len();
+            if inserted_rows.is_none() { self.turn_rail.jumped = None; }
             self.sync_list_at(inserted_rows, position);
+            if inserted_rows.is_some() { self.rail_page_prepended(previous_turns, window, cx); }
             if let Some(shift) = inserted_rows {
                 self.shift_search_hits(shift);
             }
@@ -396,6 +398,7 @@ impl Desktop {
                 self.show_session_files(cx);
             }
             if self.visible_count == 0
+                || (self.settings.display.turn_rail && self.turns.is_empty())
                 || self
                     .pending_bookmark
                     .as_ref()

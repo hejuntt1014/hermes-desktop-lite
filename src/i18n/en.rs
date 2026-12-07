@@ -4,6 +4,7 @@ pub(super) fn translate(source: &str) -> &str {
         "### 推理\n" => "### Reasoning\n",
         "### 附件\n" => "### Attachments\n",
         "%Y年%-m月%-d日 %H:%M:%S" => "%b %-d, %Y %H:%M:%S",
+        "%-m月%-d日 %H:%M" => "%b %-d, %H:%M",
         "%m月%d日 %H:%M" => "%b %d, %H:%M",
         "1 个问题" => "1 question",
         "Alt + ↑ ↓ 切换问题 · Ctrl + Enter 提交" => {
@@ -267,6 +268,9 @@ pub(super) fn translate(source: &str) -> &str {
         "该主题已安装" => "This theme is already installed",
         "粉色" => "Pink",
         "纸黄" => "Parchment",
+        "冬夜" => "Winter Night",
+        "主题动效" => "Theme motion",
+        "冬夜主题的落雪、积雪、冰凌和窗霜。" => "Falling snow, drifts, icicles and frost in the Winter Night theme.",
         "蓝调时刻" => "Blue Hour",
         "未找到终端背景图，可选择本地图片。" => {
             "Choose a local image to use as the terminal background."
@@ -730,6 +734,8 @@ pub(super) fn translate(source: &str) -> &str {
         "添加附件" => "Add attachment",
         "添加附件或引用" => "Add attachment or reference",
         "清除搜索" => "Clear search",
+        "表格" => "Table",
+        "原文" => "Raw text",
         "源码" => "Source",
         "版本未知" => "Unknown version",
         "特大" => "Extra large",

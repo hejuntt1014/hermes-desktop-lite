@@ -151,18 +151,18 @@ struct Recipe {
 }
 
 pub(super) struct Stickers {
-    head: Arc<RenderImage>,
-    heart: Arc<RenderImage>,
-    gold: Arc<RenderImage>,
-    violet: Arc<RenderImage>,
-    paws: Arc<RenderImage>,
-    paw: Arc<RenderImage>,
-    silhouette: Arc<RenderImage>,
+    head: super::media_view::MediaTexture,
+    heart: super::media_view::MediaTexture,
+    gold: super::media_view::MediaTexture,
+    violet: super::media_view::MediaTexture,
+    paws: super::media_view::MediaTexture,
+    paw: super::media_view::MediaTexture,
+    silhouette: super::media_view::MediaTexture,
     /// Her outline in white, in front of the title.
-    mark: Arc<RenderImage>,
+    mark: super::media_view::MediaTexture,
 }
 
-fn sticker(bytes: &[u8], tint: Option<u32>) -> Arc<RenderImage> {
+fn sticker(bytes: &[u8], tint: Option<u32>, cx: &mut App) -> super::media_view::MediaTexture {
     let mut pixels = image::load_from_memory(bytes).map(|image| image.into_rgba8()).unwrap_or_else(|_| image::RgbaImage::new(1, 1));
     if let Some(tint) = tint {
         let [r, g, b] = rgb(tint);
@@ -176,21 +176,21 @@ fn sticker(bytes: &[u8], tint: Option<u32>) -> Arc<RenderImage> {
     for pixel in pixels.pixels_mut() {
         pixel.0.swap(0, 2);
     }
-    Arc::new(RenderImage::new([image::Frame::new(pixels)]))
+    super::media_view::MediaTexture::new(Arc::new(RenderImage::new([image::Frame::new(pixels)])), cx)
 }
 
 impl Stickers {
-    fn new(accent: u32) -> Self {
+    fn new(accent: u32, cx: &mut App) -> Self {
         let soft = mix(accent, 0xffffff, 0.45);
         Self {
-            head: sticker(include_bytes!("../assets/pet/ui/head.png"), None),
-            heart: sticker(include_bytes!("../assets/pet/ui/heart.png"), None),
-            gold: sticker(include_bytes!("../assets/pet/ui/sparkles-gold.png"), None),
-            violet: sticker(include_bytes!("../assets/pet/ui/sparkles-violet.png"), None),
-            paws: sticker(include_bytes!("../assets/pet/ui/paws.png"), None),
-            paw: sticker(include_bytes!("../assets/pet/ui/paw.png"), Some(soft)),
-            silhouette: sticker(include_bytes!("../assets/pet/ui/silhouette.png"), Some(soft)),
-            mark: sticker(include_bytes!("../assets/pet/ui/silhouette.png"), None),
+            head: sticker(include_bytes!("../assets/pet/ui/head.png"), None, cx),
+            heart: sticker(include_bytes!("../assets/pet/ui/heart.png"), None, cx),
+            gold: sticker(include_bytes!("../assets/pet/ui/sparkles-gold.png"), None, cx),
+            violet: sticker(include_bytes!("../assets/pet/ui/sparkles-violet.png"), None, cx),
+            paws: sticker(include_bytes!("../assets/pet/ui/paws.png"), None, cx),
+            paw: sticker(include_bytes!("../assets/pet/ui/paw.png"), Some(soft), cx),
+            silhouette: sticker(include_bytes!("../assets/pet/ui/silhouette.png"), Some(soft), cx),
+            mark: sticker(include_bytes!("../assets/pet/ui/silhouette.png"), None, cx),
         }
     }
 }
@@ -406,7 +406,7 @@ impl Render for GameFrame {
                     });
                 }
             })
-            .child(img(stickers.paws.clone()).absolute().left(px(10.)).top(px(5.)).w(px(36.)).h(px(32.)).opacity(0.55))
+            .child(img(stickers.paws.pixels.clone()).absolute().left(px(10.)).top(px(5.)).w(px(36.)).h(px(32.)).opacity(0.55))
             .child(div().w(px(84.)).flex_none())
             .child(
                 div()
@@ -416,7 +416,7 @@ impl Render for GameFrame {
                     .items_center()
                     .justify_center()
                     .gap(px(8.))
-                    .child(img(stickers.mark.clone()).w(px(26.)).h(px(22.)))
+                    .child(img(stickers.mark.pixels.clone()).w(px(26.)).h(px(22.)))
                     .child(
                         div()
                             .text_size(px(19.))
@@ -427,7 +427,7 @@ impl Render for GameFrame {
                             .text_ellipsis()
                             .child(data.title.clone()),
                     )
-                    .child(img(stickers.gold.clone()).w(px(18.)).h(px(20.))),
+                    .child(img(stickers.gold.pixels.clone()).w(px(18.)).h(px(20.))),
             )
             .child(
                 div()
@@ -448,7 +448,7 @@ impl Render for GameFrame {
                 .child(div().absolute().left(px(MARGIN)).top(px(MARGIN)).w(px(frame_w)).shadow(shadow()).rounded(px(RADIUS)).child(title));
         }
         let avatar = match &data.avatar {
-            Avatar::Head => img(stickers.head.clone()).w(px(48.)).h(px(42.)).into_any_element(),
+            Avatar::Head => img(stickers.head.pixels.clone()).w(px(48.)).h(px(42.)).into_any_element(),
             Avatar::Sprite { art, row, aspect } => {
                 let (w, h) = if *aspect >= 1. { (46., 46. / aspect) } else { (46. * aspect, 46.) };
                 div()
@@ -485,11 +485,11 @@ impl Render for GameFrame {
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(color(palette.ink))
                     .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(data.say.clone()))
-                    .child(img(stickers.heart.clone()).w(px(16.)).h(px(14.)).flex_none()),
+                    .child(img(stickers.heart.pixels.clone()).w(px(16.)).h(px(14.)).flex_none()),
             )
             .child(div().flex_1())
-            .child(img(stickers.gold.clone()).w(px(20.)).h(px(22.)).opacity(0.9))
-            .child(img(stickers.violet.clone()).w(px(22.)).h(px(19.)).opacity(0.75));
+            .child(img(stickers.gold.pixels.clone()).w(px(20.)).h(px(22.)).opacity(0.9))
+            .child(img(stickers.violet.pixels.clone()).w(px(22.)).h(px(19.)).opacity(0.75));
         let (content_w, content_h) = data.geometry.content;
         let panel = div()
             .mx(px(PAD))
@@ -530,9 +530,9 @@ impl Render for GameFrame {
             .justify_center()
             .gap(px(8.))
             .child(div().w(px(90.)).h(px(2.)).rounded_full().bg(color(palette.soft)))
-            .child(img(stickers.silhouette.clone()).w(px(20.)).h(px(17.)))
+            .child(img(stickers.silhouette.pixels.clone()).w(px(20.)).h(px(17.)))
             .child(div().w(px(90.)).h(px(2.)).rounded_full().bg(color(palette.soft)))
-            .child(img(stickers.paw.clone()).absolute().right(px(16.)).bottom(px(4.)).w(px(22.)).h(px(19.)));
+            .child(img(stickers.paw.pixels.clone()).absolute().right(px(16.)).bottom(px(4.)).w(px(22.)).h(px(19.)));
         let frame = div()
             .absolute()
             .left(px(MARGIN))
@@ -793,13 +793,13 @@ impl Desktop {
         Palette::new(self.pet.art.as_ref().map_or(DEFAULT_ACCENT, |art| art.accent))
     }
 
-    fn pet_game_stickers(&mut self, accent: u32) -> Arc<Stickers> {
+    fn pet_game_stickers(&mut self, accent: u32, cx: &mut App) -> Arc<Stickers> {
         if let Some((cached, stickers)) = &self.pet.games.stickers
             && *cached == accent
         {
             return stickers.clone();
         }
-        let stickers = Arc::new(Stickers::new(accent));
+        let stickers = Arc::new(Stickers::new(accent, cx));
         self.pet.games.stickers = Some((accent, stickers.clone()));
         stickers
     }
@@ -820,7 +820,7 @@ impl Desktop {
         Some((head, work))
     }
 
-    fn pet_game_frame_data(&mut self, game: &Game, collapsed: bool, help: bool, tail: Option<f32>, say: SharedString) -> FrameData {
+    fn pet_game_frame_data(&mut self, game: &Game, collapsed: bool, help: bool, tail: Option<f32>, say: SharedString, cx: &mut App) -> FrameData {
         let palette = self.pet_game_palette();
         let english = is_english();
         let avatar = match &self.pet.art {
@@ -846,7 +846,7 @@ impl Desktop {
             avatar,
             geometry: Geometry { content: (game.width, game.height) },
             palette,
-            stickers: self.pet_game_stickers(palette.accent),
+            stickers: self.pet_game_stickers(palette.accent, cx),
         }
     }
 
@@ -941,7 +941,7 @@ impl Desktop {
         let (win_w, win_h) = geometry.window(false);
         let (origin, tail) = self.pet_game_place(geometry, cx);
         session.tail = tail;
-        let data = self.pet_game_frame_data(&game, false, false, tail, greeting);
+        let data = self.pet_game_frame_data(&game, false, false, tail, greeting, cx);
         let weak = cx.entity().downgrade();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(origin.0), px(origin.1)), size(px(win_w), px(win_h))))),
@@ -1084,7 +1084,7 @@ impl Desktop {
         let Some(frame) = session.frame.clone() else { return };
         let (game, collapsed, help, tail) = (session.game.clone(), session.collapsed, session.help, session.tail);
         let current = frame.read(cx).data.say.clone();
-        let data = self.pet_game_frame_data(&game, collapsed, help, tail, say.unwrap_or(current));
+        let data = self.pet_game_frame_data(&game, collapsed, help, tail, say.unwrap_or(current), cx);
         frame.update(cx, |frame, cx| {
             frame.data = data;
             cx.notify();

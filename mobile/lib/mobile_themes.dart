@@ -125,7 +125,7 @@ class MobileTheme {
     final validId =
         id is String &&
         RegExp(r'^[a-z0-9][a-z0-9-]{0,63}$').hasMatch(id) &&
-        !const {'default', 'pink', 'paper', 'terminal'}.contains(id);
+        !const {'default', 'pink', 'paper', 'terminal', 'winter'}.contains(id);
     if (wire['schema_version'] != 1 ||
         !validId ||
         !validThemeName(name) ||

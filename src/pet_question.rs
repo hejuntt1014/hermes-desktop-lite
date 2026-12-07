@@ -386,6 +386,7 @@ impl Desktop {
     pub(super) fn pet_snooze(&mut self) {
         if let Some(question) = self.pet_question() {
             self.pet.snoozed.insert(question.prompt);
+            self.pet.signals_current = false;
         }
         self.pet.ask = None;
         self.pet.bubble = None;

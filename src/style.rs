@@ -12,7 +12,6 @@ pub const MESSAGE_INSET: f32 = 12.;
 pub const CONVERSATION_INK: u32 = 0x1f2328;
 pub const SCAFFOLD_INK: u32 = 0x9b9d9f;
 pub const PARAGRAPH_GAP: f32 = 11.2;
-pub(crate) const INTRO_FONT: &str = "Hermes Lite Display";
 
 pub const UI_FONT: &str = if cfg!(target_os = "windows") {
     "Segoe UI"

@@ -3,7 +3,7 @@ use crate::theme::{ink, rgb};
 use crate::i18n::text as tr;
 
 use std::{
-    io::Cursor,
+    io::{Cursor, Read as _},
     sync::{Arc, Mutex},
 };
 
@@ -13,7 +13,7 @@ use gpui::{
     Div, FontWeight, ListHorizontalSizingBehavior, SharedString, UniformListScrollHandle, div,
     prelude::*, px,
 };
-use gpui_component::scroll::Scrollbar;
+use gpui_component::{scroll::Scrollbar, tooltip::Tooltip};
 
 pub(super) const WORKBOOK_BYTES: usize = 24 * 1024 * 1024;
 const MAX_EXPANDED_BYTES: u128 = 128 * 1024 * 1024;
@@ -93,6 +93,66 @@ impl Workbook {
 }
 
 impl Sheet {
+    pub(super) fn from_csv(text: &str, shortened: bool) -> Option<Self> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        // A marker after a shortened prefix belongs to the unfinished record (or
+        // starts its own record after a real terminator). Never display that record.
+        let tail: &[u8] = if shortened { b"x" } else { b"" };
+        let mut reader = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .flexible(true)
+            .from_reader(text.as_bytes().chain(tail));
+        let mut record = csv::StringRecord::new();
+        let mut sheet = Self {
+            rows: Vec::new(),
+            columns: Vec::new(),
+            clipped: false,
+        };
+        let mut retained = 0;
+        while reader.read_record(&mut record).ok()? {
+            if shortened && reader.position().byte() > text.len() as u64 {
+                break;
+            }
+            let n = record.len().min(MAX_COLUMNS);
+            let used = record.iter().take(n).filter(|field| !field.is_empty()).count();
+            if sheet.rows.len() == MAX_ROWS || retained + used > MAX_VALUES {
+                sheet.clipped = true;
+                break;
+            }
+            sheet.clipped |= n < record.len();
+            if sheet.columns.len() < n {
+                sheet.columns.resize(n, 92.);
+            }
+            let mut cells = Vec::with_capacity(used);
+            for (column, value) in record.iter().take(n).enumerate() {
+                if value.is_empty() {
+                    continue;
+                }
+                measure_column(&mut sheet.columns, column, value);
+                let display = if value.len() > 240 || value.contains(['\r', '\n']) {
+                    let mut chars = value
+                        .chars()
+                        .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c });
+                    let mut short = chars.by_ref().take(240).collect::<String>();
+                    if chars.next().is_some() {
+                        short.push('…');
+                    }
+                    short
+                } else {
+                    value.to_owned()
+                };
+                cells.push((column, display.into()));
+            }
+            retained += used;
+            sheet.rows.push(cells);
+        }
+        if shortened && sheet.rows.is_empty() {
+            None
+        } else {
+            Some(sheet)
+        }
+    }
+
     fn read(book: &mut Xlsx<Cursor<Vec<u8>>>, name: &str) -> Result<Self> {
         let mut source = book
             .worksheet_cells_reader(name)
@@ -137,19 +197,10 @@ impl Sheet {
                 continue;
             }
             let value = crate::session::compact_preview(&value, 240);
-            let display_width = value
-                .chars()
-                .take(40)
-                .map(|ch| if ch.is_ascii() { 7. } else { 12. })
-                .sum::<f32>()
-                + 18.;
-            if columns.len() <= column {
-                columns.resize(column + 1, 92.);
-            }
+            measure_column(&mut columns, column, &value);
             if rows.len() <= row {
                 rows.resize_with(row + 1, Vec::new);
             }
-            columns[column] = columns[column].max(display_width.min(248.));
             rows[row].push((column, value));
             retained += 1;
         }
@@ -162,6 +213,19 @@ impl Sheet {
             clipped,
         })
     }
+}
+
+fn measure_column(columns: &mut Vec<f32>, column: usize, value: &str) {
+    let width = value
+        .chars()
+        .take(40)
+        .map(|ch| if ch.is_ascii() { 7. } else { 12. })
+        .sum::<f32>()
+        + 18.;
+    if columns.len() <= column {
+        columns.resize(column + 1, 92.);
+    }
+    columns[column] = columns[column].max(width.min(248.));
 }
 
 pub(super) fn grid(sheet: Arc<Sheet>, scroll: &UniformListScrollHandle) -> Div {
@@ -224,7 +288,9 @@ pub(super) fn grid(sheet: Arc<Sheet>, scroll: &UniformListScrollHandle) -> Div {
                     } else {
                         SharedString::default()
                     };
+                    let tip = value.clone();
                     div()
+                        .id(("sheet-cell", index * MAX_COLUMNS + column))
                         .w(px(*width))
                         .h_full()
                         .flex_none()
@@ -234,6 +300,9 @@ pub(super) fn grid(sheet: Arc<Sheet>, scroll: &UniformListScrollHandle) -> Div {
                         .border_r_1()
                         .border_color(rgb(0xe8ecf1))
                         .min_w_0()
+                        .when(!header && !value.is_empty(), |cell| {
+                            cell.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        })
                         .child(div().truncate().child(value))
                 }))
             })
@@ -280,5 +349,54 @@ fn column_name(index: usize) -> String {
         letter(index).to_string()
     } else {
         format!("{}{}", letter(index / 26 - 1), letter(index % 26))
+    }
+}
+
+#[cfg(test)]
+mod csv_tests {
+    use super::*;
+
+    #[test]
+    fn quoted_fields_bom_empty_columns_and_literal_values() {
+        let text = "\u{feff}文件名,格式,备注,编号,\r\n\"a,b.png\",PNG,\"say \"\"hi\"\"\nnext\",001,\r\n=1+2,TXT\r\n";
+        let sheet = Sheet::from_csv(text, false).unwrap();
+        assert_eq!(sheet.columns.len(), 5);
+        assert_eq!(sheet.rows.len(), 3);
+        assert_eq!(sheet.rows[0][0].1.as_ref(), "文件名");
+        assert_eq!(sheet.rows[1][0].1.as_ref(), "a,b.png");
+        assert_eq!(sheet.rows[1][2].1.as_ref(), "say \"hi\" next");
+        assert_eq!(sheet.rows[1][3].1.as_ref(), "001");
+        assert_eq!(sheet.rows[2][0].1.as_ref(), "=1+2");
+        assert!(!sheet.clipped);
+    }
+
+    #[test]
+    fn a_truncated_prefix_keeps_complete_records_even_at_a_line_boundary() {
+        for prefix in ["a,b\r\n", "a,b\n1,", "a,b\n1,\"unfinished\n"] {
+            assert_eq!(Sheet::from_csv(prefix, true).unwrap().rows.len(), 1);
+        }
+        assert!(Sheet::from_csv("\"unfinished\n", true).is_none());
+        assert_eq!(Sheet::from_csv("a,b", false).unwrap().rows.len(), 1);
+    }
+
+    #[test]
+    fn csv_limits_and_empty_fields_do_not_shift_cells() {
+        let sheet = Sheet::from_csv(",x,,y,", false).unwrap();
+        assert_eq!(sheet.columns.len(), 5);
+        assert_eq!(
+            sheet.rows[0].iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        let wide = Sheet::from_csv(&",".repeat(MAX_COLUMNS + 1), false).unwrap();
+        assert_eq!(wide.columns.len(), MAX_COLUMNS);
+        assert!(wide.clipped);
+        let tall = Sheet::from_csv(&"a\n".repeat(MAX_ROWS + 1), false).unwrap();
+        assert_eq!(tall.rows.len(), MAX_ROWS);
+        assert!(tall.clipped);
+        let line = "x,".repeat(62) + "x\n";
+        let dense = Sheet::from_csv(&line.repeat(MAX_VALUES / 63 + 1), false).unwrap();
+        assert!(dense.clipped);
+        assert_eq!(dense.rows.len(), MAX_VALUES / 63);
+        assert!(dense.rows.iter().all(|r| r.len() == 63));
     }
 }

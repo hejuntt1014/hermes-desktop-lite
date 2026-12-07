@@ -368,11 +368,120 @@ pub struct Guides {
 /// character matches `height` and stands `foot` pixels above the cell's
 /// bottom, like the pet's own frames. Returns one row of frames, plus where
 /// any guide lines it was drawn with ended up.
-pub fn fit_strip(bytes: &[u8], cell_w: u32, cell_h: u32, expected: u32, (height, foot): (u32, u32)) -> Result<(RgbaImage, Guides)> {
-    let mut strip = image::load_from_memory(bytes).context("unreadable move image")?.into_rgba8();
+pub fn fit_strip(
+    bytes: &[u8],
+    cell_w: u32,
+    cell_h: u32,
+    expected: u32,
+    (height, foot): (u32, u32),
+) -> Result<(RgbaImage, Guides)> {
+    let mut strip = image::load_from_memory(bytes)
+        .context("unreadable move image")?
+        .into_rgba8();
     clear_backdrop(&mut strip);
     let edges = take_edge_lines(&mut strip);
     let line = take_guide_line(&mut strip);
+    fit_poses(
+        strip,
+        (cell_w, cell_h),
+        expected,
+        (height, foot),
+        (&edges, line),
+        |crop, w, h| imageops::resize(crop, w, h, imageops::FilterType::CatmullRom),
+    )
+}
+
+/// Companion strips have no contact guides. Their cream fur and white markings
+/// can be identical in colour to a provider's flat backdrop.
+pub fn fit_companion(bytes: &[u8], size: u32, frames: u32) -> Result<RgbaImage> {
+    let mut strip = image::load_from_memory(bytes)?.into_rgba8();
+    clear_outer_background(&mut strip);
+    let (row, _) = fit_poses(
+        strip,
+        (size, size),
+        frames,
+        (size * 86 / 100, size * 4 / 100),
+        (&[], None),
+        resize_with_alpha,
+    )?;
+    if row.width() != size * frames {
+        bail!("The drawing does not contain the requested number of frames");
+    }
+    Ok(row)
+}
+
+fn clear_outer_background(image: &mut RgbaImage) {
+    let (w, h) = image.dimensions();
+    let sample = image.get_pixel(0, 0).0;
+    let similar = |p: [u8; 4]| (0..3).map(|i| u32::from(p[i].abs_diff(sample[i]))).sum::<u32>() < 45;
+    if sample[3] < 250
+        || [(w - 1, 0), (0, h - 1), (w - 1, h - 1)].iter().any(|&(x, y)| {
+            let p = image.get_pixel(x, y).0;
+            p[3] < 250 || !similar(p)
+        })
+    {
+        return;
+    }
+
+    let mut queue = std::collections::VecDeque::new();
+    let mut enqueue = |x: u32, y: u32, queue: &mut std::collections::VecDeque<(u32, u32)>| {
+        let p = image.get_pixel_mut(x, y);
+        if p.0[3] != 0 && similar(p.0) {
+            *p = Rgba([0; 4]);
+            queue.push_back((x, y));
+        }
+    };
+    for x in 0..w {
+        enqueue(x, 0, &mut queue);
+        enqueue(x, h - 1, &mut queue);
+    }
+    for y in 0..h {
+        enqueue(0, y, &mut queue);
+        enqueue(w - 1, y, &mut queue);
+    }
+    while let Some((x, y)) = queue.pop_front() {
+        if x > 0 {
+            enqueue(x - 1, y, &mut queue)
+        }
+        if x + 1 < w {
+            enqueue(x + 1, y, &mut queue)
+        }
+        if y > 0 {
+            enqueue(x, y - 1, &mut queue)
+        }
+        if y + 1 < h {
+            enqueue(x, y + 1, &mut queue)
+        }
+    }
+}
+
+fn resize_with_alpha(crop: &RgbaImage, w: u32, h: u32) -> RgbaImage {
+    // Transparent pixels must not bleed their RGB into the outline.
+    let mut source = crop.clone();
+    for pixel in source.pixels_mut() {
+        let alpha = u32::from(pixel[3]);
+        for channel in &mut pixel.0[..3] {
+            *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8;
+        }
+    }
+    let mut resized = imageops::resize(&source, w, h, imageops::FilterType::Lanczos3);
+    for pixel in resized.pixels_mut().filter(|p| p[3] > 0) {
+        let alpha = u32::from(pixel[3]);
+        for channel in &mut pixel.0[..3] {
+            *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+        }
+    }
+    resized
+}
+
+fn fit_poses(
+    strip: RgbaImage,
+    (cell_w, cell_h): (u32, u32),
+    expected: u32,
+    (height, foot): (u32, u32),
+    (edges, line): (&[f32], Option<u32>),
+    resize: fn(&RgbaImage, u32, u32) -> RgbaImage,
+) -> Result<(RgbaImage, Guides)> {
     let mut runs = poses(column_runs(&strip), expected as usize);
     if runs.is_empty() {
         bail!("the move image is empty");
@@ -388,7 +497,7 @@ pub fn fit_strip(bytes: &[u8], cell_w: u32, cell_h: u32, expected: u32, (height,
         .iter()
         .filter_map(|(x0, x1)| {
             let rect = bounds(&strip, *x0, *x1)?;
-            let (left, top, right, bottom) = wall_pose_bounds(&strip, rect, &edges);
+            let (left, top, right, bottom) = wall_pose_bounds(&strip, rect, edges);
             feet.push(bottom);
             spans.push((left, right));
             Some(imageops::crop_imm(&strip, left, top, right - left, bottom - top).to_image())
@@ -405,7 +514,7 @@ pub fn fit_strip(bytes: &[u8], cell_w: u32, cell_h: u32, expected: u32, (height,
     for (index, crop) in crops.iter().enumerate() {
         let w = ((crop.width() as f32 * scale).round() as u32).clamp(1, cell_w);
         let h = ((crop.height() as f32 * scale).round() as u32).clamp(1, cell_h);
-        let resized = imageops::resize(crop, w, h, imageops::FilterType::CatmullRom);
+        let resized = resize(crop, w, h);
         let x = index as u32 * cell_w + (cell_w - w) / 2;
         let y = cell_h.saturating_sub(foot + h);
         imageops::overlay(&mut row, &resized, i64::from(x), i64::from(y));
@@ -413,7 +522,11 @@ pub fn fit_strip(bytes: &[u8], cell_w: u32, cell_h: u32, expected: u32, (height,
     // Every frame stands on the same footing, so the seat is the median
     // distance from feet to line, scaled like the frames.
     let seat = line.and_then(|line| {
-        let mut above: Vec<u32> = feet.iter().filter(|&&bottom| bottom > line).map(|bottom| bottom - line).collect();
+        let mut above: Vec<u32> = feet
+            .iter()
+            .filter(|&&bottom| bottom > line)
+            .map(|bottom| bottom - line)
+            .collect();
         above.sort_unstable();
         let middle = *above.get(above.len() / 2)?;
         Some((foot as f32 + middle as f32 * scale) / cell_h as f32)
@@ -450,7 +563,10 @@ pub fn fit_strip(bytes: &[u8], cell_w: u32, cell_h: u32, expected: u32, (height,
         .unzip();
     lefts.sort_by(f32::total_cmp);
     rights.sort_by(f32::total_cmp);
-    let span = lefts.get(lefts.len() / 2).zip(rights.get(rights.len() / 2)).map(|(left, right)| (*left, *right));
+    let span = lefts
+        .get(lefts.len() / 2)
+        .zip(rights.get(rights.len() / 2))
+        .map(|(left, right)| (*left, *right));
     Ok((row, Guides { seat, edge, span }))
 }
 

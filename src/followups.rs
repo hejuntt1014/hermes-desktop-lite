@@ -84,7 +84,7 @@ impl Desktop {
                 params,
                 super::Call::CorrectTurn(key.clone(), prepared.clone()),
             ) {
-                self.lost(super::Call::CorrectTurn(key, prepared), false);
+                self.lost(super::Call::CorrectTurn(key, prepared), false, cx);
             }
         } else {
             prepared.queued = session.running;

@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         OnceLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
 };
 
@@ -57,6 +57,7 @@ const OVERLAP: u32 = 16;
 /// How far the redraw in progress has got, read by the settings page.
 #[derive(Default)]
 pub struct Progress {
+    cancelled: AtomicBool,
     done: AtomicU32,
     total: AtomicU32,
 }
@@ -73,39 +74,85 @@ impl Progress {
         self.total.store(total, Ordering::Relaxed);
     }
 
-    fn step(&self) {
+    pub fn cancel(&self) { self.cancelled.store(true, Ordering::Relaxed); }
+
+    pub fn cancelled(&self) -> bool { self.cancelled.load(Ordering::Relaxed) }
+
+    fn check(&self) -> Result<()> {
+        anyhow::ensure!(!self.cancelled(), "cancelled");
+        Ok(())
+    }
+
+    fn step(&self) -> Result<()> {
+        self.check()?;
         self.done.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 }
 
-/// Where the redrawn copy of `sheet` lives (or will).
-pub fn cache_path(dir: &Path, sheet: &[u8]) -> PathBuf {
-    let digest = Sha256::digest(sheet);
-    let name: String = digest.iter().take(16).map(|byte| format!("{byte:02x}")).collect();
-    dir.join(format!("{name}.{VERSION}.webp"))
+// Default geometry retains the existing disk cache key. A custom frame grid
+// changes the model's input crops even when the source bytes are identical.
+fn cache_path(dir: &Path, source: &[u8], grid: Option<(u32, u32)>) -> PathBuf {
+    let digest = Sha256::digest(source);
+    let name: String = digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let grid = grid
+        .filter(|g| *g != (crate::pet::FRAME_W, crate::pet::FRAME_H))
+        .map_or_else(String::new, |(w, h)| format!("-{w}x{h}"));
+    dir.join(format!("{name}{grid}.{VERSION}.webp"))
 }
 
-/// The redrawn sheet (lossless WebP): from the disk cache, or drawn now and cached.
-/// Slow (tens of seconds): call it off the UI thread.
-pub fn sharpen(dir: &Path, sheet: &[u8], frame: (u32, u32), progress: &Progress) -> Result<Vec<u8>> {
-    cached(dir, sheet, || upscale_sheet(dir, sheet, frame, progress))
+// Xiaoke's immutable release assets use the same source hash and model version
+// as the disk cache. Edited drawings automatically use the ordinary model path.
+type Baked = (&'static str, &'static [u8]);
+
+macro_rules! baked {
+    ($name:literal) => { ($name, include_bytes!(concat!("../assets/pet/hd/bundled/", $name))) };
+}
+
+const SHEET: Baked = baked!("b20675276aff6e08d8dee4a7eb108925.animevideov3-x2-k.webp");
+const DANCE: Baked = baked!("ea45cdc69131ffa07f1cdd5edefed9f3.animevideov3-x2-k.webp");
+
+fn cached_bytes(path: &Path, baked: Baked) -> Option<Vec<u8>> {
+    if path.file_name()?.to_str()? == baked.0 { Some(baked.1.to_vec()) } else { std::fs::read(path).ok() }
+}
+
+pub fn sharpen(
+    dir: &Path,
+    sheet: &[u8],
+    frame: (u32, u32),
+    progress: &Progress,
+) -> Result<(Vec<u8>, bool)> {
+    progress.check()?;
+    let path = cache_path(dir, sheet, Some(frame));
+    if let Some(bytes) = cached_bytes(&path, SHEET) {
+        return Ok((bytes, false));
+    }
+    let bytes = upscale_sheet(dir, sheet, frame, progress)?;
+    Ok((store(dir, &path, bytes)?, true))
 }
 
 /// A learned move's strip redrawn at twice the size when its poses are drawn
 /// small; `None` when they're large enough as they are. Off the UI thread.
 pub fn sharpen_move(dir: &Path, strip: &[u8], progress: &Progress) -> Result<Option<Vec<u8>>> {
-    if let Ok(bytes) = std::fs::read(cache_path(dir, strip)) {
+    progress.check()?;
+    let path = cache_path(dir, strip, None);
+    if let Some(bytes) = cached_bytes(&path, DANCE) {
         return Ok(Some(bytes));
     }
-    let image = image::load_from_memory(strip).context("unreadable move picture")?.into_rgba8();
+    let image = image::load_from_memory(strip)
+        .context("unreadable move picture")?
+        .into_rgba8();
     if pose_height(&image) >= SMALL_POSE {
         return Ok(None);
     }
-    cached(dir, strip, || {
-        let mut session = session(dir)?;
-        encode(&upscale_tiled(&mut session, &image, progress)?)
-    })
-    .map(Some)
+    progress.check()?;
+    let mut session = session(dir)?;
+    let bytes = encode(&upscale_tiled(&mut session, &image, progress)?)?;
+    store(dir, &path, bytes).map(Some)
 }
 
 /// How tall her poses are in a strip: the height of the painted columns,
@@ -124,12 +171,7 @@ fn pose_height(strip: &RgbaImage) -> u32 {
     heights.get(heights.len() * 95 / 100).copied().unwrap_or(0)
 }
 
-fn cached(dir: &Path, source: &[u8], draw: impl FnOnce() -> Result<Vec<u8>>) -> Result<Vec<u8>> {
-    let path = cache_path(dir, source);
-    if let Ok(bytes) = std::fs::read(&path) {
-        return Ok(bytes);
-    }
-    let bytes = draw()?;
+fn store(dir: &Path, path: &Path, bytes: Vec<u8>) -> Result<Vec<u8>> {
     std::fs::create_dir_all(dir)?;
     // Write beside and rename, so a half-written file is never read as done.
     let partial = path.with_extension("part");
@@ -214,7 +256,7 @@ fn upscale_tiled(session: &mut Session, image: &RgbaImage, progress: &Progress) 
             let (x0, y0) = (tx.saturating_sub(OVERLAP), ty.saturating_sub(OVERLAP));
             let (x1, y1) = ((tx + TILE + OVERLAP).min(w), (ty + TILE + OVERLAP).min(h));
             let tile = imageops::crop_imm(image, x0, y0, x1 - x0, y1 - y0).to_image();
-            progress.step();
+            progress.step()?;
             if painted(&tile).is_none() {
                 continue;
             }
@@ -235,13 +277,14 @@ fn upscale_sheet(dir: &Path, bytes: &[u8], (frame_w, frame_h): (u32, u32), progr
     crate::pet::clear_key_fringe(&mut sheet);
     let (cols, rows) = (sheet.width() / frame_w, sheet.height() / frame_h);
     anyhow::ensure!(cols > 0 && rows > 0, "the pet sheet is smaller than one frame");
+    progress.check()?;
     let mut session = session(dir)?;
     progress.start(cols * rows);
     let mut out = RgbaImage::new(cols * frame_w * FACTOR, rows * frame_h * FACTOR);
     for row in 0..rows {
         for col in 0..cols {
             let cell = imageops::crop_imm(&sheet, col * frame_w, row * frame_h, frame_w, frame_h).to_image();
-            progress.step();
+            progress.step()?;
             // Only the pose (plus a margin) goes through the model: most of a
             // cell is empty, and an empty cell stays empty.
             let Some((left, top, right, bottom)) = painted(&cell) else { continue };
@@ -338,4 +381,74 @@ fn bled(pose: &RgbaImage) -> Vec<f32> {
         }
     }
     rgb.into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stock_hd_is_available_offline_without_creating_a_runtime_or_disk_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let grid = (crate::pet::FRAME_W, crate::pet::FRAME_H);
+        let progress = Progress::default();
+        let (sheet, generated) =
+            sharpen(dir.path(), crate::pet_bundle::SHEET, grid, &progress).unwrap();
+        assert!(!generated);
+        let dance = include_bytes!("../assets/pet/xiaoke/dance.webp");
+        assert!(
+            sharpen_move(dir.path(), dance, &progress)
+                .unwrap()
+                .is_some()
+        );
+        assert!(dir.path().read_dir().unwrap().next().is_none());
+        assert!(image::guess_format(&sheet).is_ok());
+        // The same bytes with a different cell grid require different model crops.
+        assert!(
+            cached_bytes(&cache_path(
+                dir.path(),
+                crate::pet_bundle::SHEET,
+                Some((96, 104))
+            ), SHEET)
+            .is_none()
+        );
+    }
+
+    #[test]
+    #[ignore = "runs the offline super-resolution model"]
+    fn baked_assets_match_local_model_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let progress = Progress::default();
+        let compare = |source: &[u8], grid, generated: Vec<u8>| {
+            let packed = cached_bytes(&cache_path(dir.path(), source, grid), if grid.is_some() { SHEET } else { DANCE }).unwrap();
+            let pixels = |data: &[u8]| image::load_from_memory(data).unwrap().into_rgba8();
+            let (lhs, rhs) = (pixels(&packed), pixels(&generated));
+            assert_eq!(lhs.dimensions(), rhs.dimensions());
+            assert!(lhs.as_raw() == rhs.as_raw());
+        };
+        let grid = (crate::pet::FRAME_W, crate::pet::FRAME_H);
+        compare(
+            crate::pet_bundle::SHEET,
+            Some(grid),
+            upscale_sheet(dir.path(), crate::pet_bundle::SHEET, grid, &progress).unwrap(),
+        );
+        let dance = include_bytes!("../assets/pet/xiaoke/dance.webp");
+        let image = image::load_from_memory(dance).unwrap().into_rgba8();
+        let mut model = session(dir.path()).unwrap();
+        compare(
+            dance,
+            None,
+            encode(&upscale_tiled(&mut model, &image, &progress).unwrap()).unwrap(),
+        );
+    }
+
+    #[test]
+    fn a_cancelled_job_does_not_open_the_model_or_write_a_cache_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let progress = Progress::default();
+        progress.cancel();
+        assert!(sharpen(dir.path(), b"custom", (192, 208), &progress).is_err());
+        assert!(progress.step().is_err());
+        assert!(dir.path().read_dir().unwrap().next().is_none());
+    }
 }

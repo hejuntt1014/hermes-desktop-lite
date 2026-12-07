@@ -253,6 +253,7 @@ impl Desktop {
         legacy.name_looks(look);
         let first = !self.pet_share_ready();
         if self.pet.share.previous_soul.as_ref().is_some_and(|previous| previous != &slug) {
+            self.pet_stop_routine();
             self.pet.brain.switched_pet();
             self.pet.move_rows.clear();
             self.pet.care = Default::default();

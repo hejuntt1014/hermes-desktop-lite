@@ -1,10 +1,14 @@
 use crate::i18n::text as tr;
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Instant,
+};
 
 use crate::{
     background_notice::BackgroundNotice,
     media::{ChatImage, Message, image_part_reference},
+    session_timing::{TranscriptTimings, TurnClock, tool_duration},
     settings::ModelChoice,
 };
 use gpui::SharedString;
@@ -172,6 +176,7 @@ pub struct Answer {
     pub body: Message,
     pub timestamp: Option<f64>,
     pub stored_id: Option<u64>,
+    pub duration: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -187,6 +192,7 @@ impl Answer {
             body,
             timestamp: None,
             stored_id: None,
+            duration: None,
         }
     }
 
@@ -207,9 +213,10 @@ pub struct Tool {
     pub args: SharedString,
     pub output: SharedString,
     pub image: Option<ChatImage>,
+    pub input_image: Option<ChatImage>,
     pub done: bool,
     pub failed: bool,
-    pub duration: Option<f64>,
+    pub duration: Option<u64>,
     pub diff: SharedString,
 }
 
@@ -237,6 +244,17 @@ impl Tool {
             .map(|field| text(&value[field]))
             .find(|value| !value.is_empty())
             .unwrap_or_default();
+        let input_image = if name == "vision_analyze" {
+            let input = |args: &Value| args["image_url"].as_str().and_then(ChatImage::from_reference);
+            if value["args"].is_object() {
+                input(&value["args"])
+            } else {
+                serde_json::from_str::<Value>(&args).ok().as_ref().and_then(input)
+            }
+            .or_else(|| value["image_path"].as_str().and_then(ChatImage::from_reference))
+        } else {
+            None
+        };
         let context = if name == "skill_view" {
             skill_target(&args).or_else(|| skill_target(&output))
         } else {
@@ -258,9 +276,8 @@ impl Tool {
             failed: tool_failed(&value["result"]) || check_tool_output(&output),
             output: output.into(),
             image,
-            duration: value["duration_s"]
-                .as_f64()
-                .filter(|value| value.is_finite() && *value >= 0.0),
+            input_image,
+            duration: tool_duration(value),
             diff: string(value, "inline_diff").to_owned().into(),
         }
     }
@@ -268,6 +285,9 @@ impl Tool {
         self.done = true;
         if self.args.is_empty() {
             self.args = update.args;
+        }
+        if self.input_image.is_none() {
+            self.input_image = update.input_image;
         }
         if self.context.is_empty() {
             self.context = update.context;
@@ -466,6 +486,9 @@ pub struct Session {
     pub todos: crate::session_todos::SessionTodos,
     pub activity: crate::session_activity::Activity,
     pub command_receipts: Vec<crate::command_receipt::CommandReceipt>,
+    pub clock: TurnClock,
+    pub recorded_timings: TranscriptTimings,
+    pub timing_lineage: String,
     pub parked: Vec<Value>,
     pub submitting: bool,
     pub uncertain: bool,
@@ -481,6 +504,14 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn timing_key<'a>(&'a self, session_key: &'a str) -> &'a str {
+        if self.timing_lineage.is_empty() {
+            session_key
+        } else {
+            &self.timing_lineage
+        }
+    }
+
     pub fn display_row_id(&self, index: usize, row: &Row) -> Option<u64> {
         match row {
             Row::User(_) => self.user_row_ids.get(&index).copied(),
@@ -583,6 +614,7 @@ impl Session {
             self.history_window = Default::default();
         }
         if !keep_stream {
+            self.clock = TurnClock::default();
             self.live.clear();
             self.stream.clear();
             self.reasoning.clear();
@@ -829,6 +861,7 @@ impl Session {
                             body: Message::new(body.into(), false),
                             timestamp,
                             stored_id,
+                            duration: None,
                         }));
                     }
                     for call in row["tool_calls"].as_array().into_iter().flatten() {
@@ -976,6 +1009,11 @@ impl Session {
     }
 
     pub fn apply(&mut self, event: &Value) {
+        // Replayed frames have sequence numbers but no occurrence time.
+        self.apply_received(event, None);
+    }
+
+    pub fn apply_received(&mut self, event: &Value, received: Option<Instant>) {
         let seq = event["seq"].as_u64().unwrap_or(0);
         if seq > 0 && seq <= self.seq {
             return;
@@ -1003,6 +1041,9 @@ impl Session {
             {
                 return;
             }
+            if generation > self.generation {
+                self.clock = TurnClock::default();
+            }
             self.generation = generation;
         }
         match kind {
@@ -1011,6 +1052,7 @@ impl Session {
                 if !turn.is_empty() && self.turn == turn {
                     return;
                 }
+                self.clock.start_turn(received);
                 self.seal();
                 self.turn = turn.to_owned();
                 self.segment = None;
@@ -1102,8 +1144,9 @@ impl Session {
             }
             "tool.start" => {
                 self.seal_reasoning();
-                self.live
-                    .push(Row::Tool(Tool::from_payload(payload, false)));
+                let tool = Tool::from_payload(payload, false);
+                self.clock.start_tool(&tool.id, received);
+                self.live.push(Row::Tool(tool));
             }
             "todo.updated" => {
                 if self.todos.apply(payload) {
@@ -1121,7 +1164,14 @@ impl Session {
                 {
                     self.todos.live_in_turn = self.running;
                 }
-                let update = Tool::from_payload(payload, true);
+                let mut update = Tool::from_payload(payload, true);
+                let measured = self.clock.finish_tool(&update.id, received);
+                update.duration = update.duration.or(measured);
+                if !update.id.is_empty()
+                    && let Some(duration) = update.duration
+                {
+                    self.recorded_timings.tools.insert(update.id.clone(), duration);
+                }
                 if let Some(Row::Tool(tool)) = self.live.iter_mut().rev()
                     .find(|row| matches!(row, Row::Tool(tool) if !tool.id.is_empty() && tool.id == update.id))
                 {
@@ -1136,7 +1186,21 @@ impl Session {
                 if !final_text.is_empty() && payload["response_reused"] != true {
                     self.stream = final_text;
                 }
+                let answer_index = self.live.len() + usize::from(!self.reasoning.is_empty());
                 self.seal();
+                if let Some(duration) = self.clock.finish_turn(received)
+                    && matches!(payload["status"].as_str(), None | Some("complete"))
+                {
+                    if let Some(Row::Answer(answer)) = self.live.get_mut(answer_index) {
+                        answer.duration = Some(duration);
+                    }
+                    if let Some(id) = payload["persisted_turn"]["final_assistant_row_id"]
+                        .as_u64()
+                        .filter(|id| *id > 0)
+                    {
+                        self.recorded_timings.replies.insert(id, duration);
+                    }
+                }
                 self.running = false;
                 self.missing_prompt = None;
                 self.todos.live_in_turn = false;

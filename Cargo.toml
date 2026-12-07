@@ -14,6 +14,7 @@ base64 = "0.22"
 calamine = { version = "0.38", features = ["chrono"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 cpal = "0.16"
+csv = "1.4"
 ogg = "0.9"
 opus = { package = "opus2", version = "0.4", default-features = false, features = ["backend-mousiki"] }
 rodio = { version = "0.21", default-features = false, features = ["playback", "mp3", "wav", "vorbis", "flac"] }

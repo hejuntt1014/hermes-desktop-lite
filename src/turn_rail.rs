@@ -1,6 +1,6 @@
 use crate::theme::{ink, rgba};
 
-use std::{collections::BTreeMap, time::Instant};
+use std::{cell::Cell, collections::BTreeMap, time::Instant};
 
 use gpui::{
     Context, Div, Entity, FocusHandle, KeyDownEvent, ListOffset, MouseMoveEvent, Pixels, Point,
@@ -20,7 +20,24 @@ const TICK_INSET: f32 = 4.;
 const BAR_WIDTH: f32 = 8.;
 const PREVIEW_HEIGHT: f32 = 25.;
 
+#[derive(Clone, Copy)]
+enum EarlierTurn {
+    Previous,
+    First,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct RailContent {
+    revision: u64,
+    count: usize,
+    active: Option<usize>,
+    focused: bool,
+}
+
 pub(super) struct TurnRail {
+    content: Cell<Option<RailContent>>,
+    generation: u64,
+    seek: Option<EarlierTurn>,
     pub focus: FocusHandle,
     prior_focus: Option<FocusHandle>,
     pub active: Option<usize>,
@@ -33,6 +50,9 @@ impl TurnRail {
         let owner = cx.entity().downgrade();
         let view = cx.new(|_| RailView::new(owner));
         Self {
+            content: Cell::new(None),
+            generation: 0,
+            seek: None,
             focus: cx.focus_handle(),
             prior_focus: None,
             active: None,
@@ -42,6 +62,8 @@ impl TurnRail {
     }
 
     pub fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.seek = None;
         self.active = None;
         self.jumped = None;
         self.prior_focus = None;
@@ -58,15 +80,13 @@ impl Desktop {
             .filter(|index| *index < self.turns.len())
         {
             Some(chosen)
-        } else if self.following {
+        } else if self.following || self.at_latest() {
             Some(self.turns.len() - 1)
         } else {
             let top = self.list.logical_scroll_top().item_ix;
-            Some(
-                self.turns
-                    .partition_point(|turn| turn.item <= top)
-                    .saturating_sub(1),
-            )
+            self.turns
+                .partition_point(|turn| turn.item <= top)
+                .checked_sub(1)
         };
         let changed = active != self.turn_rail.active;
         self.turn_rail.active = active;
@@ -95,6 +115,7 @@ impl Desktop {
     }
 
     pub(super) fn release_turn_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.turn_rail.seek = None;
         if self.turn_rail.focus.is_focused(window) {
             self.turn_rail
                 .prior_focus
@@ -106,6 +127,7 @@ impl Desktop {
     }
 
     fn jump_to_turn(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.turn_rail.seek = None;
         let Some(turn) = self.turns.get(index) else {
             return;
         };
@@ -138,11 +160,80 @@ impl Desktop {
             _ => return,
         };
         cx.stop_propagation();
+        let earlier = match event.keystroke.key.as_str() {
+            "up" if active == 0 => Some(EarlierTurn::Previous),
+            "home" => Some(EarlierTurn::First),
+            _ => None,
+        };
         self.jump_to_turn(next, window, cx);
+        if earlier.is_some() && self.has_earlier_turn_history() {
+            self.turn_rail.seek = earlier;
+            self.older_history(cx);
+        }
     }
 
-    pub(super) fn turn_rail_element(&self) -> Option<impl IntoElement + use<>> {
-        (!self.turns.is_empty()).then(|| {
+    fn has_earlier_turn_history(&self) -> bool {
+        self.selected
+            .as_ref()
+            .and_then(|id| self.sessions.get(id))
+            .is_some_and(|s| s.history_partial)
+    }
+
+    pub(super) fn rail_page_prepended(
+        &mut self,
+        previous: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let added = self.turns.len().saturating_sub(previous);
+        self.turn_rail.view.update(cx, |rail, cx| {
+            rail.offset += added as f32 * TICK_HEIGHT;
+            rail.active = rail.active.map(|index| index + added);
+            rail.widths.clear();
+            cx.notify();
+        });
+        let Some(seek) = self.turn_rail.seek.take() else {
+            return;
+        };
+        if !self.turn_rail.focus.is_focused(window) || self.turn_rail.jumped != Some(added) {
+            return;
+        }
+        if self.has_earlier_turn_history() && (matches!(seek, EarlierTurn::First) || added == 0) {
+            self.jump_to_turn(0, window, cx);
+            self.turn_rail.seek = Some(seek);
+            self.older_history(cx);
+        } else {
+            let index = match seek {
+                EarlierTurn::First => 0,
+                EarlierTurn::Previous => added.saturating_sub(1),
+            };
+            self.jump_to_turn(index, window, cx);
+        }
+    }
+
+    pub(super) fn transcript_right_inset(&self) -> f32 {
+        if self.settings.display.turn_rail && !self.turns.is_empty() {
+            RAIL_GUTTER + 4.
+        } else {
+            crate::style::TRANSCRIPT_INSET
+        }
+    }
+
+    pub(super) fn turn_rail_element(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        (self.settings.display.turn_rail && !self.turns.is_empty()).then(|| {
+            let content = RailContent {
+                revision: self.view_revision,
+                count: self.turns.len(),
+                active: self.turn_rail.active,
+                focused: self.turn_rail.focus.is_focused(window),
+            };
+            if self.turn_rail.content.replace(Some(content)) != Some(content) {
+                self.turn_rail.view.update(cx, |_, cx| cx.notify());
+            }
             self.turn_rail.view.clone().cached(
                 StyleRefinement::default()
                     .absolute()
@@ -195,6 +286,7 @@ impl RailView {
         }
         self.pointer = position;
         if position.is_none() {
+            self.reveal_active = true;
             self.preview = None;
             self.preview_opacity = None;
         }
@@ -265,8 +357,8 @@ impl Render for RailView {
             return div();
         }
         let revision = desktop.view_revision;
-        if self.revision != Some(revision) {
-            self.revision = Some(revision);
+        if self.revision != Some(desktop.turn_rail.generation) {
+            self.revision = Some(desktop.turn_rail.generation);
             self.offset = 0.;
             self.active = None;
             self.pointer = None;
@@ -275,9 +367,14 @@ impl Render for RailView {
             self.preview_opacity = None;
         }
         let bounds = self.track.bounds();
-        let height = (count as f32 * TICK_HEIGHT)
-            .min(f32::from(window.viewport_size().height) * 0.47)
-            .max(TICK_HEIGHT);
+        let viewport = desktop.list.viewport_bounds().size;
+        let max_height = f32::from(window.viewport_size().height) * 0.47;
+        let available = if viewport.height > px(0.) {
+            f32::from(viewport.height).min(max_height)
+        } else {
+            max_height
+        };
+        let height = (count as f32 * TICK_HEIGHT).min(available).max(TICK_HEIGHT);
         let limit = (count as f32 * TICK_HEIGHT - height).max(0.);
         let active = desktop.turn_rail.active;
         let focus = desktop.turn_rail.focus.clone();
@@ -329,12 +426,7 @@ impl Render for RailView {
                 self.owner.clone(),
             ));
         }
-        let conversation = f32::from(window.viewport_size().width)
-            - if desktop.sidebar_open {
-                desktop.sidebar_width(window)
-            } else {
-                0.
-            };
+        let conversation = f32::from(viewport.width);
         let max_width = (conversation - RAIL_WIDTH - SCROLLBAR_GUTTER - 20.).clamp(40., 350.);
         let (preview, moving) = self.preview_element(desktop, hover, height, max_width, now, still);
         if animate || moving {
@@ -342,6 +434,7 @@ impl Render for RailView {
         }
 
         let keyboard_owner = self.owner.clone();
+        let scroll_owner = self.owner.clone();
         div().size_full().flex().items_center().child(
             div()
                 .relative()
@@ -370,11 +463,27 @@ impl Render for RailView {
                         }))
                         .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
                             let delta = f32::from(event.delta.pixel_delta(px(11.)).y);
-                            if delta != 0. {
-                                cx.stop_propagation();
-                                this.offset = (this.offset - delta).clamp(0., limit);
+                            if delta == 0. {
+                                return;
+                            }
+                            let next = (this.offset - delta).clamp(0., limit);
+                            if this.offset != next {
+                                this.offset = next;
                                 this.update_pointer(Some(event.position), cx);
+                                cx.stop_propagation();
                                 cx.notify();
+                            } else if let Some(owner) = scroll_owner.upgrade() {
+                                if delta > 0. && owner.read(cx).has_earlier_turn_history() {
+                                    owner.update(cx, |desktop, cx| desktop.older_history(cx));
+                                    cx.stop_propagation();
+                                } else {
+                                    // The list is a sibling. Let the transcript's bubbling
+                                    // handler update follow mode after moving the list here.
+                                    owner.update(cx, |desktop, cx| {
+                                        desktop.list.scroll_by(-event.delta.pixel_delta(px(20.)).y);
+                                        cx.notify();
+                                    });
+                                }
                             }
                         }))
                         .children(ticks),

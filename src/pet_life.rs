@@ -226,6 +226,12 @@ impl Vitals {
         }
     }
 
+    pub fn share_treat(&mut self) -> Option<Treat> {
+        let treat = TREATS.into_iter().find(|t|self.stash(*t)>0)?;
+        self.set_stash(treat,self.stash(treat)-1);
+        Some(treat)
+    }
+
     pub fn has_treats(&self) -> bool {
         TREATS.iter().any(|treat| self.stash(*treat) > 0)
     }
@@ -393,6 +399,9 @@ pub struct LearnedAction {
     pub image: String,
     pub frames: u32,
     pub learned_at: i64,
+    #[serde(default, deserialize_with = "crate::pet_behavior::read_motion", skip_serializing_if = "Option::is_none")]
+    pub motion: Option<crate::pet_behavior::Motion>,
+    pub needs_companion: bool,
     /// The look (pet slug) it was drawn for; empty for the original look.
     pub look: String,
 }
@@ -401,14 +410,23 @@ pub struct LearnedAction {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
 pub struct PetSoul {
+    /// The household this pet raises on this device; deliberately outside SharedPet.
+    #[serde(alias = "family", deserialize_with = "crate::pet_family::read_members")]
+    pub companions: Vec<crate::pet_family::Family>,
+    pub adoption_ticket: Option<String>,
+    pub next_adoption: u64,
+    pub pause_adoptions: bool,
     pub persona: Option<Persona>,
     pub vitals: Vitals,
-    /// The pet's own Hermes conversation in the default profile.
+    /// The pet's own Hermes conversation, in `brain_profile`.
     pub brain_session: Option<String>,
+    /// The profile the brain conversation lives in (empty: the default
+    /// profile older Lite used; such a brain is reborn in `lite-pet`).
+    pub brain_profile: String,
+    #[serde(rename = "pending_questions", skip_serializing_if = "std::collections::VecDeque::is_empty")]
+    pub legacy_questions: std::collections::VecDeque<String>,
     /// The brain has received its birth message.
     pub brain_born: bool,
-    /// Version of the evolution skill already handed to the brain.
-    pub skill_version: u32,
     pub learned: Vec<LearnedAction>,
     /// Unix seconds of each evolution, for the monthly cap.
     pub evolutions: Vec<i64>,
@@ -431,12 +449,12 @@ pub struct PetSoul {
     pub removed_outfits: Vec<String>,
     /// Habits: when the pet does a move by itself (shared across devices).
     pub rules: Vec<crate::pet_rules::MoveRule>,
+    #[serde(default, deserialize_with = "crate::pet_behavior::read_catalog", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub behaviors: crate::pet_behavior::Catalog,
     /// The habits as the brain last heard them, so changes are passed on.
     pub rules_told: String,
     /// Games played on this device, by game id (with each game's own saved record).
     pub games: std::collections::BTreeMap<String, crate::pet_games::GameStats>,
-    /// Version of the game-making skill already handed to the brain.
-    pub games_skill: u32,
     /// The games she can invite to, as the brain last heard them.
     pub games_told: String,
 }
@@ -453,6 +471,8 @@ pub struct SharedPet {
     pub removed: Vec<String>,
     /// When the pet does a move by itself.
     pub rules: Vec<crate::pet_rules::MoveRule>,
+    #[serde(default, deserialize_with = "crate::pet_behavior::read_catalog", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub behaviors: crate::pet_behavior::Catalog,
 }
 
 impl SharedPet {
@@ -475,8 +495,17 @@ impl SharedPet {
         let mut learned: Vec<LearnedAction> = Vec::new();
         for action in self.learned.iter().chain(&other.learned) {
             match learned.iter_mut().find(|known| known.name == action.name && known.look == action.look) {
-                Some(known) if known.learned_at >= action.learned_at => {}
-                Some(known) => *known = action.clone(),
+                Some(known) if known.learned_at >= action.learned_at => {
+                    known.needs_companion |= action.needs_companion;
+                    if known.motion.is_none() { known.motion.clone_from(&action.motion); }
+                }
+                Some(known) => {
+                    let paired=known.needs_companion || action.needs_companion;
+                    let motion = action.motion.clone().or_else(|| known.motion.clone());
+                    *known = action.clone();
+                    known.motion = motion;
+                    known.needs_companion=paired;
+                }
                 None => learned.push(action.clone()),
             }
         }
@@ -491,7 +520,9 @@ impl SharedPet {
         outfits.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.slug.cmp(&b.slug)));
         let mut rules = crate::pet_rules::merge(&self.rules, &other.rules);
         rules.sort_by(|a, b| a.id.cmp(&b.id));
-        SharedPet { learned, outfits, removed, rules }
+        let mut behaviors = self.behaviors.clone();
+        crate::pet_behavior::merge(&mut behaviors, &other.behaviors);
+        SharedPet { learned, outfits, removed, rules, behaviors }
     }
 }
 
@@ -502,6 +533,7 @@ impl PetSoul {
             outfits: self.outfits.clone(),
             removed: self.removed_outfits.clone(),
             rules: self.rules.clone(),
+            behaviors: self.behaviors.clone(),
         }
     }
 
@@ -512,6 +544,7 @@ impl PetSoul {
         self.outfits = shared.outfits.clone();
         self.removed_outfits = shared.removed.clone();
         self.rules = shared.rules.clone();
+        self.behaviors = shared.behaviors.clone();
         before != self.shared()
     }
 }
@@ -530,14 +563,35 @@ impl PetSoul {
         self.evolutions.iter().filter(|at| now - **at < 30 * 24 * 3600).count()
     }
 
+    pub fn pose_needs_companion(&self, name: &str) -> bool {
+        matches!(name, "offer_paw" | "hold_companion") || self.learned.iter().any(|a| a.name == name && a.needs_companion)
+    }
+
+    pub fn evolution_slots_used(&self, now:i64)->usize {
+        self.evolutions_this_month(now) + self.companions.iter().filter(|f| f.reserved).count()
+    }
+
+    pub fn motion(&self, name: &str) -> Option<&crate::pet_behavior::Motion> {
+        self.learned.iter().filter(|a| a.name == name && a.motion.is_some())
+            .max_by_key(|a| a.learned_at).and_then(|a| a.motion.as_ref())
+    }
+
     pub fn find_outfit(&self, wanted: &str) -> Option<&Outfit> {
         let wanted = wanted.trim();
         self.outfits.iter().find(|outfit| outfit.slug == wanted || outfit.label == wanted)
     }
 
     pub fn learn(&mut self, action: LearnedAction) {
-        self.learned.retain(|known| known.name != action.name || known.look != action.look);
         self.evolutions.push(action.learned_at);
+        self.remember_drawing(action);
+    }
+
+    pub fn remember_drawing(&mut self, mut action: LearnedAction) {
+        action.needs_companion |= self.pose_needs_companion(&action.name);
+        if action.motion.is_none() {
+            action.motion = self.motion(&action.name).cloned();
+        }
+        self.learned.retain(|known| known.name != action.name || known.look != action.look);
         self.learned.push(action);
     }
 }
@@ -726,8 +780,13 @@ impl Default for PlayPrefs {
 /// Poses the pet can teach itself, with what to draw. Behaviours use them
 /// when learned and fall back to the built-in rows otherwise.
 /// (name, zh label, en label, prompt for the image model, frames)
-pub const POSES: [(&str, &str, &str, &str, u32); 12] = [
+pub const POSES: [(&str, &str, &str, &str, u32); 17] = [
     ("sit", "坐下", "Sit", "seen from the front, sitting on a guide line: one straight horizontal line of pure magenta #FF00FF, a thin hairline exactly 3 pixels thick, runs across the whole image at the same height in every frame; her bottom rests right on top of it, thighs level, lower legs hanging straight down in front of it; relaxed, small idle sway of the dangling feet. The line is the only magenta in the picture; draw no seat, shelf or ledge", 4),
+    ("wash_face", "揉脸洗脸", "Wash face", "Full body standing front view with feet planted. Raise both empty hands to the cheeks, close the eyes and rub the cheeks up and down twice, then lower the hands. Keep six distinct phases on one baseline.", 6),
+    ("hold_companion", "接抱小伙伴", "Hug companion", "Face forward, holding both cupped palms together at the center of the chest, three fifths down the standing body. Open the arms, steady the palms, gently cradle and relax. Keep both palms at the same support point. Draw only the owner with empty hands.", 4),
+    ("offer_paw", "伸手碰爪", "Offer a paw", "Facing right in side view, kneel and extend one open empty palm to a small friend near the ground. The palm is the rightmost part of the silhouette, about 15 percent of body height above the baseline. Prepare, reach, hold at full extension, retract. Draw the owner alone. Keep the feet planted.", 4),
+    ("tiptoe", "踮脚轻步", "Tiptoe", "Upright right-facing side view, taking six quiet alternating steps on tiptoe. Knees slightly bent, finger to lips. Keep both hands away from the floor, walking in place with stable body size and baseline.", 6),
+    ("crawl", "匍匐前进", "Crawl", "a right-facing seamless side-view crawling stride on level ground, alternating hands and knees in a low posture, with no net translation or ground line", 6),
     ("climb", "爬墙", "Climb", "seen from the side, climbing straight up a vertical surface on her right: in every frame one straight vertical line of pure magenta #FF00FF, a thin hairline exactly 3 pixels thick, runs the full image height just right of her, and her hands and the toes of her shoes touch it; alternating limbs reaching up. The line is the only magenta in the picture; draw no wall, pole or ladder", 6),
     ("hang", "挂着", "Hang", "hanging by both hands from a guide line: one straight horizontal line of pure magenta #FF00FF, a thin hairline exactly 3 pixels thick, runs across the whole image near the top at the same height in every frame; her hands grip it, arms straight up, legs dangling and gently swinging. The line is the only magenta in the picture; draw no bar, ledge or rope", 4),
     ("fall", "掉落", "Fall", "falling through the air, arms and legs flailing, surprised open mouth", 4),

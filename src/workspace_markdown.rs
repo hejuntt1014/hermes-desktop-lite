@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
 };
 
 use gpui::SharedString;
@@ -66,7 +66,7 @@ impl DocumentTarget {
 
 pub(super) enum DocumentSection {
     Markdown(SharedString),
-    Table(DocumentTable),
+    Table(Arc<DocumentTable>),
     Heading {
         depth: u8,
         label: SharedString,
@@ -77,11 +77,85 @@ pub(super) enum DocumentSection {
 pub(super) struct DocumentTable {
     pub align: Vec<AlignKind>,
     pub rows: Vec<Vec<InlineContent>>,
+    pub column_weights: Vec<f32>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum InlineContent {
     Text(SharedString),
     Markdown(SharedString),
+}
+
+impl DocumentTable {
+    fn new(align: Vec<AlignKind>, rows: Vec<Vec<InlineContent>>) -> Self {
+        let mut weights = vec![12_f32; align.len()];
+        for row in &rows {
+            if weights.len() < row.len() {
+                weights.resize(row.len(), 12.);
+            }
+            for (weight, value) in weights.iter_mut().zip(row) {
+                let (InlineContent::Text(text) | InlineContent::Markdown(text)) = value;
+                *weight = weight.max(text.chars().take(160).count() as f32);
+            }
+        }
+        Self {
+            align,
+            rows,
+            column_weights: weights,
+        }
+    }
+}
+
+// Only dispatch a whole pipe-delimited document whose cells cannot contain Markdown
+// syntax. Anything richer (including escapes, entities and autolinks) uses normal GFM.
+fn plain_table(source: &str) -> Option<DocumentTable> {
+    fn cells(line: &str) -> Option<impl Iterator<Item = &str>> {
+        Some(
+            line.strip_prefix('|')?
+                .strip_suffix('|')?
+                .split('|')
+                .map(|s| s.trim_matches(' ')),
+        )
+    }
+    fn text_row(line: &str, columns: usize) -> Option<Vec<InlineContent>> {
+        let mut row = Vec::new();
+        for text in cells(line)? {
+            if row.len() == columns
+                || text.is_empty()
+                || !text.chars().all(|c| c == ' ' || c.is_alphanumeric())
+            {
+                return None;
+            }
+            row.push(InlineContent::Text(text.to_owned().into()));
+        }
+        Some(row)
+    }
+    let mut lines = source.lines();
+    let header = lines.next()?;
+    let align = cells(lines.next()?)?
+        .map(|s| {
+            let bars = s.strip_prefix(':').unwrap_or(s);
+            let bars = bars.strip_suffix(':').unwrap_or(bars);
+            if bars.len() < 3 || !bars.bytes().all(|b| b == b'-') {
+                return None;
+            }
+            Some(match (s.starts_with(':'), s.ends_with(':')) {
+                (true, true) => AlignKind::Center,
+                (true, false) => AlignKind::Left,
+                (false, true) => AlignKind::Right,
+                (false, false) => AlignKind::None,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let header = text_row(header, align.len())?;
+    if header.len() != align.len() {
+        return None;
+    }
+    let mut rows = vec![header];
+    for line in lines {
+        rows.push(text_row(line, align.len())?);
+    }
+    Some(DocumentTable::new(align, rows))
 }
 
 struct Rewrite {
@@ -100,6 +174,19 @@ pub(super) fn is_markdown(path: &str, language: &str) -> bool {
 }
 
 pub(super) fn prepare_markdown(source: &str, path: &str) -> Option<DocumentPreview> {
+    if source.len() >= 4096
+        && let Some(table) = plain_table(source)
+    {
+        return Some(DocumentPreview {
+            sections: vec![DocumentSection::Table(Arc::new(table))],
+            links: Vec::new(),
+            headings: HashMap::new(),
+        });
+    }
+    prepare_gfm_document(source, path)
+}
+
+fn prepare_gfm_document(source: &str, path: &str) -> Option<DocumentPreview> {
     let mut options = ParseOptions::gfm();
     options.constructs.frontmatter = true;
     let document = to_mdast(source, &options).ok()?;
@@ -136,7 +223,7 @@ pub(super) fn prepare_markdown(source: &str, path: &str) -> Option<DocumentPrevi
             sections.push(DocumentSection::Markdown(body.into()));
         }
         let block = match child {
-            Node::Table(table) => DocumentSection::Table(builder.prepare_table(table)),
+            Node::Table(table) => DocumentSection::Table(Arc::new(builder.prepare_table(table))),
             Node::Heading(heading) => {
                 let (explicit_id, suffix) = explicit_heading_id(child, source).unwrap_or(("", ""));
                 let label = child.to_string();
@@ -249,10 +336,7 @@ impl DocumentBuilder<'_> {
             .filter_map(Node::children)
             .map(|cells| cells.iter().map(|cell| self.prepare_inline(cell)).collect())
             .collect();
-        DocumentTable {
-            align: table.align.clone(),
-            rows,
-        }
+        DocumentTable::new(table.align.clone(), rows)
     }
 }
 
@@ -414,4 +498,53 @@ fn literal_caption(caption: &str) -> String {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+
+    #[test]
+    fn plain_table_matches_gfm_for_alignment_unicode_spaces_and_short_rows() {
+        for newline in ["\n", "\r\n"] {
+            let source = [
+                "| Left | 中间 |Right| Four|",
+                "|:---|:---:|---:|---|",
+                "|  two  words   |你好 世界|42|ßeta|",
+                "|x|",
+                "|A|短行|",
+            ]
+            .join(newline);
+            let direct = plain_table(&source).unwrap();
+            let full = prepare_gfm_document(&source, "/grid.md").unwrap();
+            let [DocumentSection::Table(gfm)] = &full.sections[..] else {
+                panic!("expected GFM table")
+            };
+            assert_eq!(direct.align, gfm.align);
+            assert_eq!(direct.rows, gfm.rows);
+            assert_eq!(direct.column_weights, gfm.column_weights);
+        }
+    }
+
+    #[test]
+    fn rich_cells_escaped_pipes_and_mixed_documents_stay_with_the_gfm_parser() {
+        for value in [
+            "**bold**",
+            "a\\|b",
+            "&#65;",
+            "www.example.org",
+            "[site](https://example.org)",
+            "`code`",
+        ] {
+            assert!(plain_table(&format!("|A|B|\n|---|---|\n|X|{value}|")).is_none());
+        }
+        for source in [
+            "# heading\n|A|\n|---|",
+            "|A|\n|---|\n\nAfter",
+            "|A|B|\n|---|",
+            "|A|\n|---|\n|B|C|",
+        ] {
+            assert!(plain_table(source).is_none());
+        }
+    }
 }

@@ -11,13 +11,12 @@ mkdir -p dist
 
 copy_notices() {
     cp LICENSE THIRD_PARTY_NOTICES.md "$1/"
-    for asset in tabler codicon phosphor fonts pet/hd; do
+    for asset in tabler codicon phosphor pet/hd; do
         mkdir -p "$1/assets/$asset"
     done
     cp assets/tabler/LICENSE "$1/assets/tabler/"
     cp assets/codicon/{LICENSE,NOTICE} "$1/assets/codicon/"
     cp assets/phosphor/LICENSE "$1/assets/phosphor/"
-    cp assets/fonts/OFL-BodoniModa.txt "$1/assets/fonts/"
     cp assets/pet/hd/{LICENSE-realesrgan,LICENSE-onnxruntime,ThirdPartyNotices-onnxruntime.txt} "$1/assets/pet/hd/"
 }
 

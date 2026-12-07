@@ -4,7 +4,7 @@ use crate::i18n::text as tr;
 
 use std::{
     cell::{OnceCell, RefCell},
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     env,
     path::{Path, PathBuf},
     rc::Rc,
@@ -39,12 +39,14 @@ use super::{
     workspace_files::download_name,
 };
 
-const THUMBNAIL_LIMIT: usize = 32;
+const THUMBNAIL_LIMIT: usize = 128;
+const GEOMETRY_LIMIT: usize = 4096;
+const THUMBNAIL_BYTES: usize = 56 * 1024 * 1024;
 const PREVIEW_TOP: f32 = 32.;
 const PREVIEW_FOOTER: f32 = 62.;
 const PREVIEW_CONTROL_GAP: f32 = 10.;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     session: String,
     profile: String,
@@ -81,7 +83,7 @@ impl PreviewSource {
 
 enum Loading {
     Pending { _task: Task<()> },
-    Ready(Arc<RenderImage>),
+    Ready(MediaTexture),
     Failed(SharedString),
 }
 
@@ -89,7 +91,7 @@ struct Lightbox {
     key: ImageKey,
     source: PreviewSource,
     focus: Option<FocusHandle>,
-    preview: Option<Arc<RenderImage>>,
+    preview: Option<MediaTexture>,
     full: Loading,
     zoom_steps: i32,
     pan: Point<Pixels>,
@@ -120,8 +122,65 @@ impl Drop for Lightbox {
     }
 }
 
+/// Views sharing the same pixels share their lifetime in GPUI's texture atlas.
+#[derive(Clone)]
+pub(super) struct MediaTexture {
+    pub(super) pixels: Arc<RenderImage>,
+    _lifetime: Entity<()>,
+}
+
+impl MediaTexture {
+    pub(super) fn new(pixels: Arc<RenderImage>, cx: &mut App) -> Self {
+        let lifetime = crate::media::image_lifetime(pixels.clone(), cx);
+        Self { pixels, _lifetime: lifetime }
+    }
+}
+
+struct Thumbnail {
+    state: Loading,
+    bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct Demand {
+    scheduled: bool,
+    keys: HashSet<Key>,
+    missing: Vec<(Key, ChatImage)>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ThumbnailFrame(Rc<RefCell<Demand>>);
+
+impl ThumbnailFrame {
+    fn schedule(&self, view: gpui::WeakEntity<Desktop>, cx: &mut App) {
+        if std::mem::replace(&mut self.0.borrow_mut().scheduled, true) { return; }
+        let frame = self.clone();
+        cx.defer(move |app| {
+            let demand = std::mem::take(&mut *frame.0.borrow_mut());
+            let _ = view.update(app, |this, cx| {
+                if Rc::ptr_eq(&frame.0, &this.media.frame.0) {
+                    this.update_thumbnails(demand, cx);
+                }
+            });
+        });
+    }
+}
+
+struct CancelFetch(AbortHandle);
+
+impl Drop for CancelFetch {
+    fn drop(&mut self) { self.0.abort(); }
+}
+
 pub(super) struct MediaView {
-    thumbnails: VecDeque<(Key, Loading)>,
+    thumbnails: HashMap<Key, Thumbnail>,
+    // Eviction must not change the height of previously measured transcript rows.
+    dimensions: HashMap<Key, Size<gpui::DevicePixels>>,
+    geometry_order: VecDeque<Key>,
+    clock: u64,
+    decoded_bytes: usize,
+    frame: ThumbnailFrame,
     draft_thumbnails: HashMap<PathBuf, Loading>,
     requests: Arc<Semaphore>,
     lightbox: Option<Lightbox>,
@@ -133,7 +192,12 @@ pub(super) struct MediaView {
 impl Default for MediaView {
     fn default() -> Self {
         Self {
-            thumbnails: VecDeque::new(),
+            thumbnails: HashMap::new(),
+            dimensions: HashMap::new(),
+            geometry_order: VecDeque::new(),
+            clock: 0,
+            decoded_bytes: 0,
+            frame: ThumbnailFrame::default(),
             draft_thumbnails: HashMap::new(),
             requests: Arc::new(Semaphore::new(3)),
             lightbox: None,
@@ -151,16 +215,72 @@ impl MediaView {
 
     pub fn draft_thumbnail(&self, path: &Path) -> Option<Arc<RenderImage>> {
         match self.draft_thumbnails.get(path)? {
-            Loading::Ready(image) => Some(image.clone()),
+            Loading::Ready(image) => Some(image.pixels.clone()),
             _ => None,
         }
     }
 
+    fn remember_dimensions(&mut self, key: Key, size: Size<gpui::DevicePixels>) {
+        if self.dimensions.insert(key.clone(), size).is_none() {
+            self.geometry_order.push_back(key);
+        }
+        if self.geometry_order.len() > GEOMETRY_LIMIT
+            && let Some(oldest) = self.geometry_order.pop_front()
+        {
+            self.dimensions.remove(&oldest);
+        }
+    }
+
+    fn over_budget(&self) -> bool {
+        self.decoded_bytes > THUMBNAIL_BYTES || self.thumbnails.len() > THUMBNAIL_LIMIT
+    }
+
+    fn trim_thumbnails(&mut self) {
+        if !self.over_budget() { return; }
+
+        // Only idle images compete for eviction. Active images and their pending
+        // loads survive even when a screenful of tiny cards exceeds a budget.
+        let mut idle: Vec<_> = self.thumbnails.iter()
+            .filter(|(_, entry)| entry.last_used != self.clock)
+            .map(|(key, entry)| (entry.last_used, key.clone())).collect();
+        idle.sort_unstable_by_key(|(at, _)| *at);
+        for (_, key) in idle {
+            if !self.over_budget() { break; }
+            if let Some(entry) = self.thumbnails.remove(&key) {
+                self.decoded_bytes -= entry.bytes;
+            }
+        }
+    }
+
     pub fn retry_failed_thumbnails(&mut self, session: &str) {
-        self.thumbnails.retain(|(key, loading)| {
-            key.session != session || !matches!(loading, Loading::Failed(_))
+        self.thumbnails.retain(|key, entry| {
+            key.session != session || !matches!(entry.state, Loading::Failed(_))
         });
     }
+}
+
+/// Paint the transparency grid only inside the fitted image, including for letterboxed thumbnails.
+pub(super) fn image_on_checkerboard(image: Arc<RenderImage>) -> Div {
+    let dimensions = image.size(0);
+    div()
+        .relative()
+        .size_full()
+        .flex_none()
+        .child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let fitted = ObjectFit::Contain.get_bounds(bounds, dimensions);
+                    window.paint_quad(gpui::fill(fitted, gpui::rgb(0xffffff)));
+                    let cell = (8. * window.scale_factor()).round().max(1.);
+                    window.paint_quad(gpui::fill(fitted, gpui::checkerboard(gpui::rgb(0xd8dadd), cell)));
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+        .child(img(image).size_full().object_fit(ObjectFit::Contain))
 }
 
 pub(super) struct TranscriptImages<'a> {
@@ -189,6 +309,32 @@ impl<'a> TranscriptImages<'a> {
         entity: &Entity<Desktop>,
         app: &mut App,
     ) -> Option<Div> {
+        self.sized_strip(
+            images,
+            if user { (260., 175.) } else { (586., 385.) },
+            false,
+            entity,
+            app,
+        )
+    }
+
+    pub(super) fn tool_thumbnail(
+        &self,
+        image: &ChatImage,
+        entity: &Entity<Desktop>,
+        app: &mut App,
+    ) -> Option<Div> {
+        self.sized_strip(std::slice::from_ref(image), (128., 84.), true, entity, app)
+    }
+
+    fn sized_strip(
+        &self,
+        images: &[ChatImage],
+        (max_width, max_height): (f32, f32),
+        compact: bool,
+        entity: &Entity<Desktop>,
+        app: &mut App,
+    ) -> Option<Div> {
         if images.is_empty() {
             return None;
         }
@@ -200,8 +346,7 @@ impl<'a> TranscriptImages<'a> {
             .items_start()
             .gap_2()
             .pt_1();
-        let max_width = self.available.min(if user { 260. } else { 586. });
-        let max_height = if user { 175. } else { 385. };
+        let max_width = self.available.min(max_width);
         for (index, image) in images.iter().enumerate() {
             let scoped;
             let image = if let ImageSource::Gateway(path) = &image.source
@@ -221,26 +366,30 @@ impl<'a> TranscriptImages<'a> {
                 profile: self.profile.to_owned(),
                 image: image.identity(),
             };
-            let (preview, error, request) = match entity
-                .read(app)
-                .media
-                .thumbnails
-                .iter()
-                .find(|(candidate, _)| *candidate == key)
-            {
-                Some((_, Loading::Ready(image))) => (Some(image.clone()), None, false),
-                Some((_, Loading::Failed(error))) => (None, Some(error.clone()), false),
-                Some((_, Loading::Pending { .. })) => (None, None, false),
-                None => (None, None, true),
+            let media = &entity.read(app).media;
+            let entry = media.thumbnails.get(&key);
+            let (preview, error) = match entry.map(|e| &e.state) {
+                Some(Loading::Ready(image)) => (Some(image.pixels.clone()), None),
+                Some(Loading::Failed(error)) => (None, Some(error.clone())),
+                _ => (None, None),
             };
-            if request {
-                let weak = entity.downgrade();
+            let demand = {
+                let frame = media.frame.clone();
+                let owner = entity.downgrade();
                 let key = key.clone();
-                let source = image.clone();
-                app.defer(move |app| {
-                    let _ = weak.update(app, |desktop, cx| desktop.load_thumbnail(key, source, cx));
-                });
-            }
+                let missing = entry.is_none().then(|| image.clone());
+                gpui::canvas(move |bounds, window, app| {
+                    // Preload a screen ahead, including when one message spans many screens.
+                    let height = window.viewport_size().height;
+                    if bounds.bottom() >= -height && bounds.top() <= height * 2. {
+                        frame.schedule(owner, app);
+                        let mut demand = frame.0.borrow_mut();
+                        if demand.keys.insert(key.clone()) && let Some(image) = missing {
+                            demand.missing.push((key, image));
+                        }
+                    }
+                }, |_, _, _, _| ()).absolute().size_full()
+            };
             let weak = entity.downgrade();
             let source = PreviewSource::Chat(key.clone(), image.clone());
             let gallery_index = {
@@ -255,11 +404,13 @@ impl<'a> TranscriptImages<'a> {
             #[cfg(windows)]
             let name = format!("{name} · {}", tr("拖到其他应用"));
             let preview_open = entity.read(app).media.is_open();
-            let (width, height) = preview
-                .as_ref()
-                .map_or((max_width.min(280.), 108.), |image| {
-                    fit_size(image, max_width, max_height, false)
-                });
+            let known_size = preview.as_ref().map(|image| image.size(0))
+                .or_else(|| media.dimensions.get(&key).copied());
+            let (width, height) = if compact {
+                (max_width, max_height)
+            } else {
+                known_size.map_or((max_width.min(280.), 108.), |size| fit_dimensions(size, max_width, max_height, false))
+            };
             let card = div()
                 .id(("transcript-image", index))
                 .relative()
@@ -291,13 +442,8 @@ impl<'a> TranscriptImages<'a> {
                     let weak = entity.downgrade();
                     let source = PreviewSource::Chat(key.clone(), image.clone());
                     let busy = entity.read(app).media.downloading.as_ref() == Some(&source.key());
-                    card.child(
-                        img(preview)
-                            .size_full()
-                            .flex_none()
-                            .object_fit(ObjectFit::Contain),
-                    )
-                    .when(width >= 68. && height >= 54., |card| {
+                    card.child(image_on_checkerboard(preview))
+                    .when(!compact && width >= 68. && height >= 54., |card| {
                         card.child(
                             media_button_base("save-inline-image", tr("下载原图"))
                                 .absolute()
@@ -361,7 +507,7 @@ impl<'a> TranscriptImages<'a> {
             }));
             #[cfg(windows)]
             let card = super::chat_drag::attach(card, entity, source, app);
-            strip = strip.child(card.children(progress.map(|percent| super::view::download_edge(percent))));
+            strip = strip.child(card.child(demand).children(progress.map(|percent| super::view::download_edge(percent))));
         }
         Some(strip)
     }
@@ -385,7 +531,7 @@ impl Desktop {
                 let result = job.await;
                 let _ = view.update(cx, |this, cx| {
                     if let Some(state) = this.media.draft_thumbnails.get_mut(&source) {
-                        *state = load_result(result);
+                        *state = load_result(result, cx);
                         cx.notify();
                     }
                 });
@@ -396,11 +542,31 @@ impl Desktop {
         }
     }
 
+    pub(super) fn trim_hidden_thumbnails(&self, cx: &mut Context<Self>) {
+        // A redraw without image cards must also release a previously oversized active set.
+        if self.media.over_budget() {
+            self.media.frame.schedule(cx.weak_entity(), cx);
+        }
+    }
+
+    fn update_thumbnails(&mut self, demand: Demand, cx: &mut Context<Self>) {
+        self.media.clock += 1;
+        for key in demand.keys {
+            if let Some(entry) = self.media.thumbnails.get_mut(&key) {
+                entry.last_used = self.media.clock;
+            }
+        }
+        for (key, image) in demand.missing {
+            self.load_thumbnail(key, image, cx);
+        }
+        self.media.trim_thumbnails();
+    }
+
     fn load_thumbnail(&mut self, key: Key, image: ChatImage, cx: &mut Context<Self>) {
         let Some(gateway) = self.gateway.clone() else {
             return;
         };
-        if self.out.is_none() || self.media.thumbnails.iter().any(|(old, _)| *old == key) {
+        if self.out.is_none() || self.media.thumbnails.contains_key(&key) {
             return;
         }
         let requests = self.media.requests.clone();
@@ -421,26 +587,26 @@ impl Desktop {
             }
         });
         let stored_key = key.clone();
+        let cancel = CancelFetch(fetch.abort_handle());
         let task = cx.spawn(async move |view, cx| {
+            let _cancel = cancel;
             let result = fetch.await;
             let _ = view.update(cx, |desktop, cx| {
-                if let Some((_, state)) = desktop
-                    .media
-                    .thumbnails
-                    .iter_mut()
-                    .find(|(candidate, _)| *candidate == key)
-                {
-                    *state = load_result(result);
+                if let Some(entry) = desktop.media.thumbnails.get_mut(&key) {
+                    entry.state = load_result(result, cx);
+                    if let Loading::Ready(image) = &entry.state {
+                        let size = image.pixels.size(0);
+                        entry.bytes = size.width.0 as usize * size.height.0 as usize * 4;
+                        desktop.media.decoded_bytes += entry.bytes;
+                        desktop.media.remember_dimensions(key, size);
+                    }
                     cx.notify();
                 }
             });
         });
-        self.media
-            .thumbnails
-            .push_back((stored_key, Loading::Pending { _task: task }));
-        if self.media.thumbnails.len() > THUMBNAIL_LIMIT {
-            self.media.thumbnails.pop_front();
-        }
+        self.media.thumbnails.insert(stored_key, Thumbnail {
+            state: Loading::Pending { _task: task }, bytes: 0, last_used: self.media.clock,
+        });
     }
 
     pub(super) fn download_chat_image(
@@ -473,14 +639,9 @@ impl Desktop {
                 let Some(gateway) = self.gateway.clone() else {
                     return;
                 };
-                let preview = self.media.thumbnails.iter().find_map(|(candidate, state)| {
-                    if candidate == key
-                        && let Loading::Ready(image) = state
-                    {
-                        Some(image.clone())
-                    } else {
-                        None
-                    }
+                let preview = self.media.thumbnails.get(key).and_then(|entry| match &entry.state {
+                    Loading::Ready(texture) => Some(texture.clone()),
+                    _ => None,
                 });
                 let requests = self.media.requests.clone();
                 let session = key.session.clone();
@@ -493,7 +654,10 @@ impl Desktop {
                 (preview, fetch)
             }
             PreviewSource::Draft(path) => {
-                let preview = self.media.draft_thumbnail(path);
+                let preview = self.media.draft_thumbnails.get(path).and_then(|entry| match entry {
+                    Loading::Ready(texture) => Some(texture.clone()),
+                    _ => None,
+                });
                 let path = path.clone();
                 let fetch = self
                     .runtime
@@ -551,7 +715,7 @@ impl Desktop {
         &mut self,
         source: PreviewSource,
         gallery: Option<Gallery>,
-        preview: Option<Arc<RenderImage>>,
+        preview: Option<MediaTexture>,
         fetch: JoinHandle<anyhow::Result<Arc<RenderImage>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -570,7 +734,7 @@ impl Desktop {
                     return;
                 };
                 lightbox.fetch_abort = None;
-                lightbox.full = load_result(result);
+                lightbox.full = load_result(result, cx);
                 cx.notify();
             });
         });
@@ -586,7 +750,7 @@ impl Desktop {
         session: String,
         profile: String,
         image: ChatImage,
-        pixels: Arc<RenderImage>,
+        pixels: MediaTexture,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -799,11 +963,7 @@ impl Desktop {
                     }),
                 )
                 .on_click(|_, _, app| app.stop_propagation())
-                .child(
-                    img(image.clone())
-                        .size_full()
-                        .object_fit(ObjectFit::Contain),
-                )
+                .child(image_on_checkerboard(image.clone()))
         });
         let visible_bottom = lightbox
             .image()
@@ -1015,8 +1175,8 @@ impl Lightbox {
 
     fn image(&self) -> Option<&Arc<RenderImage>> {
         match &self.full {
-            Loading::Ready(image) => Some(image),
-            _ => self.preview.as_ref(),
+            Loading::Ready(image) => Some(&image.pixels),
+            _ => self.preview.as_ref().map(|image| &image.pixels),
         }
     }
 
@@ -1083,7 +1243,10 @@ fn media_button_base(id: &'static str, label: &'static str) -> Stateful<Div> {
 }
 
 fn fit_size(image: &RenderImage, max_width: f32, max_height: f32, upscale: bool) -> (f32, f32) {
-    let size = image.size(0);
+    fit_dimensions(image.size(0), max_width, max_height, upscale)
+}
+
+fn fit_dimensions(size: Size<gpui::DevicePixels>, max_width: f32, max_height: f32, upscale: bool) -> (f32, f32) {
     let width = size.width.0.max(1) as f32;
     let height = size.height.0.max(1) as f32;
     let fit = (max_width / width).min(max_height / height);
@@ -1093,10 +1256,60 @@ fn fit_size(image: &RenderImage, max_width: f32, max_height: f32, upscale: bool)
 
 fn load_result(
     result: Result<anyhow::Result<Arc<RenderImage>>, tokio::task::JoinError>,
+    cx: &mut App,
 ) -> Loading {
     match result {
-        Ok(Ok(image)) => Loading::Ready(image),
+        Ok(Ok(image)) => Loading::Ready(MediaTexture::new(image, cx)),
         Ok(Err(error)) => Loading::Failed(error.to_string().into()),
         Err(_) => Loading::Failed(tr("无法加载图片").into()),
+    }
+}
+
+#[cfg(test)]
+mod thumbnail_tests {
+    use super::*;
+
+    fn key(ix: usize) -> Key {
+        Key {
+            session: "session".into(),
+            profile: "profile".into(),
+            image: ImageIdentity::Gateway(format!("/images/{ix}.png").into()),
+        }
+    }
+
+    fn insert(cache: &mut MediaView, ix: usize, last_used: u64, bytes: usize) {
+        cache.thumbnails.insert(key(ix), Thumbnail {
+            state: Loading::Failed("fixture".into()), bytes, last_used,
+        });
+        cache.decoded_bytes += bytes;
+    }
+
+    #[test]
+    fn a_screenful_survives_eviction_and_the_oldest_idle_image_leaves_first() {
+        let mut cache = MediaView { clock: 10, ..MediaView::default() };
+        for ix in 0..=THUMBNAIL_LIMIT {
+            insert(&mut cache, ix, 10, 1024);
+        }
+        cache.trim_thumbnails();
+        assert_eq!(cache.thumbnails.len(), THUMBNAIL_LIMIT + 1);
+        cache.thumbnails.get_mut(&key(0)).unwrap().last_used = 8;
+        cache.thumbnails.get_mut(&key(1)).unwrap().last_used = 9;
+        cache.trim_thumbnails();
+        assert!(!cache.thumbnails.contains_key(&key(0)));
+        assert!(cache.thumbnails.contains_key(&key(1)));
+        assert_eq!(cache.decoded_bytes, THUMBNAIL_LIMIT * 1024);
+    }
+
+    #[test]
+    fn pixel_budget_evicts_offscreen_pixels_but_keeps_their_layout_size() {
+        let mut cache = MediaView { clock: 2, ..MediaView::default() };
+        let dimensions = size(gpui::DevicePixels(780), gpui::DevicePixels(580));
+        cache.remember_dimensions(key(0), dimensions);
+        insert(&mut cache, 0, 1, 780 * 580 * 4);
+        insert(&mut cache, 1, 2, THUMBNAIL_BYTES);
+        cache.trim_thumbnails();
+        assert_eq!(cache.dimensions.get(&key(0)), Some(&dimensions));
+        assert!(!cache.thumbnails.contains_key(&key(0)));
+        assert_eq!(cache.decoded_bytes, THUMBNAIL_BYTES);
     }
 }

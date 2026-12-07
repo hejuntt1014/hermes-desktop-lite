@@ -88,6 +88,8 @@ pub struct DisplayPreferences {
     pub wallpaper_history: Vec<PathBuf>,
     pub message_size: u8,
     pub conversation_backdrop: bool,
+    /// Animated theme effects (the winter theme's snow and frost).
+    pub motion_effects: bool,
     pub turn_rail: bool,
     pub reasoning: ReasoningVisibility,
     pub sidebar_open: bool,
@@ -212,6 +214,7 @@ impl Default for DisplayPreferences {
             wallpaper_history: Vec::new(),
             message_size: 13,
             conversation_backdrop: true,
+            motion_effects: true,
             turn_rail: true,
             reasoning: ReasoningVisibility::Gateway,
             sidebar_open: true,
@@ -358,6 +361,9 @@ pub struct Workspace {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub command_receipts:
         BTreeMap<String, BTreeMap<String, Vec<crate::command_receipt::CommandReceipt>>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub transcript_timings:
+        BTreeMap<String, BTreeMap<String, crate::session_timing::TranscriptTimings>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

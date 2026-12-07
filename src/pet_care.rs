@@ -48,6 +48,7 @@ pub(super) struct Emote {
     pub frames: u32,
     pub started: Instant,
     pub loops: u32,
+    pub needs_companion: bool,
 }
 
 #[derive(Default)]
@@ -61,6 +62,14 @@ struct Rub {
     since: Option<Instant>,
 }
 
+pub(super) struct PendingPerformance {
+    pub partner:Option<String>,
+    pub action: String,
+    pub look: String,
+    pub drawings: Vec<String>,
+    pub until: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct Care {
     pub asleep: bool,
@@ -72,7 +81,7 @@ pub(super) struct Care {
     rub: Rub,
     pub emote: Option<Emote>,
     /// A learned move to show off once its frames arrive.
-    pub queued_emote: Option<String>,
+    pub queued_emote: Option<PendingPerformance>,
     pub flair: Option<Flair>,
     flairs: usize,
     rng: Rng,
@@ -107,15 +116,17 @@ impl Desktop {
         }
         if let Some(emote) = self.pet.care.emote {
             let frame_ms = Duration::from_millis(self.pet.layout.frame_ms(emote.frames));
-            if now.duration_since(emote.started) >= frame_ms * emote.frames * emote.loops {
+            if emote.needs_companion && !self.pet_companion_present() || now.duration_since(emote.started) >= frame_ms * emote.frames * emote.loops {
                 self.pet.care.emote = None;
             }
         }
-        if let Some(name) = self.pet.care.queued_emote.clone()
-            && self.pet.move_rows.contains_key(&name)
-        {
-            self.pet.care.queued_emote = None;
-            self.pet_play_emote(&name);
+        if let Some(pending) = self.pet.care.queued_emote.take() {
+            if now < pending.until && pending.partner.as_ref().is_none_or(|id| self.visible_members().contains(id)) && self.pet_action_available(&pending.action) && pending.look == self.pet_look()
+                && !(pending.drawings.iter().all(|id| self.pet.move_rows.contains_key(id))
+                    && match &pending.partner {Some(id)=>self.with_member(id,|this|this.pet_request_action(&pending.action)).unwrap_or(false),None=>self.pet_request_action(&pending.action)})
+            {
+                self.pet.care.queued_emote = Some(pending);
+            }
         }
         if self.pet.care.vitals_at.is_some_and(|at| now.duration_since(at) < VITALS_EVERY) {
             return;
@@ -348,50 +359,34 @@ impl Desktop {
     }
 
     /// Play a named move: a built-in pose or one the pet learned.
-    pub(super) fn pet_play_emote(&mut self, name: &str) {
+    pub(super) fn pet_pose_frames(&self, name: &str) -> Option<(usize, u32)> {
+        if let Some(frames) = self.pet.move_rows.get(name) {
+            return Some(*frames);
+        }
         let state = match name {
             "wave" | "waving" | "hi" | "hello" | "greet" => Some(PetState::Wave),
-            "jump" | "happy" | "celebrate" | "excited" | "yay" | "dance" => Some(PetState::Jump),
+            "jump" | "happy" | "celebrate" | "excited" | "yay" => Some(PetState::Jump),
             "sad" | "cry" | "failed" | "upset" | "angry" => Some(PetState::Failed),
             "think" | "thinking" | "review" | "read" | "curious" => Some(PetState::Review),
             "wait" | "waiting" | "bored" | "sleepy" => Some(PetState::Waiting),
             "run" | "running" => Some(PetState::Run),
             _ => None,
         };
-        let (row, frames) = match state {
-            Some(state) => {
-                let row = self.pet.layout.state_row(state);
-                (row, self.pet.layout.frames_in_row(row, Some(state)))
-            }
-            None => match self.pet.move_rows.get(name) {
-                Some(found) => *found,
-                // Known but not drawn for this look yet (or still downloading):
-                // a hop of joy in her current clothes stands in.
-                None if crate::pet_life::pose(name).is_some()
-                    || self
-                        .settings
-                        .display
-                        .pet
-                        .souls
-                        .get(&self.pet_slug())
-                        .is_some_and(|soul| soul.learned.iter().any(|action| action.name == name)) =>
-                {
-                    let row = self.pet.layout.state_row(PetState::Jump);
-                    (row, self.pet.layout.frames_in_row(row, Some(PetState::Jump)))
-                }
-                None => return,
-            },
-        };
-        if state.is_some() && row == self.pet.layout.state_row(PetState::Idle) {
-            // The sheet lacks this pose (state_row fell back to idle).
-            return;
-        }
+        let state = state?;
+        let row = self.pet.layout.state_row(state);
+        (row != self.pet.layout.state_row(PetState::Idle)).then(|| (row, self.pet.layout.frames_in_row(row, Some(state))))
+    }
+
+    pub(super) fn pet_play_emote(&mut self, name: &str) {
+        if !self.pet_action_available(name) { return; }
+        let Some((row, frames)) = self.pet_pose_frames(name) else { return };
         self.pet_wake_up();
         self.pet.care.emote = Some(Emote {
             row,
             frames: frames.max(1),
             started: Instant::now(),
             loops: EMOTE_LOOPS,
+            needs_companion: self.pet_action_needs_companion(name),
         });
     }
 
@@ -452,19 +447,43 @@ pub(super) struct VitalsView {
 }
 
 impl Desktop {
+    pub(super) fn pet_show_performance(&mut self, name: &str, label: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.display.pet.placement == crate::settings::PetPlacement::Window
+            && !self.pet_behavior(name).is_some_and(|steps| steps.iter().any(crate::pet_behavior::Step::needs_desktop))
+        {
+            self.close_settings(window, cx);
+        }
+        self.pet_perform(name, label, cx);
+    }
+
     /// Settings → moves: show a move now, saying so, or why not.
     pub(super) fn pet_perform(&mut self, name: &str, label: &str, cx: &mut Context<Self>) {
-        if self.settings.display.pet.placement == crate::settings::PetPlacement::Window && self.settings_open {
-            self.banner = Some(tr("宠物在窗口内时，设置页打开期间它是隐藏的；关掉设置就能看到它表演").into());
-            self.pet_play_emote(name);
+        if !self.pet_action_available(name) { return; }
+        if !self.pet_world_active() && self.pet_behavior(name).is_some_and(|s|s.iter().any(crate::pet_behavior::Step::needs_desktop)) {
+            self.banner = Some(tr("把我放到桌面上才能玩这个哦").into());
+            cx.notify();
             return;
         }
-        if self.pet_world_airborne() {
-            let line = if is_english() { "Let me land first~" } else { "等我先落地～" };
+        if self.settings.display.pet.placement == crate::settings::PetPlacement::Window && self.settings_open {
+            self.banner = Some(tr("宠物在窗口内时，设置页打开期间它是隐藏的；关掉设置就能看到它表演").into());
+            self.pet_stop_routine();
+            self.pet_request_manual_action(name);
+            return;
+        }
+        if let Some(kind) = super::pet_habits::world_play(name) {
+            self.pet_preview_play(kind, cx);
+            return;
+        }
+        if self.pet_defer_until_landing(name, cx) {
+            let line = if is_english() { "Right after I land~" } else { "落地就来～" };
             self.pet_say(line.to_owned(), None, BubbleKind::Info);
         } else {
-            self.pet_play_emote(name);
-            self.pet_say(format!("{label}～"), None, BubbleKind::Info);
+            self.pet_stop_routine();
+            let line = if self.pet_request_manual_action(name) { format!("{label}～") }
+                else if is_english() { "Let me get my footing first~".to_owned() }
+                else { "等我先站稳～".to_owned() };
+            let kind = if self.has_routine() { BubbleKind::Performance } else { BubbleKind::Info };
+            self.pet_say(line, None, kind);
         }
         self.pet.view.pops += 1;
         self.pet_repaint(cx);

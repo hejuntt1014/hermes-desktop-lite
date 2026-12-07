@@ -17,6 +17,14 @@ pub enum Preset {
     Pink,
     Paper,
     Terminal,
+    Winter,
+}
+
+/// A live effect a theme layers over the window (see `winter.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    Winter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,7 +79,13 @@ pub struct Palette {
 }
 
 impl Preset {
-    pub const ALL: [Self; 4] = [Self::Default, Self::Pink, Self::Paper, Self::Terminal];
+    pub const ALL: [Self; 5] = [
+        Self::Default,
+        Self::Pink,
+        Self::Paper,
+        Self::Terminal,
+        Self::Winter,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -79,6 +93,7 @@ impl Preset {
             Self::Pink => "pink",
             Self::Paper => "paper",
             Self::Terminal => "terminal",
+            Self::Winter => "winter",
         }
     }
 
@@ -87,7 +102,7 @@ impl Preset {
     }
 
     pub fn appearance(self) -> Appearance {
-        if self == Self::Terminal {
+        if matches!(self, Self::Terminal | Self::Winter) {
             Appearance::Dark
         } else {
             Appearance::Light
@@ -100,7 +115,12 @@ impl Preset {
             Self::Pink => tr("粉色"),
             Self::Paper => tr("纸黄"),
             Self::Terminal => tr("蓝调时刻"),
+            Self::Winter => tr("冬夜"),
         }
+    }
+
+    pub fn effect(self) -> Option<Effect> {
+        (self == Self::Winter).then_some(Effect::Winter)
     }
 
     pub fn palette(self) -> Palette {
@@ -174,6 +194,25 @@ impl Preset {
                 foreground: 0xdcdfe4,
                 muted: 0xa8b3c5,
                 link: 0x8ac9fa,
+                positive: 0x7ed6b6,
+                warning: 0xe4bd75,
+                danger: 0xf09d9a,
+                sidebar: None,
+                composer: None,
+                code: None,
+            },
+            Self::Winter => Palette {
+                canvas: 0x101b2c,
+                surface: 0x16233a,
+                chrome: 0x0d1626,
+                line: 0x2b3d5a,
+                selection: 0x26395a,
+                message: 0x223a5e,
+                accent: 0x8ac9fa,
+                primary: 0x3b7cc0,
+                foreground: 0xe2ebf7,
+                muted: 0xa3b5cf,
+                link: 0x9fd4ff,
                 positive: 0x7ed6b6,
                 warning: 0xe4bd75,
                 danger: 0xf09d9a,

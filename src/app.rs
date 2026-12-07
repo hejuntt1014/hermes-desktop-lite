@@ -2,7 +2,7 @@ use crate::i18n::text as tr;
 
 use std::{
     collections::{HashMap, HashSet},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
@@ -18,6 +18,7 @@ use crate::{
     gateway::{Gateway, Outgoing, Update},
     session::{BranchPoint, PromptRoute, Row, Session, SessionTarget, Summary, string},
     session_activity::Kind as WorkKind,
+    session_timing::TranscriptTimings,
     settings::{ChatTab, LaunchOptions, Prepared, ReadingPosition, Settings, Workspace},
 };
 
@@ -145,6 +146,10 @@ mod pet_question;
 mod pet_view;
 #[path = "pet_brain.rs"]
 mod pet_brain;
+#[path = "pet_brain_home.rs"]
+mod pet_brain_home;
+#[path = "pet_companion.rs"]
+mod pet_companion;
 #[path = "pet_care.rs"]
 mod pet_care;
 #[path = "pet_persona.rs"]
@@ -324,6 +329,10 @@ pub struct Desktop {
     status: &'static str,
     gateway_version: Option<String>,
     banner: Option<SharedString>,
+    pet_build: Option<pet_controller::ArtKey>,
+    chat_transcript: Entity<view::ChatTranscript>,
+    pane_pet: Entity<pet_view::PanePet>,
+    winter_layer: Entity<crate::winter::Layer>,
     pet: pet_controller::PetRuntime,
 }
 
@@ -421,6 +430,11 @@ impl Desktop {
         ];
         let background_view = BackgroundView::new(&mut settings.display, window, cx);
         let list = ListState::new(0, ListAlignment::Top, px(260.));
+        cx.observe_self(|this, _| this.pet.signals_current = false).detach();
+        let owner = cx.entity();
+        let chat_transcript = cx.new(|cx| view::ChatTranscript::new(&owner, cx));
+        let pane_pet = cx.new(|_| pet_view::PanePet(owner.downgrade()));
+        let winter_layer = cx.new(|_| crate::winter::Layer);
         let mut this = Self {
             window_handle: window.window_handle(),
             runtime,
@@ -515,6 +529,10 @@ impl Desktop {
             expanded: Default::default(),
             status: "未连接",
             gateway_version: None,
+            pet_build: Default::default(),
+            chat_transcript,
+            pane_pet,
+            winter_layer,
             pet: Default::default(),
         };
         #[cfg(not(windows))]
@@ -662,6 +680,41 @@ impl Desktop {
     fn workspace_mut(&mut self) -> &mut Workspace {
         let key = self.settings.workspace_key().to_owned();
         self.settings.workspaces.entry(key).or_default()
+    }
+
+    fn timing_profile<'a>(&'a self, session: &'a Session) -> &'a str {
+        if session.profile.is_empty() {
+            &self.profiles.serving
+        } else {
+            &session.profile
+        }
+    }
+
+    fn transcript_timings(&self, key: &str) -> Option<&TranscriptTimings> {
+        let session = self.sessions.get(key)?;
+        self.workspace()?
+            .transcript_timings
+            .get(self.timing_profile(session))?
+            .get(session.timing_key(key))
+    }
+
+    fn save_transcript_timings(&mut self, key: &str, cx: &mut Context<Self>) {
+        let session = &self.sessions[key];
+        if session.recorded_timings.is_empty() {
+            return;
+        }
+        let profile = self.timing_profile(session).to_owned();
+        let conversation = session.timing_key(key).to_owned();
+        let recorded = std::mem::take(&mut self.sessions.get_mut(key).unwrap().recorded_timings);
+        let stored = self.workspace_mut()
+            .transcript_timings
+            .entry(profile)
+            .or_default()
+            .entry(conversation)
+            .or_default();
+        stored.replies.extend(recorded.replies);
+        stored.tools.extend(recorded.tools);
+        self.schedule_save(cx);
     }
 
     fn key(&self) -> String {
@@ -830,6 +883,10 @@ impl Desktop {
                 if kept != self.visible_count || new_count != self.visible_count {
                     self.list.splice(kept..self.visible_count, new_count - kept);
                 }
+            }
+            if prepended_rows.is_some() {
+                let added = turns.len().saturating_sub(self.turns.len());
+                self.turn_rail.jumped = self.turn_rail.jumped.map(|index| index + added);
             }
             self.timeline = items;
             self.turns = turns;
@@ -1322,12 +1379,11 @@ impl Desktop {
         let session = self.sessions.entry(key.to_owned()).or_default();
         let paged = !session.history_rest_unavailable;
         let mut params = hermes_client_core::resume(self.canonical, key, paged);
-        if let Some(summary) = self
-            .rows
-            .iter()
-            .find(|row| row.id == key)
-            .filter(|row| !row.profile.is_empty())
-        {
+        let summary = self.rows.iter().find(|row| row.id == key);
+        if let Some(summary) = summary {
+            session.timing_lineage.clone_from(&summary.lineage_root);
+        }
+        if let Some(summary) = summary.filter(|row| !row.profile.is_empty()) {
             session.profile = summary.profile.clone();
         } else if session.profile.is_empty()
             && let Some(profile) = saved_profile
@@ -1429,9 +1485,10 @@ impl Desktop {
                     session.submitting = false;
                     session.attached = false;
                     session.parked.clear();
+                    session.clock = Default::default();
                 }
                 for (_, call) in std::mem::take(&mut self.pending) {
-                    self.lost(call, false);
+                    self.lost(call, false, cx);
                 }
                 self.pet_offline(cx);
                 if !retry {
@@ -1446,7 +1503,7 @@ impl Desktop {
                 Some(Call::ModelOptions(scope, request)) => {
                     self.fallback_model_options(scope, request, cx);
                 }
-                Some(call) => self.lost(call, true),
+                Some(call) => self.lost(call, true, cx),
                 None => {}
             },
         }
@@ -1505,7 +1562,7 @@ impl Desktop {
         .detach();
     }
 
-    fn lost(&mut self, call: Call, timeout: bool) {
+    fn lost(&mut self, call: Call, timeout: bool, cx: &mut Context<Self>) {
         match call {
             Call::Create { .. } => {
                 self.banner = Some(tr("未收到新会话确认，草稿已保留").into());
@@ -1556,7 +1613,7 @@ impl Desktop {
                 }
             }
             Call::Replay(key) if timeout => self.resume(&key, true),
-            Call::RunningReplay(key, _) => self.end_attach(&key),
+            Call::RunningReplay(key, _) => self.end_attach(&key, cx),
             Call::Resume { key, .. } | Call::Replay(key) => {
                 if let Some(session) = self.sessions.get_mut(&key) {
                     session.loading = false;
@@ -1581,6 +1638,7 @@ impl Desktop {
     }
 
     fn frame(&mut self, frame: Value, window: &mut Window, cx: &mut Context<Self>) {
+        let received = Instant::now();
         if let Some(id) = frame["id"].as_u64().filter(|_| frame["method"].is_null()) {
             if let Some(call) = self.pending.remove(&id) {
                 self.response(call, &frame, window, cx);
@@ -1672,6 +1730,7 @@ impl Desktop {
             if matches!(kind, "session.replay_gap" | "session.reclaimed") {
                 session.attached = false;
                 session.seq = 0;
+                session.clock = Default::default();
                 self.attach(&key, true);
                 return;
             }
@@ -1689,7 +1748,15 @@ impl Desktop {
             let was_running = session.running;
             let old_seq = session.seq;
             let prior_rows = session.live.len();
-            session.apply(event);
+            let starting_pet_question = kind == "message.start" && {
+                let payload = &event["payload"];
+                let admission = event["admission_id"].as_str().or_else(|| payload["admission_id"].as_str()).unwrap_or_default();
+                let text = payload["text"].as_str().filter(|text| !text.is_empty()).or_else(|| {
+                    session.queued.iter().find(|turn| turn.id == admission).map(|turn| turn.text.as_ref())
+                });
+                text.is_some_and(crate::pet_mind::is_desktop_question)
+            };
+            session.apply_received(event, Some(received));
             let incoming = (self.settings.attachment_download == crate::settings::AttachmentDownload::Auto
                 && (old_seq != session.seq || event["seq"].as_u64().unwrap_or(0) == 0))
                 .then(|| attachment_cache::received_sources(kind, &event["payload"], session.live.get(prior_rows..).unwrap_or(&[])))
@@ -1698,10 +1765,21 @@ impl Desktop {
                 .then(|| session.missing_prompt_sequence().map(|seq| (session.runtime.clone(), session.profile.clone(), seq)))
                 .flatten();
             let completed = was_running && !session.running && kind == "message.complete";
+            if self.selected.as_deref() == Some(key.as_str()) {
+                match kind {
+                    "tool.start" => crate::winter::tool_call(),
+                    "error" => crate::winter::error(),
+                    _ if completed && session.turn_error.is_some() => crate::winter::error(),
+                    _ if completed => crate::winter::complete(),
+                    _ => {}
+                }
+            }
             let refresh = session.refresh && !session.submitting;
             if refresh {
                 session.refresh = false;
             }
+            if starting_pet_question { self.pet_question_started(&key); }
+            self.save_transcript_timings(&key, cx);
             self.cache_received_attachments(&key, incoming, cx);
             if let Some((runtime, profile, sequence)) = peer_prompt {
                 self.call("session.activate", json!({"session_id": runtime, "profile": profile, "omit_messages": true}),
@@ -1920,6 +1998,7 @@ impl Desktop {
                 } else {
                     session.seq = 0;
                 }
+                self.save_transcript_timings(&key, cx);
                 self.resume(&key, true);
             }
             Call::Resume {
@@ -2013,7 +2092,7 @@ impl Desktop {
             Call::RunningReplay(key, through) => {
                 let session = self.sessions.get_mut(&key).unwrap();
                 session.recover_running(response, through);
-                self.end_attach(&key);
+                self.end_attach(&key, cx);
                 self.refresh_slash_scope(cx);
                 self.drain_followups(&key, cx);
                 if self.selected.as_deref() == Some(&key) {
@@ -2131,11 +2210,11 @@ impl Desktop {
         {
             return;
         }
-        self.end_attach(key);
+        self.end_attach(key, cx);
         self.refresh_slash_scope(cx);
     }
 
-    fn end_attach(&mut self, key: &str) {
+    fn end_attach(&mut self, key: &str, cx: &mut Context<Self>) {
         let session = self.sessions.get_mut(key).unwrap();
         session.loading = false;
         for frame in std::mem::take(&mut session.parked) {
@@ -2147,8 +2226,9 @@ impl Desktop {
                 session.apply(&frame);
             }
         }
-        if session.refresh {
-            session.refresh = false;
+        let refresh = std::mem::take(&mut session.refresh);
+        self.save_transcript_timings(key, cx);
+        if refresh {
             self.attach(key, true);
         } else if self.selected.as_deref() == Some(key) {
             for kind in WorkKind::ALL {
@@ -2429,7 +2509,7 @@ impl Desktop {
             .parked
             .extend(self.unbound.remove(runtime).unwrap_or_default());
         self.sessions.insert(key.clone(), session);
-        self.end_attach(&key);
+        self.end_attach(&key, cx);
         self.aliases.insert(runtime.to_owned(), key.clone());
         let Some(prepared) = prepared else {
             self.bind_created_tab(&draft, &key, tr("新会话"), "", window, cx);
@@ -2554,7 +2634,7 @@ impl Desktop {
             params,
             Call::Submit(key.clone(), prepared.clone()),
         ) {
-            self.lost(Call::Submit(key.clone(), prepared), false);
+            self.lost(Call::Submit(key.clone(), prepared), false, cx);
         }
         if self
             .selected

@@ -477,8 +477,46 @@ fn conversation_backdrop(window: &Window) -> Div {
     )
 }
 
+// Reuse transcript layout and paint during pet-only frames. Desktop changes
+// and interactions inside the list invalidate the transcript normally.
+pub(super) struct ChatTranscript(gpui::WeakEntity<Desktop>);
+
+impl ChatTranscript {
+    pub(super) fn new(owner: &gpui::Entity<Desktop>, cx: &mut Context<Self>) -> Self {
+        cx.observe(owner, |_, _, cx| cx.notify()).detach();
+        Self(owner.downgrade())
+    }
+}
+
+impl Render for ChatTranscript {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = self
+            .0
+            .update(cx, |owner, cx| {
+                owner.trim_hidden_thumbnails(cx);
+                owner.transcript(window, cx)
+            })
+            .ok();
+        div()
+            .size_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .children(crate::winter::enabled().then(crate::winter::transcript_root))
+            .children(content)
+    }
+}
+
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let winter = self.winter_on();
+        crate::winter::set_enabled(winter);
+        crate::winter::set_thinking(
+            self.selected
+                .as_ref()
+                .and_then(|key| self.sessions.get(key))
+                .is_some_and(|session| session.running),
+        );
         let question_overlay = self.question_overlay(window, cx);
         let asking = question_overlay.is_some();
         let rewriting = self.rewrite_editor.is_some();
@@ -493,16 +531,12 @@ impl Render for Desktop {
         });
         let settings = connecting.then(|| self.gateway_settings(window, cx));
         let showing_chat = !connecting;
-        let content = showing_chat.then(|| self.transcript(window, cx));
-        let rail = (showing_chat && self.settings.display.turn_rail)
-            .then(|| self.turn_rail_element())
-            .flatten();
+        let content = showing_chat.then(|| self.chat_transcript.clone().cached(
+            gpui::StyleRefinement::default().flex_1().min_h_0().min_w_0()
+        ));
         let composer = showing_chat.then(|| self.composer_panel(window, cx));
-        let pet_layer = if showing_chat {
-            self.pet_in_window(cx)
-        } else {
-            Vec::new()
-        };
+        let pet_layer = showing_chat.then(|| self.pane_pet.clone());
+        let snow_on = |surface| winter.then(|| crate::winter::anchor(surface));
         div()
             .id("desktop")
             .relative()
@@ -679,7 +713,11 @@ impl Render for Desktop {
                 self.has_workspace_background()
                     .then(|| self.workspace_background()),
             )
-            .child(self.title_strip(connecting, window, cx))
+            .child(
+                self.title_strip(connecting, window, cx)
+                    .relative()
+                    .children(snow_on(crate::winter::Surface::TabBar)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -692,6 +730,7 @@ impl Render for Desktop {
                             .flex_1()
                             .min_w_0()
                             .relative()
+                            .children(snow_on(crate::winter::Surface::TranscriptArea))
                             .when(!self.has_workspace_background(), |pane| {
                                 pane.bg(rgb(CANVAS))
                             })
@@ -726,7 +765,6 @@ impl Render for Desktop {
                             .when(showing_chat, |this| {
                                 this.children(content)
                                     .children(composer)
-                                    .children(rail)
                                     .children(
                                         self.transcript_find
                                             .open
@@ -736,7 +774,12 @@ impl Render for Desktop {
                             .children(pet_layer),
                     ),
             )
-            .child(self.status_bar(cx))
+            .child(
+                self.status_bar(cx)
+                    .relative()
+                    .children(snow_on(crate::winter::Surface::StatusBar)),
+            )
+            .children(winter.then(|| self.winter_layer.clone()))
             .children(
                 (!connecting)
                     .then(|| self.workspace_popup(window, cx))
@@ -1416,26 +1459,10 @@ impl Desktop {
             .as_ref()
             .and_then(|key| self.sessions.get(key));
         if self.visible_count == 0 {
-            if self.out.is_some() && self.selected.is_none() {
-                let pane_width = if self.sidebar_open {
-                    px(self.sidebar_width(window))
-                } else {
-                    px(0.)
-                };
-                let area = window.viewport_size().width - pane_width;
-                return div()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .overflow_hidden()
-                    .child(new_chat_intro(area, window))
-                    .into_any_element();
-            }
             let label = if self.out.is_none() {
                 tr("连接远程网关后开始会话")
+            } else if self.selected.is_none() {
+                tr("描述你的任务，或添加文件和图片。")
             } else if self
                 .selected
                 .as_ref()
@@ -1450,9 +1477,12 @@ impl Desktop {
             return div()
                 .flex_1()
                 .min_h_0()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_center()
+                .px_3()
+                .text_center()
                 .text_color(ink(MUTED))
                 .text_size(px(14.))
                 .child(label)
@@ -1604,6 +1634,7 @@ impl Desktop {
                                 highlight,
                                 None,
                                 None,
+                                None,
                                 message_rewrite_action(
                                     RewriteKind::Edit,
                                     index,
@@ -1625,6 +1656,13 @@ impl Desktop {
                                 app,
                             ),
                             Row::Answer(answer) => {
+                                let duration = answer.duration.or_else(|| {
+                                    entity.read(app)
+                                        .transcript_timings(&session)?
+                                        .replies
+                                        .get(&answer.stored_id?)
+                                        .copied()
+                                });
                                 let branch = branch_target.clone().zip(answer.branch_point()).map(
                                     |(target, through)| {
                                         message_icon_button(
@@ -1653,6 +1691,7 @@ impl Desktop {
                                     false,
                                     highlight,
                                     answer.timestamp.map(|seconds| seconds as i64),
+                                    duration,
                                     branch,
                                     message_rewrite_action(
                                         RewriteKind::Retry,
@@ -1685,10 +1724,10 @@ impl Desktop {
                                 )
                             }
                             Row::Tool(_) if !tools.is_empty() => {
-                                tool_run(index, tools, &entity, app)
+                                tool_run(index, tools, &images, &entity, window, app)
                             }
                             Row::Tool(tool) => {
-                                let details = tool_row(index, tool, &entity, app);
+                                let details = tool_row(index, tool, &images, &entity, window, app);
                                 let media = images.strip(generated.as_slice(), false, &entity, app);
                                 div()
                                     .child(details)
@@ -1727,6 +1766,7 @@ impl Desktop {
                 .into_any_element()
         })
         .with_sizing_behavior(ListSizingBehavior::Auto)
+        .pr(px(self.transcript_right_inset() - TRANSCRIPT_INSET))
         .flex_1()
         .min_h_0();
         let show_jump = !self.following && !self.at_latest();
@@ -1772,6 +1812,7 @@ impl Desktop {
             }))
             .child(transcript)
             .children(self.sticky_prompt(message_size, cx))
+            .children(self.turn_rail_element(window, cx))
             .child(Scrollbar::vertical(&self.transcript_scrollbar))
             .children(show_jump.then(|| {
                 let label = if messages_below > 0 {
@@ -1876,7 +1917,7 @@ impl Desktop {
                 .absolute()
                 .top(top)
                 .left(px(TRANSCRIPT_INSET))
-                .right(px(TRANSCRIPT_INSET))
+                .right(px(self.transcript_right_inset()))
                 .h(height)
                 .px(px(MESSAGE_INSET))
                 .flex()
@@ -2174,9 +2215,7 @@ impl Desktop {
                                             .items_center()
                                             .justify_center()
                                             .child(if let Some(thumbnail) = thumbnail {
-                                                gpui::img(thumbnail)
-                                                    .size_full()
-                                                    .object_fit(ObjectFit::Contain)
+                                                super::media_view::image_on_checkerboard(thumbnail)
                                                     .into_any_element()
                                             } else {
                                                 symbol(icons::PHOTO, 15.).into_any_element()
@@ -2464,6 +2503,10 @@ impl Desktop {
             div()
                 .relative()
                 .child(composer)
+                .children(
+                    crate::winter::enabled()
+                        .then(|| crate::winter::anchor(crate::winter::Surface::Composer)),
+                )
                 .children(status_grip)
                 .children(reference.then(|| self.reference_element(pane_width, cx)))
                 .children(slash.then(|| self.slash_element(pane_width, cx))),
@@ -2533,54 +2576,6 @@ impl Desktop {
         }
         card.child(actions)
     }
-}
-
-fn new_chat_intro(width: gpui::Pixels, window: &Window) -> Div {
-    const WORDMARK: &str = "HERMES LITE";
-    let font = gpui::font(crate::style::INTRO_FONT);
-    let color = rgb(0x0053fd);
-    let reference_size = px(72.);
-    let natural_width = window
-        .text_system()
-        .shape_line(
-            WORDMARK.into(),
-            reference_size,
-            &[gpui::TextRun {
-                len: WORDMARK.len(),
-                font: font.clone(),
-                color: color.into(),
-                ..Default::default()
-            }],
-            None,
-        )
-        .width;
-    let target_width = (width * 0.78).min(px(840.));
-    let title_size = (reference_size
-        * (f32::from(target_width) / f32::from(natural_width.max(px(1.)))))
-    .clamp(px(24.), px(122.));
-    div()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(9.))
-        .px_3()
-        .text_center()
-        .child(
-            div()
-                .font(font)
-                .text_size(title_size)
-                .line_height(title_size)
-                .whitespace_nowrap()
-                .text_color(color)
-                .child(WORDMARK),
-        )
-        .child(
-            div()
-                .text_size(px(13.))
-                .line_height(px(19.))
-                .text_color(ink(MUTED))
-                .child(tr("描述你的任务，或添加文件和图片。")),
-        )
 }
 
 fn linux_resize_edges() -> impl Iterator<Item = gpui::Stateful<Div>> {
@@ -2668,6 +2663,7 @@ fn message_body(
     user: bool,
     highlight: Option<u32>,
     timestamp: Option<i64>,
+    duration: Option<u64>,
     branch: Option<gpui::Stateful<Div>>,
     rewrite: Option<gpui::Stateful<Div>>,
     inline_editor: Option<AnyElement>,
@@ -2704,6 +2700,9 @@ fn message_body(
                 .border_color(rgb(if editing { ACCENT } else { USER_MESSAGE_BORDER }))
                 .text_color(ink_alpha((CONVERSATION_INK << 8) | 0xe3))
                 .line_height((font_size * 1.3).max(px(19.)))
+                .children(crate::winter::enabled().then(|| {
+                    crate::winter::anchor(crate::winter::Surface::Message(row_index))
+                }))
         })
         .when_some(highlight.filter(|_| !editing), |body, color| {
             body.bg(rgb(color))
@@ -2767,12 +2766,6 @@ fn message_body(
     } else {
         (None, rewrite)
     };
-    let chat = desktop.read(cx);
-    let actions_inset = if chat.settings.display.turn_rail && !chat.turns.is_empty() {
-        super::turn_rail::RAIL_GUTTER - TRANSCRIPT_INSET + 4.
-    } else {
-        4.
-    };
     let footer = div()
         .h(px(23.))
         .flex()
@@ -2780,7 +2773,7 @@ fn message_body(
         .items_center()
         .gap_2()
         .pl_1()
-        .pr(px(if user { 4. } else { actions_inset }))
+        .pr(px(4.))
         .invisible()
         .group_hover("message", |style| style.visible())
         .children(time.map(|at| {
@@ -2790,7 +2783,7 @@ fn message_body(
                 .text_size(px(11.))
                 .text_color(ink(0x79818b))
                 .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
-                .child(at.format("%H:%M").to_string())
+                .child(at.format(tr("%-m月%-d日 %H:%M")).to_string())
         }))
         .children(
             (!user)
@@ -2848,7 +2841,7 @@ fn message_body(
             .children((!editing).then(|| {
                 footer
                     .absolute()
-                    .right(px(actions_inset))
+                    .right(px(4.))
                     .top(px(4.))
                     .rounded(px(4.))
                     .bg(rgb(highlight.unwrap_or(USER_MESSAGE_BACKGROUND)))
@@ -2860,7 +2853,23 @@ fn message_body(
             .group("message")
             .when(has_body, |message| message.child(body))
             .children(media)
-            .child(footer)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .px(px(MESSAGE_INSET))
+                            .text_size(px(11.))
+                            .text_color(ink(MUTED))
+                            .children(duration.map(|duration| {
+                                let duration = crate::session_timing::format_duration(duration);
+                                crate::i18n::format_text!("本轮用时 {duration}", "Turn took {duration}")
+                            })),
+                    )
+                    .child(footer.flex_none()),
+            )
             .into_any_element()
     }
 }
@@ -3297,7 +3306,7 @@ fn transcript_image_width(desktop: &Desktop, window: &Window) -> f32 {
     } else {
         0.
     };
-    (f32::from(window.viewport_size().width) - sidebar - 2. * (TRANSCRIPT_INSET + MESSAGE_INSET))
+    (f32::from(window.viewport_size().width) - sidebar - TRANSCRIPT_INSET - desktop.transcript_right_inset() - 2. * MESSAGE_INSET)
         .max(180.)
 }
 

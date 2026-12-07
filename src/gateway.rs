@@ -75,6 +75,16 @@ pub(crate) fn missing_api_endpoint(error: &anyhow::Error) -> bool {
         .is_some_and(HttpFailure::missing_endpoint)
 }
 
+/// Older dashboards return FastAPI's generic 404/405 for an absent skills
+/// editor; a missing named skill has its own 404 detail and can be created.
+pub(crate) fn missing_skill_api(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<HttpFailure>().is_some_and(|failure| {
+        failure.missing_endpoint() || failure.status==StatusCode::METHOD_NOT_ALLOWED
+            || failure.status==StatusCode::NOT_IMPLEMENTED
+            || failure.status==StatusCode::NOT_FOUND && failure.reason.as_deref()==Some("Not Found")
+    })
+}
+
 pub(crate) fn managed_upload_unavailable(error: &anyhow::Error) -> bool {
     error.downcast_ref::<HttpFailure>().is_some_and(|failure| matches!(
         failure.status,
@@ -352,11 +362,9 @@ impl Gateway {
     ) -> Result<()> {
         let mut response = self.workspace_file_response(reqwest::Method::GET, path, session, profile).await?;
         if response.status() != StatusCode::OK {
-            bail!(crate::i18n::format_text!(
-                "下载失败（HTTP {}）",
-                "Download failed (HTTP {})",
-                response.status().as_u16()
-            ));
+            let status = response.status();
+            return Err(anyhow::Error::new(HttpFailure { status, reason: None })
+                .context(crate::i18n::format_text!("下载失败（HTTP {}）", "Download failed (HTTP {})", status.as_u16())));
         }
         let total = response.content_length();
         progress(0, total);

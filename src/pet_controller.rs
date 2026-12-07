@@ -53,6 +53,7 @@ pub(super) enum PetCall {
     Hatch(u64),
     Cancel,
     BrainCreate(String),
+    QuickAsk(String),
     Outfit(super::pet_outfit::OutfitStep),
     /// Where the gateway keeps its profile (and so its pets).
     Home,
@@ -91,6 +92,7 @@ pub(super) enum BubbleKind {
     Failed,
     Done,
     Info,
+    Performance,
     /// The pet's answer to a quick-ask question: stays until read.
     Answer,
 }
@@ -110,17 +112,33 @@ struct Mark {
     waiting: bool,
 }
 
-/// Decoded art is keyed by the sheet revision and the device-pixel size it
-/// was resampled for.
-#[derive(Clone, PartialEq)]
-struct ArtKey {
+#[derive(Clone)]
+struct BaseKey {
+    slug: String,
+    source: Arc<Vec<u8>>,
+    layout: SheetLayout,
     revision: String,
-    device_scale: u32,
-    /// Drawn from the redrawn (高清) sheet.
+    cell: (u32, u32),
     sharp: bool,
+}
+
+impl PartialEq for BaseKey {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.source, &other.source)
+            && self.slug == other.slug
+            && self.revision == other.revision
+            && self.layout == other.layout
+            && self.cell == other.cell
+            && self.sharp == other.sharp
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct ArtKey {
+    base: BaseKey,
     /// Each move by name and the drawing it holds: a redrawn move with the
-    /// same name is new bytes, so the sheet is rebuilt.
-    moves: Vec<(String, usize)>,
+    /// same name is new bytes, so only its page needs fitting.
+    moves: Vec<(String, usize, u32)>,
 }
 
 #[derive(Default)]
@@ -132,12 +150,13 @@ pub(super) struct PetRuntime {
     sheet: Option<Arc<Vec<u8>>>,
     pub art: Option<Arc<PetArt>>,
     art_key: Option<ArtKey>,
-    decoding: Option<Task<()>>,
     meta_pending: bool,
     info_pending: bool,
     mine_checked: Option<Instant>,
     pub hd: super::pet_sharpen::Sharpened,
     pub signals: Signals,
+    pub(super) signals_current: bool,
+    waiting_session: Option<String>,
     beat: Option<(Beat, Instant)>,
     marks: HashMap<String, Mark>,
     pub state: PetState,
@@ -157,7 +176,11 @@ pub(super) struct PetRuntime {
     eyes: Eyes,
     redrawn: Option<Instant>,
     pub care: super::pet_care::Care,
+    pub cast: super::pet_companion::Cast,
+    pub household: super::pet_companion::Household,
+    pub buddy_surface: super::pet_companion::BuddySurface,
     pub brain: super::pet_brain::Brain,
+    pub brain_home: super::pet_brain_home::BrainHome,
     pub persona: super::pet_persona::PersonaDialog,
     /// Rows of learned moves appended below the sheet: name → (row, frames).
     pub move_rows: HashMap<String, (usize, u32)>,
@@ -195,6 +218,23 @@ impl PetRuntime {
         )
     }
 
+    fn install_art(&mut self, art: PetArt, cx: &mut gpui::App) {
+        let rows = art.move_rows();
+        // A learned row number can change when another move is inserted or removed.
+        if let Some((name, _)) = self.move_rows.iter().find(|(_, (row, _))| *row == self.row) {
+            if let Some(&(row, frames)) = rows.get(name) {
+                self.row = row;
+                self.frame = self.frame.min(frames.saturating_sub(1));
+            } else {
+                self.row = self.layout.state_row(self.state);
+                self.frame = 0;
+            }
+        }
+        art.publish(cx);
+        self.move_rows = rows;
+        self.art = Some(Arc::new(art));
+    }
+
     pub fn ready(&self) -> bool {
         self.meta.enabled && self.art.is_some()
     }
@@ -206,6 +246,7 @@ impl Desktop {
             self.pet_game_close(cx);
             self.pet_close_overlay(cx);
             let connection_epoch = self.pet.connection_epoch.wrapping_add(1);
+            self.pet.hd.cancel();
             self.pet = PetRuntime { connection_epoch, ..Default::default() };
             self.persist(cx);
         } else {
@@ -257,8 +298,13 @@ impl Desktop {
     }
 
     pub(super) fn pet_offline(&mut self, cx: &mut Context<Self>) {
+        self.pet.hd.cancel();
         self.pet.connection_epoch = self.pet.connection_epoch.wrapping_add(1);
         self.pet.skills = Default::default();
+        self.pet.brain_home = Default::default();
+        self.pet_close_companions(cx);
+        self.pet.cast = Default::default();
+        self.pet.household = Default::default();
         self.pet.adopt = Default::default();
         self.pet.gallery.busy = None;
         self.pet.games.sync = Default::default();
@@ -304,6 +350,11 @@ impl Desktop {
             }
             PetCall::GenerateStatus => self.pet_status_lost(),
             PetCall::BrainCreate(slug) => self.pet.brain.creation_lost(&slug),
+            PetCall::QuickAsk(key) => {
+                if self.pet_brain_key() == Some(&key) {
+                    self.pet_say(tr("未收到网关确认，点此查看大脑会话").into(), Some(key), BubbleKind::Info);
+                }
+            }
             PetCall::Outfit(step) => self.pet_outfit_lost(step),
             PetCall::Gallery => self.pet.gallery.loading = false,
             PetCall::Select(_) | PetCall::Disable | PetCall::Rename | PetCall::Remove | PetCall::Export(_) => {
@@ -396,6 +447,16 @@ impl Desktop {
             PetCall::Hatch(run) => self.pet_hatched(run, response, error, window, cx),
             PetCall::Cancel => {}
             PetCall::BrainCreate(slug) => self.pet_brain_created(slug, response, error, cx),
+            PetCall::QuickAsk(key) => {
+                if self.pet_brain_key() == Some(&key) {
+                    if let Some(error) = error {
+                        self.pet_say(rpc_error(error).into(), Some(key), BubbleKind::Info);
+                        self.pet_repaint(cx);
+                    } else if matches!(string(response, "status"), "started" | "streaming" | "steered") {
+                        self.pet_question_started(&key);
+                    }
+                }
+            }
             PetCall::Outfit(step) => self.pet_outfit_response(step, response, error, cx),
             PetCall::Home => {
                 self.pet.share.home_pending = false;
@@ -467,6 +528,7 @@ impl Desktop {
         let resolve = !self.pet.share.meta_loaded || meta.slug != self.pet.meta.slug || meta.enabled != self.pet.meta.enabled;
         self.pet.share.meta_loaded = true;
         let changed = meta.slug != self.pet.meta.slug || meta.revision != self.pet.meta.revision;
+        if changed || !meta.enabled { self.pet.hd.cancel(); }
         let rescaled = (meta.scale - self.pet.meta.scale).abs() > f32::EPSILON;
         if !meta.enabled {
             self.pet.meta = meta;
@@ -484,7 +546,7 @@ impl Desktop {
                 self.pet.layout = SheetLayout::parse(&payload);
                 self.pet.sheet = Some(Arc::new(bytes));
                 self.pet.meta = meta;
-                self.pet.frame = 0;
+                if self.pet.art.is_none() || self.pet.art_key.as_ref().is_some_and(|k| k.base.slug != self.pet.meta.slug) { self.pet.frame = 0; }
                 if resolve {
                     self.pet_share_sync(cx);
                 }
@@ -524,6 +586,9 @@ impl Desktop {
             self.settings.display.pet.mine = payload.meta.slug.clone();
             self.persist(cx);
         }
+        if payload.bytes.is_some() || self.pet.layout != payload.layout {
+            self.pet.hd.forget_sheet();
+        }
         self.pet.layout = payload.layout;
         let look_changed = self.pet.meta.slug != payload.meta.slug;
         self.pet.meta = payload.meta;
@@ -535,53 +600,121 @@ impl Desktop {
         } else if !payload.unchanged {
             self.pet.sheet = None;
         }
-        self.pet.frame = 0;
+        if look_changed || self.pet.art.is_none() { self.pet.frame = 0; }
         self.pet_decode(window, cx);
-    }
-
-    /// Device scale the art should be resampled for (pet scale × display DPI).
-    fn pet_device_scale(&self, window: &Window) -> u32 {
-        (self.pet.meta.scale * window.scale_factor() * 1000.).round() as u32
     }
 
     pub(super) fn pet_decode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sheet) = self.pet.sheet.clone() else {
             return;
         };
-        let (sharp, moves) = self.pet_sharpened(&sheet, self.pet_move_strips(), window, cx);
-        let key = ArtKey {
-            sharp: sharp.is_some(),
-            revision: self.pet.meta.revision.clone(),
-            device_scale: self.pet_device_scale(window),
-            moves: moves.iter().map(|(name, bytes, _)| (name.clone(), Arc::as_ptr(bytes) as usize)).collect(),
-        };
-        if self.pet.art_key.as_ref() == Some(&key) && self.pet.art.is_some() {
+        if !self.pet.meta.enabled || self.out.is_none() {
             return;
         }
-        let (sheet, layout) = match sharp {
-            Some(sharp) => (sharp, self.pet.layout.scaled(crate::pet_hd::FACTOR)),
-            None => (sheet, self.pet.layout.clone()),
+        let shown = self.settings.display.pet.show;
+        let originals = if shown {
+            self.pet_move_strips()
+        } else {
+            Vec::new()
         };
-        // The frame's on-screen box in device pixels, rounded the way the
-        // box itself is, so the texture maps onto it one to one.
+        let (sharp, mut moves) = self.pet_sharpened(&sheet, originals, window, cx);
+        // Publish a first pose without waiting for every learned action.
+        let has_moves = !moves.is_empty();
+        let base_only = self.pet.art.is_none() && has_moves;
+        if base_only { moves.clear(); }
         let (w, h) = self.pet.size();
         let dpi = window.scale_factor();
-        let cell = ((w * dpi).round() as u32, (h * dpi).round() as u32);
+        let layout = if sharp.is_some() { self.pet.layout.scaled(crate::pet_hd::FACTOR) } else { self.pet.layout.clone() };
+        let cell = layout.display_cell(((w * dpi).round() as u32, (h * dpi).round() as u32), has_moves);
+        let base = BaseKey {
+            slug: self.pet.meta.slug.clone(),
+            source: sheet.clone(),
+            layout: self.pet.layout.clone(),
+            revision: self.pet.meta.revision.clone(),
+            cell,
+            sharp: sharp.is_some(),
+        };
+        let key = ArtKey {
+            base,
+            moves: moves
+                .iter()
+                .map(|(n, b, f)| (n.clone(), Arc::as_ptr(b) as usize, *f))
+                .collect(),
+        };
+        // One worker per Desktop, including reconnects. Its slot always records
+        // the newest requested appearance, not a queue of intermediate sheets.
+        if let Some(wanted) = &mut self.pet_build {
+            *wanted = key;
+            return;
+        }
+        if self.pet.art_key.as_ref() == Some(&key) {
+            return;
+        }
+        // The hidden pet's settings portrait can keep using the published art.
+        if !shown
+            && self.pet.art_key.as_ref().is_some_and(|k| {
+                Arc::ptr_eq(&k.base.source, &sheet)
+                    && k.base.slug == key.base.slug
+                    && k.base.layout == key.base.layout
+                    && (!k.base.sharp || self.settings.display.pet.hd)
+            })
+        {
+            return;
+        }
+        let prior = self
+            .pet
+            .art_key
+            .as_ref()
+            .filter(|k| k.base == key.base)
+            .and_then(|_| self.pet.art.clone());
+        let input = sharp.unwrap_or_else(|| sheet.clone());
+        let epoch = self.pet.connection_epoch;
+        self.pet_build = Some(key.clone());
         let task = cx.background_executor().spawn(async move {
-            PetArt::decode_with_moves(&sheet, &layout, cell, &moves)
+            let base = match prior {
+                Some(prior) => (*prior).clone(),
+                None => PetArt::decode_base(&input, &layout, cell)?,
+            };
+            Ok::<_, anyhow::Error>(base.with_moves(&moves))
         });
-        self.pet.decoding = Some(cx.spawn_in(window, async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             let _ = view.update_in(cx, |this, window, cx| {
-                this.pet.decoding = None;
+                let newer = this.pet_build.take().as_ref() != Some(&key);
+                if epoch != this.pet.connection_epoch
+                    || !this.pet.meta.enabled
+                    || this.out.is_none()
+                    || !this
+                        .pet
+                        .sheet
+                        .as_ref()
+                        .is_some_and(|now| Arc::ptr_eq(now, &sheet))
+                    || this.pet.meta.slug != key.base.slug
+                    || this.pet.meta.revision != key.base.revision
+                    || (key.base.sharp && !this.settings.display.pet.hd)
+                    // Show the first valid pose immediately, even when its HD replacement is queued.
+                    || (newer && this.pet.art.is_some())
+                {
+                    this.pet_decode(window, cx);
+                    return;
+                }
                 match result {
-                    Ok((art, rows)) => {
+                    Ok(art) => {
                         let first = this.pet.art.is_none();
-                        this.pet.art = Some(Arc::new(art));
-                        this.pet.move_rows = rows.into_iter().map(|(name, row, frames)| (name, (row, frames))).collect();
-                        if this.pet.wardrobe.switching.as_ref().is_some_and(|(slug, _)| *slug == this.pet.meta.slug) {
+                        this.pet.install_art(art, cx);
+                        if this
+                            .pet
+                            .wardrobe
+                            .switching
+                            .as_ref()
+                            .is_some_and(|(slug, _)| *slug == this.pet.meta.slug)
+                        {
                             this.pet.wardrobe.switching = None;
-                            let line = if crate::i18n::is_english() { "All changed!" } else { "换好啦～" };
+                            let line = if crate::i18n::is_english() {
+                                "All changed!"
+                            } else {
+                                "换好啦～"
+                            };
                             this.pet_say(line.to_owned(), None, BubbleKind::Info);
                         }
                         this.pet.art_key = Some(key);
@@ -593,16 +726,23 @@ impl Desktop {
                     }
                     Err(error) => {
                         this.pet.error = Some(
-                            format_text!("宠物图片无法显示：{error}", "Could not draw the pet: {error}")
-                                .into(),
+                            format_text!(
+                                "宠物图片无法显示：{error}",
+                                "Could not draw the pet: {error}"
+                            )
+                            .into(),
                         );
                     }
                 }
                 this.pet_sync_clock(cx);
                 this.pet_sync_overlay(cx);
                 cx.notify();
+                if newer || (base_only && this.pet.art.is_some()) {
+                    this.pet_decode(window, cx);
+                }
             });
-        }));
+        })
+        .detach();
     }
 
     /// Reaction beat: a short pose that decays back to the steady state.
@@ -666,7 +806,7 @@ impl Desktop {
             if brain_sessions.contains(key.as_str()) {
                 continue;
             }
-            let tool_running = session
+            let tool_running = session.running && session
                 .live
                 .iter()
                 .any(|row| matches!(row, Row::Tool(tool) if !tool.done));
@@ -687,7 +827,7 @@ impl Desktop {
             steady = steady.merge(Signals {
                 busy: session.running,
                 awaiting_input: mark.waiting,
-                tool_running: session.running && tool_running,
+                tool_running,
                 reasoning: session.running && session.has_streaming_reasoning(),
                 ..Default::default()
             });
@@ -709,9 +849,11 @@ impl Desktop {
             seen.push((key.clone(), mark));
         }
         self.pet.marks = seen.into_iter().collect();
-        let live: std::collections::HashSet<&String> =
-            self.sessions.values().flat_map(|session| session.prompts.keys()).collect();
-        self.pet.snoozed.retain(|id| live.contains(id));
+        if !self.pet.snoozed.is_empty() {
+            let live: std::collections::HashSet<_> =
+                self.sessions.values().flat_map(|session| session.prompts.keys()).collect();
+            self.pet.snoozed.retain(|id| live.contains(id));
+        }
         self.pet.signals = steady;
         let focused = window.is_window_active();
         let notices = self.settings.display.pet.brain.notices;
@@ -764,8 +906,12 @@ impl Desktop {
                 }
             }
         }
+        self.pet.waiting_session = waiting;
+    }
+
+    fn pet_waiting_bubble(&mut self) {
         let current = self.pet.bubble.as_ref().map(|bubble| (bubble.kind, bubble.session.clone()));
-        match (waiting, current) {
+        match (self.pet.waiting_session.clone(), current) {
             (Some(key), current)
                 if !matches!(&current, Some((BubbleKind::Failed, _)))
                     && current != Some((BubbleKind::Waiting, Some(key.clone()))) =>
@@ -786,11 +932,16 @@ impl Desktop {
     /// Returns how long to sleep and whether anything visible changed.
     pub(super) fn pet_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Duration, bool) {
         let now = Instant::now();
+        self.pet_bind_partner();
         self.pet_care_window(window, cx);
         let had_bubble = self.pet.bubble.as_ref().map(|bubble| bubble.text.clone());
         let had_flair = self.pet.care.flair.map(|flair| flair.seq);
         let was_asleep = self.pet.care.asleep;
-        self.pet_observe(window);
+        if !self.pet.signals_current {
+            self.pet_observe(window);
+            self.pet.signals_current = true;
+        }
+        self.pet_waiting_bubble();
         if self.pet.beat.is_some_and(|(_, until)| until <= now) {
             self.pet.beat = None;
         }
@@ -819,6 +970,8 @@ impl Desktop {
         // in the window it strolls along the pane's floor.
         let pose = if self.pet_world_active() {
             self.pet_world_step(state, now, cx)
+        } else if self.has_routine() {
+            self.pet_pane_performance(now,cx)
         } else {
             let activity = (state == PetState::Idle && !self.pet.care.asleep && self.pet.care.emote.is_none())
                 .then(|| self.pet_activity_pose(now))
@@ -834,6 +987,17 @@ impl Desktop {
                 }),
             }
         };
+        if !self.has_routine() && self.pet.bubble.as_ref().is_some_and(|b| b.kind == BubbleKind::Performance) {
+            self.pet.bubble = None;
+        }
+        let physics = self.pet_physics_sample(None);
+        let choreographed = physics.is_some();
+        let shift = physics.map_or([0.; 2], |sample| sample.owner);
+        let shifted = shift != self.pet.view.pair_shift;
+        if shifted {
+            self.pet.view.pair_shift = shift;
+            self.pet_layout_overlay(cx);
+        }
         let walking = pose.as_ref().is_some_and(|pose| pose.moving) || self.pet.world.moving;
         let row = pose.as_ref().map_or_else(|| self.pet.layout.state_row(state), |pose| pose.row);
         let frames = pose
@@ -847,7 +1011,7 @@ impl Desktop {
             // moving keeps the feet in step with the glide.
             frame_ms = frame_ms.mul_f32(pose.pace);
         }
-        let mut changed = walking
+        let mut changed = walking || shifted || choreographed
             || fun_changed
             || hover_changed
             || had_flair != self.pet.care.flair.map(|flair| flair.seq)
@@ -926,6 +1090,14 @@ impl Desktop {
         }
         if self.pet.view.drag_active() {
             changed = true;
+        }
+        let moving = self.pet_step_companions(now, window.scale_factor(), cx);
+        if self.pet_companion_present() {
+            delay = delay.min(Duration::from_millis(if moving {16} else {80}));
+            changed |= !self.pet_world_active();
+        }
+        if choreographed {
+            delay = delay.min(WALK_TICK);
         }
         (delay, changed)
     }
@@ -1030,7 +1202,8 @@ impl Desktop {
                 cx.notify();
             }
         } else {
-            cx.notify();
+            self.pane_pet.update(cx, |_, cx| cx.notify());
+            if self.settings_open || self.pet.generate.open { cx.notify(); }
         }
     }
 
@@ -1115,6 +1288,7 @@ impl Desktop {
 
     pub(super) fn pet_set_shown(&mut self, show: bool, cx: &mut Context<Self>) {
         self.settings.display.pet.show = show;
+        if show { self.pet.redecode = true; } else { self.pet.hd.cancel(); }
         self.persist(cx);
         self.pet_sync_clock(cx);
         self.pet_sync_overlay(cx);

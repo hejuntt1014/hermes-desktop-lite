@@ -223,7 +223,7 @@ impl Desktop {
 
     pub(super) fn settings_overlay(
         &self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
         if !self.settings_open {
@@ -290,7 +290,7 @@ impl Desktop {
             SettingsPage::Layout => self.layout_preferences(cx),
             SettingsPage::Connection => self.connection_preferences(cx),
             SettingsPage::Shortcuts => shortcuts(),
-            SettingsPage::Pet => self.pet_preferences(cx),
+            SettingsPage::Pet => self.pet_preferences(window, cx),
         };
         let heading = div()
             .h(px(43.))
@@ -436,6 +436,18 @@ impl Desktop {
                     .checked(display.conversation_backdrop)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.settings.display.conversation_backdrop = *checked;
+                        this.persist(cx);
+                        cx.notify();
+                    })),
+            ))
+            .child(setting_row(
+                tr("主题动效"),
+                Some(tr("冬夜主题的落雪、积雪、冰凌和窗霜。")),
+                Switch::new("motion-effects")
+                    .small()
+                    .checked(display.motion_effects)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.settings.display.motion_effects = *checked;
                         this.persist(cx);
                         cx.notify();
                     })),

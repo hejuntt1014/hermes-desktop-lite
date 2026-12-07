@@ -7,7 +7,7 @@ use std::{env, sync::Arc};
 use anyhow::{Context as _, Result, bail};
 use gpui::{
     Anchor, ClipboardItem, Context, Div, FocusHandle, FontWeight, ListHorizontalSizingBehavior,
-    ObjectFit, RenderImage, ScrollHandle, SharedString, UniformListScrollHandle, Window, div, img,
+    RenderImage, ScrollHandle, SharedString, UniformListScrollHandle, Window, div,
     prelude::*, px, uniform_list,
 };
 use gpui_component::{
@@ -58,6 +58,16 @@ struct FileEntry {
     is_directory: bool,
 }
 
+enum FetchedPreview {
+    Document(FilePreview),
+    Image(ChatImage, Arc<RenderImage>),
+}
+
+enum FormattedText {
+    Markdown(DocumentPreview),
+    Csv(Arc<workspace_workbook::Sheet>),
+}
+
 enum FilePreview {
     Pending(PreviewProgress),
     Text {
@@ -65,11 +75,11 @@ enum FilePreview {
         lines: Arc<[SharedString]>,
         widest: Option<usize>,
         shortened: bool,
-        markdown: Option<DocumentPreview>,
+        formatted: Option<FormattedText>,
     },
     Image {
         source: ChatImage,
-        pixels: Arc<RenderImage>,
+        texture: super::media_view::MediaTexture,
     },
     Workbook(workspace_workbook::Workbook),
     Binary,
@@ -112,8 +122,9 @@ pub(super) struct FileTabState {
     preview: Option<FilePreview>,
     preview_job: Option<WorkspaceRequest>,
     preview_scroll: UniformListScrollHandle,
+    source_scroll: UniformListScrollHandle,
     markdown_scroll: ScrollHandle,
-    markdown_source: bool,
+    show_source: bool,
     markdown_jump: Option<usize>,
     sheet_tabs_scroll: ScrollHandle,
 }
@@ -416,7 +427,8 @@ impl Desktop {
         self.files.visible.preview = Some(FilePreview::Pending(PreviewProgress::Opening));
         self.files.visible.preview_scroll = Default::default();
         self.files.visible.markdown_scroll = ScrollHandle::new();
-        self.files.visible.markdown_source = false;
+        self.files.visible.source_scroll = Default::default();
+        self.files.visible.show_source = false;
         self.files.visible.markdown_jump = None;
         self.files.visible.sheet_tabs_scroll = Default::default();
         self.files.visible.selected_image = image.clone();
@@ -444,10 +456,7 @@ impl Desktop {
                 } else {
                     load_image(gateway, scope.session, scope.profile, image.clone(), PreviewSize::Expanded).await?
                 };
-                return Ok(FilePreview::Image {
-                    source: image,
-                    pixels,
-                });
+                return Ok(FetchedPreview::Image(image, pixels));
             }
             if path
                 .rsplit_once('.')
@@ -475,9 +484,9 @@ impl Desktop {
                 let book =
                     tokio::task::spawn_blocking(move || workspace_workbook::Workbook::open(bytes))
                         .await??;
-                return Ok(FilePreview::Workbook(book));
+                return Ok(FetchedPreview::Document(FilePreview::Workbook(book)));
             }
-            read_text_file(&gateway, &scope, &path).await
+            read_text_file(&gateway, &scope, &path).await.map(FetchedPreview::Document)
         });
         let abort = fetch.abort_handle();
         let collection = self.files.collection.open;
@@ -503,13 +512,16 @@ impl Desktop {
                 let tab = this.files.tab_mut(collection);
                 tab.preview_job = None;
                 let preview = match result {
-                    Ok(Ok(preview)) => preview,
+                    Ok(Ok(FetchedPreview::Document(preview))) => preview,
+                    Ok(Ok(FetchedPreview::Image(source, pixels))) => FilePreview::Image {
+                        source, texture: super::media_view::MediaTexture::new(pixels, cx),
+                    },
                     Ok(Err(error)) => FilePreview::Failed(error.to_string().into()),
                     Err(_) => FilePreview::Failed(tr("无法读取文件").into()),
                 };
                 if let Some(fragment) = &fragment
                     && let FilePreview::Text {
-                        markdown: Some(document),
+                        formatted: Some(FormattedText::Markdown(document)),
                         ..
                     } = &preview
                 {
@@ -559,7 +571,7 @@ impl Desktop {
     }
 
     fn jump_to_heading(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.files.visible.markdown_source = false;
+        self.files.visible.show_source = false;
         self.files.visible.markdown_jump = Some(index);
         cx.notify();
     }
@@ -575,14 +587,14 @@ impl Desktop {
         {
             return;
         }
-        if let (Some(scope), Some(FilePreview::Image { source, pixels })) =
+        if let (Some(scope), Some(FilePreview::Image { source, texture })) =
             (&self.files.scope, &self.files.visible.preview)
         {
             self.open_loaded_image(
                 scope.session.clone(),
                 scope.profile.clone(),
                 source.clone(),
-                pixels.clone(),
+                texture.clone(),
                 window,
                 cx,
             );
@@ -593,7 +605,7 @@ impl Desktop {
         match target {
             DocumentTarget::Heading(fragment) => {
                 if let Some(FilePreview::Text {
-                    markdown: Some(document),
+                    formatted: Some(FormattedText::Markdown(document)),
                     ..
                 }) = &self.files.visible.preview
                     && let Some(index) = document.heading_index(&fragment)
@@ -1094,7 +1106,7 @@ impl Desktop {
                 lines,
                 widest,
                 shortened,
-                markdown,
+                formatted,
             }) => {
                 let copy = content.clone();
                 toolbar = toolbar.child(
@@ -1111,16 +1123,11 @@ impl Desktop {
                         app.write_to_clipboard(ClipboardItem::new_string(copy.to_string()))
                     }),
                 );
-                mode_bar = markdown
-                    .as_ref()
-                    .map(|document| self.markdown_mode_bar(file, document, cx));
-                let preview = if let Some(document) = markdown
-                    .as_ref()
-                    .filter(|_| !self.files.visible.markdown_source)
-                {
-                    self.document_preview(file, document, pane_width, window, cx)
-                } else {
-                    source_preview(lines.clone(), *widest, &self.files.visible.preview_scroll)
+                mode_bar = formatted.as_ref().map(|format| self.text_mode_bar(file, format, cx));
+                let preview = match formatted.as_ref().filter(|_| !self.files.visible.show_source) {
+                    Some(FormattedText::Markdown(document)) => self.document_preview(file, document, pane_width, window, cx),
+                    Some(FormattedText::Csv(sheet)) => workspace_workbook::grid(sheet.clone(), &self.files.visible.preview_scroll),
+                    None => source_preview(lines.clone(), *widest, &self.files.visible.source_scroll),
                 };
                 div()
                     .flex_1()
@@ -1139,11 +1146,11 @@ impl Desktop {
                         )
                     })
             }
-            Some(FilePreview::Image { pixels, .. }) => {
+            Some(FilePreview::Image { texture, .. }) => {
                 let view = workspace_dialog_size(window);
                 let max_width = (f32::from(view.width) - pane_width - 30.).max(40.);
                 let max_height = (f32::from(view.height) - 84.).max(40.);
-                let size = pixels.size(0);
+                let size = texture.pixels.size(0);
                 let width = size.width.0.max(1) as f32;
                 let height = size.height.0.max(1) as f32;
                 let scale = (max_width / width).min(max_height / height).min(1.);
@@ -1167,11 +1174,7 @@ impl Desktop {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.preview_workspace_image(&path, window, cx);
                             }))
-                            .child(
-                                img(pixels.clone())
-                                    .size_full()
-                                    .object_fit(ObjectFit::Contain),
-                            ),
+                            .child(super::media_view::image_on_checkerboard(texture.pixels.clone())),
                     )
             }
             Some(FilePreview::Workbook(book)) => self.workbook_preview(book, cx),
@@ -1245,15 +1248,17 @@ impl Desktop {
             .child(sheet)
     }
 
-    fn markdown_mode_bar(
+    fn text_mode_bar(
         &self,
         file: &FileEntry,
-        document: &DocumentPreview,
+        formatted: &FormattedText,
         cx: &mut Context<Self>,
     ) -> Div {
-        let headings: Vec<_> = document
-            .sections
-            .iter()
+        let (sections, preview_label, source_label) = match formatted {
+            FormattedText::Markdown(doc) => (doc.sections.as_slice(), tr("预览"), tr("源码")),
+            FormattedText::Csv(_) => (&[][..], tr("表格"), tr("原文")),
+        };
+        let headings: Vec<_> = sections.iter()
             .enumerate()
             .filter_map(|(index, section)| {
                 let DocumentSection::Heading { depth, label, .. } = section else {
@@ -1332,12 +1337,12 @@ impl Desktop {
             }))
             .children(
                 [
-                    ("preview-markdown", tr("预览"), false),
-                    ("preview-source", tr("源码"), true),
+                    ("preview-formatted", preview_label, false),
+                    ("preview-source", source_label, true),
                 ]
                 .into_iter()
                 .map(|(id, label, source)| {
-                    let active = source == self.files.visible.markdown_source;
+                    let active = source == self.files.visible.show_source;
                     Button::new(id)
                         .ghost()
                         .small()
@@ -1348,7 +1353,7 @@ impl Desktop {
                             button.bg(rgb(0xe9f0fc)).text_color(ink(ACCENT))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.files.visible.markdown_source = source;
+                            this.files.visible.show_source = source;
                             cx.notify();
                         }))
                 }),
@@ -1372,7 +1377,7 @@ impl Desktop {
             window.on_next_frame(move |_, cx| {
                 let _ = desktop.update(cx, |this, cx| {
                     if this.files.open
-                        && !this.files.visible.markdown_source
+                        && !this.files.visible.show_source
                         && this.files.collection.open == collection
                         && this.files.scope == owner
                         && this.files.visible.selected.as_ref().map(|file| &file.path)
@@ -1425,7 +1430,7 @@ impl Desktop {
                         .child(heading)
                 }
                 DocumentSection::Table(table) => column.child(workspace_table::render_table(
-                    table, id, available, window, cx,
+                    table, id, available, &self.files.visible.markdown_scroll, window, cx,
                 )),
             };
             page = page.child(column);
@@ -1680,12 +1685,28 @@ async fn read_text_file(gateway: &Gateway, scope: &Scope, path: &str) -> Result<
         .as_str()
         .filter(|path| !path.is_empty())
         .unwrap_or(path);
-    let markdown = if is_markdown(actual_path, string(&value, "language")) || is_markdown(path, "")
-    {
-        prepare_markdown(&content, actual_path)
-    } else {
-        None
-    };
+    let csv = [actual_path, path].iter().any(|p|
+        p.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("csv")));
+    if csv || is_markdown(actual_path, string(&value, "language")) || is_markdown(path, "") {
+        // Keep CPU-bound GFM parsing off the workers serving chat and file requests.
+        // Superseded previews waiting for a slot are cancelled by WorkspaceRequest.
+        static PARSERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let path = actual_path.to_owned();
+        let slot = PARSERS.acquire().await?;
+        return Ok(tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let formatted = if csv {
+                workspace_workbook::Sheet::from_csv(&content, shortened).map(|sheet| FormattedText::Csv(Arc::new(sheet)))
+            } else {
+                prepare_markdown(&content, &path).map(FormattedText::Markdown)
+            };
+            text_preview(content, shortened, formatted)
+        }).await?);
+    }
+    Ok(text_preview(content, shortened, None))
+}
+
+fn text_preview(content: String, shortened: bool, formatted: Option<FormattedText>) -> FilePreview {
     let lines: Vec<SharedString> = content
         .split('\n')
         .map(|line| line.trim_end_matches('\r').to_owned().into())
@@ -1707,13 +1728,13 @@ async fn read_text_file(gateway: &Gateway, scope: &Scope, path: &str) -> Result<
                 .sum::<usize>()
         })
         .map(|(index, _)| index);
-    Ok(FilePreview::Text {
+    FilePreview::Text {
         content: content.into(),
         lines: lines.into(),
         widest,
         shortened,
-        markdown,
-    })
+        formatted,
+    }
 }
 
 pub(super) fn download_name(name: &str) -> String {

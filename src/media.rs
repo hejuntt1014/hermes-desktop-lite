@@ -789,3 +789,10 @@ fn save_image_bytes(bytes: &[u8], destination: PathBuf) -> Result<()> {
         .map(drop)
         .context(tr("无法保存图片"))
 }
+
+
+/// Retire a renderer image from all window atlases when its last UI owner releases it.
+pub(crate) fn image_lifetime(image: Arc<RenderImage>, cx: &mut gpui::App) -> gpui::Entity<()> {
+    use gpui::AppContext;
+    cx.new(|cx| { cx.on_release(move |_, app| app.drop_image(image, None)).detach(); })
+}

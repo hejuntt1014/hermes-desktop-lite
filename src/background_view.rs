@@ -1,4 +1,4 @@
-use crate::theme::{self, Palette, Preset, ink, rgb};
+use crate::theme::{self, Effect, Palette, Preset, ink, rgb};
 
 use std::sync::Arc;
 
@@ -368,7 +368,16 @@ impl Desktop {
 
     pub(super) fn has_workspace_background(&self) -> bool {
         let prefs = self.settings.display.background();
-        prefs.window_transparency() != 0 || self.background_view.image.is_some()
+        prefs.window_transparency() != 0 || self.background_view.image.is_some() || self.winter_on()
+    }
+
+    /// The theme's live effect is on (and the user allows motion).
+    pub(super) fn winter_on(&self) -> bool {
+        let effect = match self.installed_theme() {
+            Some(entry) => entry.manifest.effect,
+            None => Preset::named(&self.settings.display.theme).and_then(Preset::effect),
+        };
+        self.settings.display.motion_effects && effect == Some(Effect::Winter)
     }
 
     pub(super) fn workspace_tint(&self, solid: u32, tint: f32) -> Rgba {
@@ -406,6 +415,7 @@ impl Desktop {
                     .object_fit(ObjectFit::Cover)
                     .opacity(photo_alpha)
             }))
+            .children(crate::winter::enabled().then(crate::winter::back_layer))
     }
 
     pub(super) fn appearance_preferences(&self, cx: &mut Context<Self>) -> Div {

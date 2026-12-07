@@ -292,7 +292,7 @@ impl Desktop {
             session.submitting = false;
         }
         for (_, call) in std::mem::take(&mut self.pending) {
-            self.lost(call, false);
+            self.lost(call, false, cx);
         }
         self.restart(gateway, window, cx);
     }

@@ -6,7 +6,6 @@
 | Tabler 图标 | [Tabler Icons](https://github.com/tabler/tabler-icons) | [MIT](assets/tabler/LICENSE) |
 | Codicon 图标 | [Microsoft / vscode-codicons](https://github.com/microsoft/vscode-codicons) | [CC BY 4.0](assets/codicon/LICENSE)，见 [署名声明](assets/codicon/NOTICE) |
 | Phosphor 图标 | [Phosphor Icons](https://github.com/phosphor-icons/core) | [MIT](assets/phosphor/LICENSE) |
-| Hermes Lite Display 字体，基于 Bodoni Moda | [Bodoni Moda](https://github.com/indestructible-type/Bodoni) | [SIL Open Font License 1.1](assets/fonts/OFL-BodoniModa.txt) |
 | 宠物高清模型 `assets/pet/hd/realesr-animevideov3.onnx`（由官方权重 realesr-animevideov3.pth 导出为 ONNX） | [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.5.0) | [BSD 3-Clause](assets/pet/hd/LICENSE-realesrgan) |
 | ONNX Runtime 1.31.1（Windows 版内嵌官方 `onnxruntime.dll`，取自 NuGet 包 Microsoft.ML.OnnxRuntime；macOS 和 Linux 版静态链接） | [Microsoft ONNX Runtime](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.31.1) | [MIT](assets/pet/hd/LICENSE-onnxruntime)，及其[第三方声明](assets/pet/hd/ThirdPartyNotices-onnxruntime.txt) |
 

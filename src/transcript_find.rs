@@ -5,7 +5,7 @@ use crate::i18n::text as tr;
 use std::{ops::Range, sync::Arc, time::Duration};
 
 use gpui::{
-    Context, Div, Entity, EntityInputHandler, FocusHandle, Focusable, HighlightStyle, ListOffset,
+    Context, Div, Entity, EntityInputHandler, FocusHandle, Focusable, HighlightStyle,
     SharedString, StyledText, Task, Window, div, prelude::*, px,
 };
 use gpui_component::input::{Input, InputState, SelectAll};
@@ -264,20 +264,11 @@ impl Desktop {
     fn reveal_transcript_hit(&mut self, cx: &mut Context<Self>) {
         self.cancel_search_reveal();
         let find = &self.transcript_find;
-        if let Some(item_ix) = find
-            .hits
-            .get(find.active)
-            .and_then(|hit| self.visible_item_for(hit.row))
-        {
-            self.following = false;
-            self.turn_rail.jumped = None;
+        if let Some(hit) = find.hits.get(find.active) {
+            let row = hit.row;
             self.pending_bookmark = None;
-            self.list.scroll_to(ListOffset {
-                item_ix,
-                offset_in_item: px(0.),
-            });
+            self.jump_message(row);
             self.reading_moved(cx);
-            self.sync_turn_rail();
         }
     }
 

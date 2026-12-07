@@ -87,6 +87,8 @@ pub fn learned(dir: &str) -> Vec<LearnedAction> {
             image: format!("{dir}/actions/{name}.webp"),
             frames: *frames,
             learned_at: *at,
+            motion: None,
+            needs_companion: false,
             look: SLUG.into(),
         })
         .collect()

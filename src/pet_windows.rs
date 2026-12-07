@@ -89,7 +89,7 @@ mod imp {
     }
 
     /// Whether a window counts as part of the pet's world.
-    fn eligible(window: HWND, skip: isize) -> Option<Win> {
+    fn eligible(window: HWND, skip: &[isize]) -> Option<Win> {
         // SAFETY: read-only queries on a handle EnumWindows just gave us.
         unsafe {
             if IsWindowVisible(window) == 0 || IsIconic(window) != 0 || cloaked(window) {
@@ -97,7 +97,7 @@ mod imp {
             }
             // Lite's own main window counts (she can stand on it, peek from
             // behind it); only the pet's own window is skipped.
-            if window as isize == skip || GetWindowTextLengthW(window) == 0 {
+            if skip.contains(&(window as isize)) || GetWindowTextLengthW(window) == 0 {
                 return None;
             }
             let ex = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
@@ -122,15 +122,15 @@ mod imp {
         }
     }
 
-    pub fn windows(skip: isize) -> Vec<Win> {
+    pub fn windows(skip: Vec<isize>) -> Vec<Win> {
         struct State {
-            skip: isize,
+            skip: Vec<isize>,
             out: Vec<Win>,
         }
         unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> i32 {
             // SAFETY: `data` is the &mut State passed to EnumWindows below.
             let state = unsafe { &mut *(data as *mut State) };
-            if let Some(win) = eligible(window, state.skip) {
+            if let Some(win) = eligible(window, &state.skip) {
                 state.out.push(win);
             }
             1
@@ -184,15 +184,59 @@ mod imp {
         out
     }
 
-    pub fn nudge_window(id: isize, dx: f32, dy: f32) {
-        let Some(rect) = window(id) else { return };
+    fn fully_transparent(window: HWND) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetLayeredWindowAttributes, LWA_ALPHA, WS_EX_LAYERED};
+        let (mut alpha, mut flags) = (0, 0);
+        unsafe {
+            GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_LAYERED != 0
+                && GetLayeredWindowAttributes(window, std::ptr::null_mut(), &mut alpha, &mut flags) != 0
+                && flags & LWA_ALPHA != 0 && alpha == 0
+        }
+    }
+
+    /// Check front-to-back, ignoring the pet overlay. Even an untitled popup
+    /// or a tool window that the pet cannot push can hide its hands.
+    pub fn exposed(id: isize, area: Rect, skip: Vec<isize>) -> bool {
+        struct Hit {
+            target: HWND,
+            skip: Vec<isize>,
+            area: Rect,
+            reached: bool,
+        }
+        unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> i32 {
+            // SAFETY: EnumWindows borrows this Hit for the synchronous call.
+            let hit = unsafe { &mut *(data as *mut Hit) };
+            if window == hit.target {
+                hit.reached = unsafe { IsZoomed(window) == 0 };
+                return 0;
+            }
+            if hit.skip.contains(&(window as isize)) || unsafe { IsWindowVisible(window) == 0 || IsIconic(window) != 0 } {
+                return 1;
+            }
+            let a = hit.area;
+            let mut outer: RECT = unsafe { std::mem::zeroed() };
+            if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(window, &mut outer) } == 0
+                || outer.right as f32 <= a.left || outer.left as f32 >= a.right
+                || outer.bottom as f32 <= a.top || outer.top as f32 >= a.bottom {
+                return 1;
+            }
+            let covered = frame(window).is_none_or(|r|
+                r.left < a.right && r.right > a.left && r.top < a.bottom && r.bottom > a.top
+            ) && !cloaked(window) && !fully_transparent(window);
+            i32::from(!covered)
+        }
+        let mut hit = Hit { target: hwnd(id), skip, area, reached: false };
+        unsafe { EnumWindows(Some(visit), &mut hit as *mut Hit as LPARAM) };
+        hit.reached
+    }
+
+    pub fn nudge_window(id: isize, dx: f32, dy: f32) -> bool {
         let mut outer: RECT = unsafe { std::mem::zeroed() };
         // SAFETY: GetWindowRect fills a RECT; SetWindowPos only moves.
         unsafe {
             if windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd(id), &mut outer) == 0 {
-                return;
+                return false;
             }
-            let _ = rect;
             SetWindowPos(
                 hwnd(id),
                 std::ptr::null_mut(),
@@ -201,7 +245,7 @@ mod imp {
                 0,
                 0,
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            );
+            ) != 0
         }
     }
 
@@ -308,7 +352,7 @@ mod imp {
     use super::{NowPlaying, Power, Win};
     use crate::pet_world::Rect;
 
-    pub fn windows(_: isize) -> Vec<Win> {
+    pub fn windows(_: Vec<isize>) -> Vec<Win> {
         Vec::new()
     }
     pub fn window(_: isize) -> Option<Rect> {
@@ -317,7 +361,8 @@ mod imp {
     pub fn screens() -> Vec<(Rect, Rect)> {
         Vec::new()
     }
-    pub fn nudge_window(_: isize, _: f32, _: f32) {}
+    pub fn exposed(_: isize, _: Rect, _: Vec<isize>) -> bool { false }
+    pub fn nudge_window(_: isize, _: f32, _: f32) -> bool { false }
     pub fn taskbar() -> Option<isize> {
         None
     }
@@ -339,7 +384,7 @@ mod imp {
     }
 }
 
-pub use imp::{cpu_times, cursor, now_playing, nudge_window, power, screens, set_cursor, taskbar, typing_presses, window, windows};
+pub use imp::{cpu_times, cursor, exposed, now_playing, nudge_window, power, screens, set_cursor, taskbar, typing_presses, window, windows};
 
 /// CPU load in [0, 1] between two `cpu_times` samples.
 pub fn cpu_load(before: (u64, u64, u64), after: (u64, u64, u64)) -> f32 {

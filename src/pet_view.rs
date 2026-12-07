@@ -57,7 +57,7 @@ const OVERLAY_MIN_W: f32 = 300.;
 const DRAG_TICK: Duration = Duration::from_millis(16);
 const HOVER_TICK: Duration = Duration::from_millis(60);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum PetAction {
     Activate,
     Menu,
@@ -93,6 +93,7 @@ pub(super) enum PetAction {
     AskPick(usize),
     AskNext,
     AskBack,
+    BuddyPat(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -140,15 +141,16 @@ pub(super) struct Overlay {
     pub hwnd: Option<isize>,
     /// Desktop geometry in physical pixels on Windows (logical elsewhere).
     window_origin: [f32; 2],
-    window_size: [f32; 2],
+    pub(super) window_size: [f32; 2],
     pub scale: f32,
 }
 
 #[derive(Default)]
 pub(super) struct PetStage {
     pub overlay: Option<Overlay>,
-    pane: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pos: Option<Point<f32>>,
+    pub(super) pane: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) pos: Option<Point<f32>>,
+    pub(super) pair_shift: [f32; 2],
     drag: Option<Drag>,
     pub menu: bool,
     quick: Option<Quick>,
@@ -168,6 +170,18 @@ pub(super) struct PetStage {
     pub frame_pump: bool,
     pub pump_beat: Option<Instant>,
     pump_gen: u64,
+}
+
+pub(super) struct PanePet(pub(super) WeakEntity<Desktop>);
+
+impl Render for PanePet {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let children = self
+            .0
+            .update(cx, |owner, cx| owner.pet_in_window(cx))
+            .unwrap_or_default();
+        div().absolute().inset_0().children(children)
+    }
 }
 
 impl PetStage {
@@ -226,6 +240,7 @@ impl Desktop {
                 self.pet.view.menu = false;
                 self.pet_close_quick(cx);
             }
+            PetAction::BuddyPat(id) => {self.with_member(&id, |this|this.pet_buddy_pat(cx));},
             PetAction::CloseBubble => self.pet.bubble = None,
             PetAction::Placement(placement) => {
                 self.pet.view.menu = false;
@@ -359,11 +374,7 @@ impl Desktop {
         cx.subscribe(input, move |input, event: &InputEvent, cx| {
             if let InputEvent::PressEnter { shift: false, .. } = event {
                 let text = input.read(cx).value().trim().to_owned();
-                let Some(desktop) = desktop.upgrade() else { return };
-                let main = desktop.read(cx).window_handle;
-                let _ = main.update(cx, |_, window, cx| {
-                    desktop.update(cx, |this, cx| this.pet_quick_submit(text, window, cx))
-                });
+                let _ = desktop.update(cx, |this, cx| this.pet_quick_submit(text, cx));
             }
         })
     }
@@ -374,28 +385,16 @@ impl Desktop {
         }
     }
 
-    /// Quick ask from the pet: a fresh conversation, sent right away.
-    fn pet_quick_submit(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.pet.view.quick = None;
-        if text.is_empty() {
-            self.pet_layout_overlay(cx);
-            cx.notify();
+    fn pet_quick_submit(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.pet.view.quick.is_none() || text.is_empty() {
             return;
         }
-        if self.pet_brain_ask(&text, cx) {
-            // The pet thinks it over in its own conversation; the answer
-            // comes back as a bubble.
+        if self.pet_submit_question(&text) {
+            self.pet_close_quick(cx);
             self.pet_say(tr("让我想想～").to_owned(), None, BubbleKind::Info);
             self.pet_play_emote("think");
-        } else {
-            self.new_chat_tab(window, cx);
-            self.composer
-                .update(cx, |input, cx| input.set_value(text.clone(), window, cx));
-            self.send(window, cx);
-            self.pet_say(tr("收到，我去问问～").to_owned(), None, BubbleKind::Info);
         }
-        self.pet_layout_overlay(cx);
-        cx.notify();
+        self.pet_repaint(cx);
     }
 
     fn pet_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) -> bool {
@@ -413,7 +412,14 @@ impl Desktop {
     /// Resize right away on screen; persist (and re-sample the art) once the
     /// user stops adjusting.
     fn pet_nudge_scale(&mut self, factor: f32, cx: &mut Context<Self>) {
-        let scale = (self.pet.meta.scale * factor).clamp(pet::MIN_SCALE, pet::MAX_SCALE);
+        self.pet_resize_to(self.pet.meta.scale * factor, cx);
+    }
+
+    pub(super) fn pet_resize_to(&mut self, scale: f32, cx: &mut Context<Self>) {
+        let scale = ((scale * 100.).round() / 100.).clamp(pet::MIN_SCALE, pet::MAX_SCALE);
+        if scale == self.pet.meta.scale {
+            return;
+        }
         let (old_w, old_h) = self.pet.size();
         self.pet.meta.scale = scale;
         // Grow and shrink around the feet so the pet stays standing where it was.
@@ -508,14 +514,16 @@ impl Desktop {
         let Some(pane) = self.pet.view.pane.get() else {
             return children;
         };
-        let spot = self.pet_spot(pane);
+        let base = self.pet_spot(pane);
+        let [dx, dy] = self.pet.view.pair_shift;
+        let spot = point(base.x + dx, base.y + dy);
         let (w, h) = self.pet.size();
         let pane_w = f32::from(pane.size.width);
         let weak = cx.entity().downgrade();
         let on = move |action: PetAction| -> Listener {
             let weak = weak.clone();
             Rc::new(move |window: &mut Window, cx: &mut App| {
-                let _ = weak.update(cx, |this, cx| this.pet_dispatch(action, window, cx));
+                let _ = weak.update(cx, |this, cx| this.pet_dispatch(action.clone(), window, cx));
             })
         };
         let Some(sprite) = sprite(&self.pet) else {
@@ -540,6 +548,7 @@ impl Desktop {
                     let Some(pane) = this.pet.view.pane.get() else { return };
                     let local = event.position - pane.origin;
                     let pos = this.pet.view.pos.unwrap_or_default();
+                    let [dx, dy] = this.pet.view.pair_shift;let pos=point(pos.x+dx,pos.y+dy);
                     this.pet.view.drag = Some(Drag {
                         grab: point(f32::from(local.x) - pos.x, f32::from(local.y) - pos.y),
                         cursor: None,
@@ -566,6 +575,10 @@ impl Desktop {
                 }
             }));
         children.push(sprite.into_any_element());
+        for buddy in self.pet_buddy_frames() {
+            let (x,y)=self.with_member(&buddy.member, |this|this.pet_pane_buddy_position(&buddy, base.x, base.y, pane_w)).unwrap();
+            children.push(buddy_sprite(&buddy,x,y,spot.x+w*0.5,on(PetAction::BuddyPat(buddy.member.clone()))).into_any_element());
+        }
         children.extend(badges(self.pet.care.flair, self.pet.care.asleep, self.pet_timer_label().as_deref(), spot.x, spot.y, w, h));
         if self.pet.unread {
             children.push(
@@ -586,7 +599,7 @@ impl Desktop {
             .as_ref()
             .filter(|quick| quick.surface == Surface::Window)
         {
-            Some(pop(quick_card(self.pet.meta.name(), &quick.input, self.pet_brain_key().is_some() && self.settings.display.pet.brain.enabled, &on), self.pet.view.pops).into_any_element())
+            Some(pop(quick_card(self.pet.meta.name(), &quick.input, self.pet_quick_hint(), &on), self.pet.view.pops).into_any_element())
         } else if self.pet.view.menu {
             None
         } else if !self.pet.fun.files.is_empty() {
@@ -609,7 +622,7 @@ impl Desktop {
                     .left(px(card_left))
                     .top(px(0.))
                     .w(px(card_w))
-                    .h(px((spot.y - 6. - if self.pet.view.actions { ACTION_ROOM } else { 0. }).max(0.)))
+                    .min_h(px((spot.y - 6. - if self.pet.view.actions { ACTION_ROOM } else { 0. }).max(0.)))
                     .flex()
                     .flex_col()
                     .justify_end()
@@ -620,10 +633,7 @@ impl Desktop {
         }
         if self.pet.view.actions || self.pet.view.actions_closing.is_some() {
             children.push(
-                action_buttons(self.pet.view.pops, !self.pet.view.actions, &on)
-                    .absolute()
-                    .left(px(spot.x + w / 2. - ACTION_ROW_W / 2.))
-                    .top(px(spot.y + h * HEAD_INSET - ACTION_ROOM + 4.))
+                action_buttons(action_row(spot, w, h, pane_w), self.pet.view.pops, !self.pet.view.actions, &on)
                     .into_any_element(),
             );
         }
@@ -658,9 +668,13 @@ impl Desktop {
             return;
         }
         drag.moved = true;
+        if self.pet_physics_sample(None).is_some() {
+            self.pet_stop_routine();
+            self.pet.view.pair_shift = [0.; 2];
+        }
         self.pet.view.pos = Some(point(x, y));
         self.pet.view.roam.target = None;
-        cx.notify();
+        self.pet_repaint(cx);
     }
 
     fn pet_drag_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -783,6 +797,7 @@ impl Desktop {
     }
 
     pub(super) fn pet_close_overlay(&mut self, cx: &mut Context<Self>) {
+        self.pet_close_companions(cx);
         self.pet_world_reset();
         if let Some(quick) = &self.pet.view.quick
             && quick.surface == Surface::Desktop
@@ -916,6 +931,7 @@ impl Desktop {
             return;
         }
         let (w, h) = self.pet.size();
+        let paired = self.pet_physics_sample(None).is_some();
         // A constant size: resizing on every hover in/out moved the window in
         // two steps (resize, then move) and the pet visibly jumped. Unused
         // space is click-through anyway (see pet_card_room).
@@ -927,14 +943,22 @@ impl Desktop {
             .update(cx, |_, window, _| window.scale_factor())
             .unwrap_or(overlay.scale);
         overlay.scale = scale;
+        let (win_w, win_h) = (w.max(OVERLAY_MIN_W) * scale, (h + room) * scale);
+        let window_size = [win_w.round(), win_h.round()];
+        if overlay.window_size != window_size {
+            // Resize through GPUI so the drawing surface follows the window.
+            let logical = size(px(window_size[0] / scale), px(window_size[1] / scale));
+            let _ = overlay.handle.update(cx, |_, window, _| window.resize(logical));
+            overlay.window_size = window_size;
+            overlay.window_origin = [f32::NAN, f32::NAN];
+        }
         if !native::PHYSICAL {
             return;
         }
-        let unit = scale;
-        let win_w = w.max(OVERLAY_MIN_W) * unit;
-        let win_h = (h + room) * unit;
-        let mut x = sx - (win_w - w * unit) / 2.;
-        let mut y = sy - (win_h - h * unit);
+        let [dx, dy] = self.pet.view.pair_shift;
+        let (sx, sy) = (sx + dx * scale, sy + dy * scale);
+        let mut x = sx - (win_w - w * scale) / 2.;
+        let mut y = sy - (win_h - h * scale);
         if let Some((left, top, right, _)) = native::work_area(sx, sy) {
             // Near a screen edge the wide card slides inward instead of being
             // cut off; the sprite keeps its spot inside the shifted window.
@@ -945,19 +969,11 @@ impl Desktop {
                 y = top;
             }
         }
-        let geometry = ([x.round(), y.round()], [win_w.round(), win_h.round()]);
-        if overlay.window_size != geometry.1 {
-            // Resize through GPUI so its drawing surface follows; a raw
-            // SetWindowPos resize leaves the old surface size behind.
-            let logical = size(px(geometry.1[0] / unit), px(geometry.1[1] / unit));
-            let _ = overlay.handle.update(cx, |_, window, _| window.resize(logical));
-            overlay.window_size = geometry.1;
-            overlay.window_origin = [f32::NAN, f32::NAN];
-        }
-        if overlay.window_origin != geometry.0 {
-            overlay.window_origin = geometry.0;
+        let origin = [x.round(), y.round()];
+        if overlay.window_origin != origin {
+            overlay.window_origin = origin;
             if let Some(hwnd) = overlay.hwnd {
-                native::move_to(hwnd, geometry.0);
+                native::position_window(hwnd, origin, paired);
             }
         }
     }
@@ -985,15 +1001,16 @@ impl Desktop {
     fn pet_overlay_sprite_origin(&self) -> Option<Point<f32>> {
         let overlay = self.pet.view.overlay.as_ref()?;
         let [sx, sy] = self.settings.display.pet.desktop_spot?;
+        let [dx, dy] = self.pet.view.pair_shift;
         if native::PHYSICAL {
             Some(point(
-                (sx - overlay.window_origin[0]) / overlay.scale,
-                (sy - overlay.window_origin[1]) / overlay.scale,
+                (sx - overlay.window_origin[0]) / overlay.scale + dx,
+                (sy - overlay.window_origin[1]) / overlay.scale + dy,
             ))
         } else {
             // Elsewhere the window keeps its open-time size: sprite at the bottom.
             let (w, _) = self.pet.size();
-            Some(point((w.max(OVERLAY_MIN_W) - w) / 2., FULL_ROOM))
+            Some(point((w.max(OVERLAY_MIN_W) - w) / 2. + dx, FULL_ROOM + dy))
         }
     }
 
@@ -1021,6 +1038,7 @@ impl Desktop {
         let (w, h) = self.pet.size();
         Some(OverlayFrame {
             origin: self.pet_overlay_sprite_origin()?,
+            pair_shift: self.pet.view.pair_shift,
             w,
             h,
             art: self.pet.art.clone()?,
@@ -1048,9 +1066,10 @@ impl Desktop {
             pops: self.pet.view.pops,
             main: self.window_handle,
             vitals: self.pet_vitals_view(),
-            brain: self.pet_brain_key().is_some() && self.settings.display.pet.brain.enabled,
+            quick_hint: self.pet_quick_hint(),
             files: self.pet_file_names(),
             timer: self.pet_timer_label(),
+            buddies: if native::PHYSICAL {vec![]} else {self.pet_buddy_frames()},
             clip: self.pet_overlay_clip(),
             flair: self.pet.care.flair,
             asleep: self.pet.care.asleep,
@@ -1060,7 +1079,9 @@ impl Desktop {
 
 #[derive(Clone)]
 pub(super) struct OverlayFrame {
+    buddies: Vec<super::pet_companion::BuddyFrame>,
     origin: Point<f32>,
+    pair_shift: [f32; 2],
     w: f32,
     h: f32,
     art: std::sync::Arc<pet::PetArt>,
@@ -1083,7 +1104,7 @@ pub(super) struct OverlayFrame {
     main: gpui::AnyWindowHandle,
     vitals: Option<VitalsView>,
     flair: Option<Flair>,
-    brain: bool,
+    quick_hint: &'static str,
     asleep: bool,
     files: Vec<SharedString>,
     timer: Option<String>,
@@ -1105,6 +1126,7 @@ impl OverlayFrame {
             let weak = weak.clone();
             Rc::new(move |_: &mut Window, cx: &mut App| {
                 let weak = weak.clone();
+                let action=action.clone();
                 // Deferred: the dispatch may resize this very window, which
                 // GPUI can't do while it is still handling the event.
                 cx.defer(move |cx| {
@@ -1173,6 +1195,10 @@ impl OverlayFrame {
         // Hidden behind something: her little floating marks hide with her.
         let marks = if self.clip.is_some() { Vec::new() } else { badges(self.flair, self.asleep, self.timer.as_deref(), origin.x, origin.y, w, self.h) };
         let mut root = root.child(sprite).children(marks);
+        for buddy in &self.buddies {
+            let (x,y)=buddy.position(origin.x-self.pair_shift[0],origin.y-self.pair_shift[1],w,self.win_w);
+            root=root.child(buddy_sprite(buddy,x,y,origin.x+w*0.5,on(PetAction::BuddyPat(buddy.member.clone()))));
+        }
         if self.unread {
             root = root.child(mail_badge().absolute().left(px(origin.x + w - 10.)).top(px(origin.y - 2.)));
         }
@@ -1200,16 +1226,13 @@ impl OverlayFrame {
         .items_center();
         if self.actions || self.actions_closing {
             root = root.child(
-                action_buttons(self.pops, !self.actions, &on)
-                    .absolute()
-                    .left(px(origin.x + w / 2. - ACTION_ROW_W / 2.))
-                    .top(px(origin.y + self.h * HEAD_INSET - ACTION_ROOM + 4.)),
+                action_buttons(action_row(origin, w, self.h, self.win_w), self.pops, !self.actions, &on),
             );
         }
         if self.menu {
             root = root.child(region.child(with_tail_shift(shift, || pop(menu_card(&self.name, self.scale, &self.prefs, self.vitals, self.timer.is_some(), PetPlacement::Desktop, &on), self.pops))));
         } else if let Some(quick) = &self.quick {
-            root = root.child(region.child(with_tail_shift(shift, || pop(quick_card(&self.name, quick, self.brain, &on), self.pops))));
+            root = root.child(region.child(with_tail_shift(shift, || pop(quick_card(&self.name, quick, self.quick_hint, &on), self.pops))));
         } else if !self.files.is_empty() {
             root = root.child(region.child(with_tail_shift(shift, || pop(files_card(&self.files, &on), self.pops))));
         } else if let Some(question) = &self.question {
@@ -1227,6 +1250,8 @@ impl Desktop {
 
     fn pet_begin_desktop_drag(&mut self, cx: &mut Context<Self>) {
         let Some(origin) = self.settings.display.pet.desktop_spot else { return };
+        let scale=self.pet.view.overlay.as_ref().map_or(1.,|o|o.scale);
+        let origin=[origin[0]+self.pet.view.pair_shift[0]*scale,origin[1]+self.pet.view.pair_shift[1]*scale];
         self.pet.view.drag = Some(Drag {
             grab: point(0., 0.),
             cursor: native::cursor(),
@@ -1259,6 +1284,7 @@ impl Desktop {
         let moved = drag.moved;
         let origin = drag.origin;
         if lifted && self.pet_world_active() {
+            self.pet.view.pair_shift = [0.; 2];
             self.pet_world_lift();
         }
         if moved {
@@ -1321,7 +1347,7 @@ impl Desktop {
         }
         let card_open = self.pet.view.menu
             || !self.pet.fun.files.is_empty()
-            || self.pet.view.actions
+            || self.pet_question().is_some()
             || self.pet.view.quick.is_some()
             || self.pet.bubble.is_some()
             || self.pet.games.invite.is_some();
@@ -1341,8 +1367,14 @@ impl Desktop {
         }
         .min(overlay_w);
         let card_left = (origin.x + w / 2. - card_w / 2.).clamp(0., (overlay_w - card_w).max(0.));
+        let buddy_hit=!native::PHYSICAL && self.pet_buddy_frames().iter().any(|b|{
+            let (x,y)=b.position(origin.x-self.pet.view.pair_shift[0],origin.y-self.pet.view.pair_shift[1],w,overlay_w);
+            let (u,v)=((local.x-x)/b.size,(local.y-y)/b.size);
+            (0.0..1.).contains(&u) && (0.0..1.).contains(&v) && b.art.opaque_at(b.row(b.facing_left),b.frame,u*b.art.cell_w as f32,v*b.art.cell_h as f32)
+        });
+        let on_actions = self.pet.view.actions && action_row(origin, w, h, overlay_w).contains(&local);
         let interactive = inside
-            && ((card_open
+            && (on_actions || buddy_hit || (card_open
                 && if cards_under { local.y >= origin.y + h && local.y < origin.y + h + band } else { local.y < origin.y && local.y >= origin.y - band }
                 && local.x >= card_left
                 && local.x < card_left + card_w)
@@ -1401,8 +1433,8 @@ impl Render for PetOverlay {
 /// the rounded on-screen cell adds up over dozens of rows (learned moves sit
 /// below the sheet) until a neighbouring row's feet show above her head.
 pub(super) fn sprite_cell(art: &pet::PetArt, row: usize, frame: u32, w: f32, h: f32) -> Div {
-    let col = frame.min(art.cols.saturating_sub(1));
-    let row = (row as u32).min(art.rows.saturating_sub(1));
+    let (page, row) = art.page(row);
+    let col = frame.min(page.cols - 1);
     div()
         .w(px(w))
         .h(px(h))
@@ -1410,14 +1442,23 @@ pub(super) fn sprite_cell(art: &pet::PetArt, row: usize, frame: u32, w: f32, h: 
         .relative()
         .overflow_hidden()
         .child(
-            img(art.image.clone())
+            img(page.image.clone())
                 .absolute()
                 .left(px(-(col as f32) * w))
                 .top(px(-(row as f32) * h))
-                .w(px(w * art.cols as f32))
-                .h(px(h * art.rows as f32))
+                .w(px(w * page.cols as f32))
+                .h(px(h * page.rows as f32))
                 .object_fit(ObjectFit::Fill),
         )
+}
+
+fn buddy_sprite(b:&super::pet_companion::BuddyFrame,x:f32,y:f32,owner_center:f32,pat:Listener)->impl IntoElement {
+    div().id(SharedString::from(format!("buddy-{}",b.member))).absolute().left(px(x)).top(px(y)).size(px(b.size)).cursor_pointer()
+        .child(sprite_cell(&b.art,b.row(b.facing_left),b.frame,b.size,b.size))
+        .children(b.pane_ball_at(x,owner_center,6.).map(|(bx,by)| div().absolute().size(px(12.)).rounded_full().bg(gpui::rgb(0xed9aaf)).border_2().border_color(gpui::rgb(0xd47994))
+            .left(px(bx)).top(px(by))))
+        .children(b.treat_at(b.facing_left).map(|(x,y)|super::pet_companion::treat(x,y,b.size)))
+        .on_click(on_click(&pat))
 }
 
 fn sprite(pet: &PetRuntime) -> Option<Div> {
@@ -1520,7 +1561,7 @@ fn bubble_card(bubble: &Bubble, on: &impl Fn(PetAction) -> Listener) -> Stateful
         BubbleKind::Failed => ("!", 0xef4444),
         BubbleKind::Done => ("✓", 0x22c55e),
         BubbleKind::Answer => ("A", 0xe2725b),
-        BubbleKind::Info => ("♪", 0x3b82f6),
+        BubbleKind::Info | BubbleKind::Performance => ("♪", 0x3b82f6),
     };
     div()
         .id("pet-bubble")
@@ -1581,7 +1622,7 @@ fn bubble_card(bubble: &Bubble, on: &impl Fn(PetAction) -> Listener) -> Stateful
         .child(soft_tail())
 }
 
-fn quick_card(name: &str, input: &Entity<InputState>, brain: bool, on: &impl Fn(PetAction) -> Listener) -> Stateful<Div> {
+fn quick_card(name: &str, input: &Entity<InputState>, hint: &'static str, on: &impl Fn(PetAction) -> Listener) -> Stateful<Div> {
     let close = on(PetAction::Dismiss);
     div()
         .id("pet-quick")
@@ -1620,11 +1661,7 @@ fn quick_card(name: &str, input: &Entity<InputState>, brain: bool, on: &impl Fn(
                     div()
                         .text_size(px(10.5))
                         .text_color(fixed(0x8a6a50))
-                        .child(if brain {
-                            tr("Enter 问它，回答会冒泡 · 点气泡看完整回答")
-                        } else {
-                            tr("Enter 发送到新会话 · Esc 取消")
-                        }),
+                        .child(hint),
                 ),
         )
         .child(soft_tail())
@@ -2122,7 +2159,7 @@ pub(super) mod native {
             Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
             WindowsAndMessaging::{
                 GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, LWA_ALPHA,
-                SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowLongPtrW,
+                SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongPtrW,
                 SetWindowPos, WS_EX_LAYERED, WS_EX_TRANSPARENT,
             },
         },
@@ -2185,6 +2222,10 @@ pub(super) mod native {
     }
 
     pub fn move_to(hwnd: isize, origin: [f32; 2]) {
+        position_window(hwnd, origin, false);
+    }
+
+    pub fn position_window(hwnd: isize, origin: [f32; 2], keep_order: bool) {
         let hwnd = hwnd as HWND;
         unsafe {
             SetWindowPos(
@@ -2194,7 +2235,7 @@ pub(super) mod native {
                 origin[1] as i32,
                 0,
                 0,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSIZE,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSIZE | if keep_order { SWP_NOZORDER } else { 0 },
             );
         }
     }
@@ -2276,6 +2317,7 @@ pub(super) mod native {
     pub fn passthrough(_: isize, _: bool) {}
     pub fn set_alpha(_: isize, _: u8) {}
     pub fn move_to(_: isize, _: [f32; 2]) {}
+    pub fn position_window(_: isize, _: [f32; 2], _: bool) {}
     pub fn cursor() -> Option<(i32, i32)> {
         None
     }
@@ -2316,12 +2358,12 @@ impl Desktop {
             return None;
         }
         let (w, h) = self.pet.size();
-        let (pointer, origin) = self.pet_pointer_and_origin(window)?;
+        let (pointer, origin, _) = self.pet_pointer_and_origin(window)?;
         let local = point(pointer.x - origin.x, pointer.y - origin.y);
         (local.x >= w * 0.2 && local.x <= w * 0.8 && local.y >= h * 0.12 && local.y <= h * 0.5).then_some(local)
     }
 
-    fn pet_pointer_and_origin(&self, window: &Window) -> Option<(Point<f32>, Point<f32>)> {
+    fn pet_pointer_and_origin(&self, window: &Window) -> Option<(Point<f32>, Point<f32>, f32)> {
         if self.pet_overlay_active() {
             let overlay = self.pet.view.overlay.as_ref()?;
             let cursor = native::cursor()?;
@@ -2332,27 +2374,29 @@ impl Desktop {
                     (cursor.1 as f32 - overlay.window_origin[1]) / overlay.scale,
                 ),
                 origin,
+                overlay.window_size[0] / overlay.scale,
             ))
         } else {
             let (pane, pos) = (self.pet.view.pane.get()?, self.pet.view.pos?);
             let mouse = window.mouse_position() - pane.origin;
-            Some((point(f32::from(mouse.x), f32::from(mouse.y)), pos))
+            Some((
+                point(f32::from(mouse.x), f32::from(mouse.y)),
+                point(pos.x + self.pet.view.pair_shift[0], pos.y + self.pet.view.pair_shift[1]),
+                f32::from(pane.size.width),
+            ))
         }
     }
 
     fn pet_pointer_over(&self, window: &Window) -> bool {
         let (w, h) = self.pet.size();
-        let Some((pointer, origin)) = self.pet_pointer_and_origin(window) else {
+        let Some((pointer, origin, width)) = self.pet_pointer_and_origin(window) else {
             return false;
         };
         let on_sprite = pointer.x >= origin.x + w * 0.12
             && pointer.x <= origin.x + w * 0.88
             && pointer.y >= origin.y + h * 0.08
             && pointer.y <= origin.y + h;
-        let on_buttons = self.pet.view.actions
-            && (pointer.x - (origin.x + w / 2.)).abs() <= ACTION_ROW_W / 2. + 6.
-            && pointer.y >= origin.y + h * HEAD_INSET - ACTION_ROOM
-            && pointer.y <= origin.y + 4.;
+        let on_buttons = self.pet.view.actions && action_row(origin, w, h, width).contains(&pointer);
         on_sprite || on_buttons
     }
 
@@ -2390,11 +2434,17 @@ impl Desktop {
     }
 }
 
-const ACTION_ROW_W: f32 = 156.;
+fn action_row(origin: Point<f32>, w: f32, h: f32, surface_width: f32) -> Bounds<f32> {
+    let width = 156_f32.min(surface_width);
+    let left = (origin.x + (w - width) / 2.).clamp(0., surface_width - width);
+    let height = ACTION_ROOM - 4.;
+    let top = (origin.y + h * HEAD_INSET - height).max(0.);
+    Bounds::new(point(left, top), size(width, height))
+}
 
 /// Coin-like buttons in an arc over the pet's head; each shows its name in a
 /// little tag while hovered.
-fn action_buttons(seq: usize, closing: bool, on: &impl Fn(PetAction) -> Listener) -> Div {
+fn action_buttons(bounds: Bounds<f32>, seq: usize, closing: bool, on: &impl Fn(PetAction) -> Listener) -> Div {
     let buttons = [
         ("pet-action-ask", crate::icons::QUESTION, short("提问", "Ask"), PetAction::QuickAsk, 12., ACCENT),
         ("pet-action-feed", crate::icons::PET_FISH, short("喂食", "Feed"), PetAction::Feed, 0., 0xb5e48c),
@@ -2402,8 +2452,11 @@ fn action_buttons(seq: usize, closing: bool, on: &impl Fn(PetAction) -> Listener
         ("pet-action-more", crate::icons::ELLIPSIS, short("更多", "More"), PetAction::Menu, 12., 0xf4acb7),
     ];
     div()
-        .w(px(ACTION_ROW_W))
-        .h(px(ACTION_ROOM - 4.))
+        .absolute()
+        .left(px(bounds.origin.x))
+        .top(px(bounds.origin.y))
+        .w(px(bounds.size.width))
+        .h(px(bounds.size.height))
         .flex()
         .justify_between()
         .children(buttons.into_iter().enumerate().map(|(index, (id, icon, label, action, drop, color))| {

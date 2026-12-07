@@ -28,11 +28,15 @@ pub(super) const TESTED_BACKEND: &str = "0.23.2";
 /// Whether a backend version ("v0.21.4", "0.23.2-dev") is older than the
 /// tested one; None when it can't be read.
 pub(super) fn backend_older(version: &str) -> Option<bool> {
+    backend_below(version, TESTED_BACKEND)
+}
+
+pub(super) fn backend_below(version: &str, wanted: &str) -> Option<bool> {
     let parse = |text: &str| -> Option<Vec<u64>> {
         let core = text.trim().trim_start_matches(['v', 'V']).split(['-', '+', ' ']).next()?;
         core.split('.').map(|part| part.parse().ok()).collect()
     };
-    let (have, want) = (parse(version)?, parse(TESTED_BACKEND)?);
+    let (have, want) = (parse(version)?, parse(wanted)?);
     let at = |list: &[u64], index: usize| list.get(index).copied().unwrap_or(0);
     let order = (0..have.len().max(want.len())).map(|index| at(&have, index).cmp(&at(&want, index))).find(|order| order.is_ne());
     Some(order == Some(std::cmp::Ordering::Less))

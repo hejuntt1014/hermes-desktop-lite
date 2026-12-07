@@ -4,16 +4,16 @@
 
 use crate::i18n::text as tr;
 
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, Context, Div, Entity, RenderImage, SharedString, Subscription, Task, Window, div,
+    AnyElement, Context, Div, Entity, SharedString, Subscription, Task, Window, div,
     img, prelude::*, px,
 };
 use gpui_component::{
     Sizable,
     input::{Input, InputEvent, InputState},
-    slider::{SliderEvent, SliderState},
+    slider::{SliderEvent, SliderScale, SliderState},
 };
 use serde_json::{Value, json};
 
@@ -66,7 +66,7 @@ pub(super) struct Gallery {
     pub busy: Option<String>,
     filter: Filter,
     limit: usize,
-    thumbs: HashMap<String, Option<Arc<RenderImage>>>,
+    thumbs: HashMap<String, Option<super::media_view::MediaTexture>>,
     queue: Vec<String>,
     in_flight: usize,
     renaming: Option<(String, Entity<InputState>, Subscription)>,
@@ -102,22 +102,14 @@ impl Desktop {
             let slider = cx.new(|_| {
                 SliderState::new()
                     .min(pet::MIN_SCALE)
-                    .max(1.2)
+                    .max(pet::MAX_SCALE)
+                    .scale(SliderScale::Logarithmic)
                     .step(0.01)
-                    .default_value(self.pet.meta.scale.clamp(pet::MIN_SCALE, 1.2))
+                    .default_value(self.pet.meta.scale.clamp(pet::MIN_SCALE, pet::MAX_SCALE))
             });
             let subscription = cx.subscribe(&slider, |this, _, event, cx| {
                 if let SliderEvent::Change(value) = event {
-                    let scale = value.end();
-                    this.pet.meta.scale = scale;
-                    this.pet.gallery.save_job = Some(cx.spawn(async move |view, cx| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(400))
-                            .await;
-                        let _ = view.update(cx, |this, cx| this.pet_set_scale(scale, cx));
-                    }));
-                    this.pet_layout_overlay(cx);
-                    cx.notify();
+                    this.pet_resize_to(value.end(), cx);
                 }
             });
             self.pet.gallery.scale = Some((slider, subscription));
@@ -216,7 +208,7 @@ impl Desktop {
             if self.pet.gallery.pets.iter().any(|entry| entry.slug == slug && entry.bundled) {
                 let thumb = crate::pet_bundle::thumbnail_png()
                     .and_then(|png| crate::media::render_encoded_image(&png, 160, 172).ok());
-                self.pet.gallery.thumbs.insert(slug, thumb);
+                self.pet.gallery.thumbs.insert(slug, thumb.map(|pixels| super::media_view::MediaTexture::new(pixels, cx)));
                 continue;
             }
             let url = self
@@ -243,7 +235,7 @@ impl Desktop {
         let image = response["dataUri"]
             .as_str()
             .and_then(|uri| render_data_uri(uri, 160, 172));
-        self.pet.gallery.thumbs.insert(slug.to_owned(), image);
+        self.pet.gallery.thumbs.insert(slug.to_owned(), image.map(|pixels| super::media_view::MediaTexture::new(pixels, cx)));
         self.pet_pump_thumbs(cx);
     }
 
@@ -411,7 +403,7 @@ impl Desktop {
         let active = gallery.enabled && gallery.active == entry.slug;
         let busy = gallery.busy.as_deref() == Some(entry.slug.as_str());
         let thumb: AnyElement = match gallery.thumbs.get(&entry.slug) {
-            Some(Some(image)) => img(image.clone()).size(px(84.)).into_any_element(),
+            Some(Some(image)) => img(image.pixels.clone()).size(px(84.)).into_any_element(),
             _ => div()
                 .size(px(84.))
                 .flex()

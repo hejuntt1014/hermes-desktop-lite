@@ -45,6 +45,16 @@ pub(super) struct Sharpened {
     failed: Option<(String, String)>,
 }
 
+impl Sharpened {
+    pub(super) fn forget_sheet(&mut self) {
+        self.cancel();
+        self.sheet = None;
+        self.failed = None;
+    }
+
+    pub(super) fn cancel(&self) { self.progress.cancel(); }
+}
+
 enum Job {
     Sheet { key: String, sheet: Arc<Vec<u8>>, frame: (u32, u32) },
     Move { address: usize, strip: Arc<Vec<u8>> },
@@ -81,7 +91,8 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Option<Arc<Vec<u8>>>, Moves) {
-        if !self.settings.display.pet.hd {
+        if !self.settings.display.pet.hd || !self.settings.display.pet.show {
+            self.pet.hd.cancel();
             return (None, moves);
         }
         let key = format!("{}@{}", self.pet.meta.slug, self.pet.meta.revision);
@@ -118,10 +129,11 @@ impl Desktop {
         let progress = Arc::new(crate::pet_hd::Progress::default());
         self.pet.hd.progress = progress.clone();
         // A fresh redraw (not one read from the cache) is worth a word.
-        let fresh = matches!(&job, Job::Sheet { sheet, .. } if !crate::pet_hd::cache_path(&dir, sheet).exists());
+        let token = progress.clone();
         let task = self.runtime.spawn_blocking(move || match job {
             Job::Sheet { key, sheet, frame } => {
-                let result = crate::pet_hd::sharpen(&dir, &sheet, frame, &progress).map(Arc::new).map_err(|error| format!("{error:#}"));
+                let result = crate::pet_hd::sharpen(&dir, &sheet, frame, &progress)
+                    .map(|(bytes, fresh)| (Arc::new(bytes), fresh)).map_err(|error| format!("{error:#}"));
                 Done::Sheet(key, result)
             }
             Job::Move { address, strip } => {
@@ -131,12 +143,14 @@ impl Desktop {
             }
         });
         if self.settings_open {
+            let current = token.clone();
             cx.spawn(async move |view, cx| {
                 loop {
                     cx.background_executor().timer(PROGRESS_TICK).await;
                     let working = view.update(cx, |this, cx| {
-                        cx.notify();
-                        this.pet.hd.working
+                        let active = this.pet.hd.working && Arc::ptr_eq(&this.pet.hd.progress, &current);
+                        if active { cx.notify(); }
+                        active
                     });
                     if !matches!(working, Ok(true)) {
                         break;
@@ -149,9 +163,14 @@ impl Desktop {
             let done = task.await;
             let _ = view.update_in(cx, |this, window, cx| {
                 let hd = &mut this.pet.hd;
+                if !Arc::ptr_eq(&hd.progress, &token) { return; }
                 hd.working = false;
+                if token.cancelled() {
+                    this.pet_decode(window, cx);
+                    return;
+                }
                 match done {
-                    Ok(Done::Sheet(key, Ok(sheet))) => {
+                    Ok(Done::Sheet(key, Ok((sheet, fresh)))) => {
                         hd.sheet = Some((key, sheet));
                         if fresh {
                             let line = if crate::i18n::is_english() { "I'm sharper now~" } else { "我变清楚啦～" };
@@ -178,6 +197,6 @@ impl Desktop {
 }
 
 enum Done {
-    Sheet(String, Result<Arc<Vec<u8>>, String>),
+    Sheet(String, Result<(Arc<Vec<u8>>, bool), String>),
     Move(usize, Arc<Vec<u8>>, Option<Arc<Vec<u8>>>),
 }

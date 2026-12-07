@@ -9,8 +9,6 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Bumped whenever `assets/pet/GAMES.md` changes, so the brain reinstalls it.
-pub const SKILL_VERSION: u32 = 1;
 pub const SKILL_MD: &str = include_str!("../assets/pet/GAMES.md");
 /// Largest page Lite runs.
 pub const PAGE_MAX: usize = 1024 * 1024;
@@ -444,11 +442,11 @@ pub fn skill_brief(slug: &str, english: bool, install: bool) -> String {
     }
     if english {
         format!(
-            "Games: you can make mini games to play with your owner. The attached pet-games-SKILL.md is the skill \"pet-games\": install it verbatim as your skill (skill_manage, create or update, name pet-games, content exactly as attached). Your games go in $HERMES_HOME/pets/{slug}/games/<id>/. Make one when your owner asks, or when you genuinely have a fun idea (at most one a week on your own)."
+            "Games: you can make mini games to play with your owner. The attached pet-games-SKILL.md is the skill \"pet-games\": inspect it with skill_view. Install the attachment verbatim using skill_manage only if missing or older. Read it back with skill_view and include its full SKILL.md path under pet-games in your <pet> block's skill_paths object. Your games go in $HERMES_HOME/pets/{slug}/games/<id>/. Make one when your owner asks, or when you genuinely have a fun idea (at most one a week on your own)."
         )
     } else {
         format!(
-            "小游戏：你可以自己做小游戏和主人一起玩。附件 pet-games-SKILL.md 是技能「pet-games」：请把它原样安装为你的技能（用 skill_manage 创建或更新，名字 pet-games，内容与附件完全一致）。你的游戏放在 $HERMES_HOME/pets/{slug}/games/<id>/。主人让你做时就做；你自己有好玩的点子也可以做（自己主动的话一周最多一个）。"
+            "小游戏：你可以自己做小游戏和主人一起玩。附件 pet-games-SKILL.md 是技能「pet-games」：先用 skill_view 查版本，仅在缺失或较旧时用 skill_manage 原样安装。再用 skill_view 确认，并将 SKILL.md 实际完整路径填在 <pet> 块的 skill_paths 对象的 pet-games 字段。你的游戏放在 $HERMES_HOME/pets/{slug}/games/<id>/。主人让你做时就做；你自己有好玩的点子也可以做（自己主动的话一周最多一个）。"
         )
     }
 }

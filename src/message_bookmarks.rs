@@ -85,10 +85,12 @@ impl Desktop {
         if let Some(item_ix) = self.visible_item_for(row) {
             self.pending_reading = None;
             self.following = false;
+            self.turn_rail.jumped = self.turns.partition_point(|turn| turn.item <= item_ix).checked_sub(1);
             self.list.scroll_to(ListOffset {
                 item_ix,
                 offset_in_item: px(0.),
             });
+            self.sync_turn_rail();
         }
     }
 }

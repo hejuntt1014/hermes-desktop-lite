@@ -12,7 +12,7 @@ use crate::{
     i18n::text as tr,
     media::{MAX_BYTES, render_encoded_image},
     settings::{BackgroundPreferences, Settings},
-    theme::{Appearance, Fonts, Palette, Preset},
+    theme::{Appearance, Effect, Fonts, Palette, Preset},
 };
 
 const VERSION: u32 = 1;
@@ -37,6 +37,8 @@ pub struct Manifest {
     pub background: Option<Wallpaper>,
     #[serde(default)]
     pub window_transparency: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<Effect>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -57,6 +59,7 @@ impl Manifest {
             author: None,
             background: None,
             window_transparency: 0,
+            effect: preset.effect(),
         }
     }
 
