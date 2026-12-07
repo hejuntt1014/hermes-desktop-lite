@@ -324,7 +324,7 @@ impl<'a> TranscriptImages<'a> {
         entity: &Entity<Desktop>,
         app: &mut App,
     ) -> Option<Div> {
-        self.sized_strip(std::slice::from_ref(image), (128., 84.), true, entity, app)
+        self.sized_strip(std::slice::from_ref(image), (64., 42.), true, entity, app)
     }
 
     fn sized_strip(

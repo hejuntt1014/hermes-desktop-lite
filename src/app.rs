@@ -108,6 +108,9 @@ mod reference_menu;
 use reference_menu::{PathLookup, ReferenceMenu};
 #[path = "cron_tasks.rs"]
 mod cron_tasks;
+#[path = "stage.rs"]
+mod stage;
+pub(crate) use stage::Stage;
 #[path = "view.rs"]
 mod view;
 use session_ops::BranchPlan;
@@ -332,7 +335,6 @@ pub struct Desktop {
     pet_build: Option<pet_controller::ArtKey>,
     chat_transcript: Entity<view::ChatTranscript>,
     pane_pet: Entity<pet_view::PanePet>,
-    winter_layer: Entity<crate::winter::Layer>,
     pet: pet_controller::PetRuntime,
 }
 
@@ -434,7 +436,6 @@ impl Desktop {
         let owner = cx.entity();
         let chat_transcript = cx.new(|cx| view::ChatTranscript::new(&owner, cx));
         let pane_pet = cx.new(|_| pet_view::PanePet(owner.downgrade()));
-        let winter_layer = cx.new(|_| crate::winter::Layer);
         let mut this = Self {
             window_handle: window.window_handle(),
             runtime,
@@ -532,7 +533,6 @@ impl Desktop {
             pet_build: Default::default(),
             chat_transcript,
             pane_pet,
-            winter_layer,
             pet: Default::default(),
         };
         #[cfg(not(windows))]

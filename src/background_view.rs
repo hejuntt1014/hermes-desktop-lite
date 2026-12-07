@@ -415,7 +415,32 @@ impl Desktop {
                     .object_fit(ObjectFit::Cover)
                     .opacity(photo_alpha)
             }))
-            .children(crate::winter::enabled().then(crate::winter::back_layer))
+    }
+
+    /// The 冬夜 backdrop: the photo under a dusk veil that runs from blue-violet
+    /// at the top to rose at the bottom. The image opacity setting decides how
+    /// much of the photo shows through.
+    pub(super) fn winter_backdrop(&self) -> Div {
+        let prefs = self.settings.display.background();
+        let window_opacity = 1. - f32::from(prefs.window_transparency()) / 100.;
+        let image = self.background_view.image.as_ref();
+        let veil = image.map_or(1., |_| 1. - f32::from(prefs.image_opacity()) / 100.);
+        div()
+            .absolute()
+            .inset_0()
+            .overflow_hidden()
+            .bg(rgb(CANVAS).alpha(window_opacity))
+            .children(image.map(|image| {
+                img(image.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .opacity(window_opacity)
+            }))
+            .child(div().absolute().inset_0().bg(gpui::linear_gradient(
+                180.,
+                gpui::linear_color_stop(gpui::rgb(0x424a7c).alpha(veil * window_opacity), 0.),
+                gpui::linear_color_stop(gpui::rgb(0x8c6696).alpha(veil * 0.86 * window_opacity), 1.),
+            )))
     }
 
     pub(super) fn appearance_preferences(&self, cx: &mut Context<Self>) -> Div {

@@ -1,20 +1,25 @@
 //! The 冬夜 theme's live layer: snow falling behind and in front of the
 //! window, settling on the composer, the status bar and the user's messages,
-//! icicles under the tab strip, and frost the pointer can wipe off. The agent
+//! icicles under the tab strip that the pointer melts and snaps off, and frost
+//! it can wipe off. The agent
 //! drives the weather: a running turn raises the wind, tool calls grow the
 //! icicles, a finished turn sends an aurora across, a failed one cracks the
 //! glass.
 //!
 //! - `frost`: the frost texture and its coverage mask.
 //! - `paint`: drawing the scene with GPUI's paint primitives.
+//! - `ornament`: the hand-traced frames of the ice panels.
 //!
-//! Elements mark where snow can settle with [`anchor`]. Every frame the back
-//! layer (inside the workspace background) advances the clock, the anchors
-//! record their bounds while the window prepaints, and the front [`Layer`]
-//! steps the simulation and paints it. GPUI runs on one thread, so the scene
-//! is a thread-local.
+//! Elements mark where snow can settle with [`anchor`]. The window's stage
+//! paints the back layer under the desktop and the front [`Layer`] over it,
+//! with the desktop cached in between: animating repaints only the two
+//! layers, and the anchors keep the bounds they recorded the last time the
+//! desktop laid out. Every frame the back layer advances the clock and the
+//! front layer steps the simulation and paints it. GPUI runs on one thread,
+//! so the scene is a thread-local.
 
 mod frost;
+mod ornament;
 mod paint;
 
 use std::{
@@ -31,6 +36,7 @@ use gpui::{
 };
 
 use frost::Frost;
+use ornament::Ornaments;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Surface {
@@ -38,6 +44,8 @@ pub enum Surface {
     TranscriptArea,
     /// Icicles hang from its lower edge.
     TabBar,
+    /// The session list, framed and printed with a few paws.
+    Sidebar,
     Composer,
     StatusBar,
     /// A user message, by transcript row.
@@ -51,7 +59,7 @@ impl Surface {
             Self::Composer => 11.,
             Self::StatusBar => 15.,
             Self::Message(_) => 9.,
-            Self::TranscriptArea | Self::TabBar => 0.,
+            Self::TranscriptArea | Self::TabBar | Self::Sidebar => 0.,
         }
     }
 }
@@ -81,15 +89,22 @@ impl Rng {
 struct Anchor {
     bounds: Bounds<Pixels>,
     frame: u64,
+    layout: u64,
     generation: u64,
 }
 
 #[derive(Default)]
 struct Scene {
     enabled: bool,
+    /// A dialog covers the interface: the front layer keeps time but draws
+    /// nothing, since it would land on top of the dialog.
+    covered: bool,
     frame: u64,
-    /// Bumped whenever the transcript view lays out again. A cached transcript
-    /// skips its anchors, and their last bounds stay valid until it re-renders.
+    /// Bumped whenever the desktop view renders again. While the window only
+    /// animates, the desktop is reused from its cache and skips its anchors;
+    /// their last bounds stay valid until it renders again.
+    layout: u64,
+    /// The same for the transcript, which is cached on its own.
     generation: u64,
     anchors: HashMap<Surface, Anchor>,
     sim: Option<Sim>,
@@ -113,6 +128,8 @@ pub fn set_enabled(on: bool) {
         scene.enabled = on;
         if !on {
             if let Some(sim) = scene.sim.take() {
+                scene.retired.extend(sim.crystals);
+                scene.retired.extend(sim.ornaments.into_images());
                 scene.retired.extend(sim.frost.into_images());
             }
             scene.anchors.clear();
@@ -122,6 +139,15 @@ pub fn set_enabled(on: bool) {
 
 pub fn enabled() -> bool {
     with(|scene| scene.enabled)
+}
+
+/// Called as the desktop renders: anchors placed from now on supersede the
+/// previous ones.
+pub fn desktop_rendered(covered: bool) {
+    with(|scene| {
+        scene.layout += 1;
+        scene.covered = covered;
+    });
 }
 
 pub fn set_thinking(on: bool) {
@@ -166,6 +192,7 @@ pub fn anchor(surface: Surface) -> impl IntoElement {
                 let anchor = Anchor {
                     bounds,
                     frame: scene.frame,
+                    layout: scene.layout,
                     generation: scene.generation,
                 };
                 scene.anchors.insert(surface, anchor);
@@ -177,6 +204,41 @@ pub fn anchor(surface: Surface) -> impl IntoElement {
     .top_0()
     .left_0()
     .size_full()
+}
+
+/// Corner radii of the panels the theme shapes like floating ice, in the
+/// order top-left, top-right, bottom-right, bottom-left. The hand-traced
+/// outlines follow the same corners.
+pub const PANEL_CORNERS: [f32; 4] = [22.; 4];
+pub const BUBBLE_CORNERS: [f32; 4] = [18., 18., 6., 18.];
+
+/// A slab of ice floating over the dusk: white gauze, a bright bevel along
+/// the top, shade pooled at the bottom and a soft shadow below.
+pub fn ice<E: Styled>(element: E, corners: [f32; 4], strong: bool) -> E {
+    let (top, bottom) = if strong { (0.27, 0.18) } else { (0.20, 0.11) };
+    let shadow = |color: gpui::Hsla, y: f32, blur: f32, inset: bool| gpui::BoxShadow {
+        color,
+        offset: gpui::point(gpui::px(0.), gpui::px(y)),
+        blur_radius: gpui::px(blur),
+        spread_radius: gpui::px(0.),
+        inset,
+    };
+    element
+        .rounded_tl(gpui::px(corners[0]))
+        .rounded_tr(gpui::px(corners[1]))
+        .rounded_br(gpui::px(corners[2]))
+        .rounded_bl(gpui::px(corners[3]))
+        .bg(gpui::linear_gradient(
+            170.,
+            gpui::linear_color_stop(gpui::hsla(0., 0., 1., top), 0.),
+            gpui::linear_color_stop(gpui::hsla(0.71, 0.8, 0.92, bottom), 1.),
+        ))
+        .shadow(vec![
+            shadow(gpui::hsla(0.70, 0.55, 0.17, 0.32), 16., 34., false),
+            shadow(gpui::hsla(0.70, 0.55, 0.17, 0.16), 3., 8., false),
+            shadow(gpui::hsla(0., 0., 1., 0.5), 1.5, 0., true),
+            shadow(gpui::hsla(0.70, 0.45, 0.28, 0.2), -14., 22., true),
+        ])
 }
 
 /// Placed first in the transcript view: marks that it laid out again.
@@ -238,6 +300,11 @@ impl Render for Layer {
 }
 
 fn keep_animating(layer: WeakEntity<Layer>, window: &mut Window, cx: &mut App) {
+    // Nothing drawn now would be seen (minimized, fully covered, display
+    // asleep): stop, and let the stage wake the layer when the window shows.
+    if !window.is_visible() {
+        return;
+    }
     if window.is_window_active() {
         window.request_animation_frame();
         return;
@@ -270,28 +337,42 @@ impl Scene {
     fn paint_front(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
         self.tick(window);
         let frame = self.frame;
+        let layout = self.layout;
         let generation = self.generation;
         let current = |surface: &Surface, anchor: &Anchor| match surface {
             Surface::Message(_) => anchor.generation == generation,
-            _ => anchor.frame == frame,
+            _ => anchor.layout == layout,
         };
         let mut area = None;
         let mut grounds = Vec::new();
+        let mut framed = Vec::new();
         let mut tab_bottom = None;
         for (surface, anchor) in &self.anchors {
             if !current(surface, anchor) {
                 continue;
             }
             let b = anchor.bounds;
+            if matches!(surface, Surface::Sidebar | Surface::Composer | Surface::Message(_)) {
+                framed.push((*surface, b));
+            }
             match surface {
                 Surface::TranscriptArea => area = Some(b),
                 Surface::TabBar => tab_bottom = Some(f32::from(b.bottom())),
-                _ => grounds.push(Ground {
-                    surface: *surface,
-                    left: f32::from(b.left()),
-                    top: f32::from(b.top()),
-                    width: f32::from(b.size.width),
-                }),
+                Surface::Sidebar => {}
+                _ => {
+                    // Snow lies on the flat of a rounded top, not over its corners.
+                    let corner = match surface {
+                        Surface::Composer => PANEL_CORNERS[0],
+                        Surface::Message(_) => BUBBLE_CORNERS[0],
+                        _ => 0.,
+                    } * 0.55;
+                    grounds.push(Ground {
+                        surface: *surface,
+                        left: f32::from(b.left()) + corner,
+                        top: f32::from(b.top()),
+                        width: (f32::from(b.size.width) - corner * 2.).max(4.),
+                    });
+                }
             }
         }
         let composer_top = grounds
@@ -312,8 +393,11 @@ impl Scene {
         sim.area = area;
         sim.tab_bottom = tab_bottom;
         sim.step(&grounds);
-        paint::front(sim, &grounds, bounds, window);
-        for image in sim.frost.take_stale() {
+        if !self.covered {
+            sim.ornaments.paint(&framed, area, frame, window);
+            paint::front(sim, &grounds, bounds, window);
+        }
+        for image in sim.frost.take_stale().into_iter().chain(sim.ornaments.sweep(frame)) {
             let _ = window.drop_image(image);
         }
         self.frame += 1;
@@ -412,7 +496,30 @@ struct Icicle {
     bend: f32,
     drip: f32,
     growing: bool,
+    /// Seconds of warmth from the pointer: the ice thins, runs, then snaps.
+    heat: f32,
 }
+
+impl Icicle {
+    fn new(x: f32, length: f32, reach: f32, width: f32, bend: f32, drip: f32, growing: bool) -> Self {
+        Self { x, length, reach, width, bend, drip, growing, heat: 0. }
+    }
+}
+
+/// The lower part of an icicle that snapped off, falling until it shatters.
+struct Shard {
+    x: f32,
+    top: f32,
+    length: f32,
+    width: f32,
+    bend: f32,
+    vx: f32,
+    vy: f32,
+}
+
+// Icicles never hang lower than this, nor stand closer than about this apart.
+const ICICLE_LONGEST: f32 = 60.;
+const ICICLE_SPACING: f32 = 18.;
 
 /// A water drop on the glass, left where the pointer wiped the frost.
 struct Bead {
@@ -442,6 +549,7 @@ struct Sim {
     glints: Vec<Glint>,
     icicles: Vec<Icicle>,
     icicle_width: f32,
+    shards: Vec<Shard>,
     beads: Vec<Bead>,
     packs: HashMap<Surface, Pack>,
     newest_message: Option<usize>,
@@ -451,6 +559,8 @@ struct Sim {
     wave: Option<f32>,
     crack: Option<Crack>,
     frost: Frost,
+    crystals: Vec<Arc<RenderImage>>,
+    ornaments: Ornaments,
     pointer: Option<(f32, f32)>,
     last_pointer: Option<(f32, f32)>,
     last_move: Instant,
@@ -477,6 +587,7 @@ impl Sim {
             glints: Vec::new(),
             icicles: Vec::new(),
             icicle_width: 0.,
+            shards: Vec::new(),
             beads: Vec::new(),
             packs: HashMap::new(),
             newest_message: None,
@@ -486,6 +597,8 @@ impl Sim {
             wave: None,
             crack: None,
             frost: Frost::new(seed.rotate_left(17)),
+            crystals: paint::crystal_sprites(),
+            ornaments: Ornaments::default(),
             pointer: None,
             last_pointer: None,
             last_move: Instant::now(),
@@ -616,6 +729,7 @@ impl Sim {
         self.step_flakes(grounds, k);
         self.step_bits(grounds, k);
         self.step_icicles(k);
+        self.step_shards(grounds, k);
         self.step_glints(grounds, k);
         self.step_glass(k);
     }
@@ -817,32 +931,91 @@ impl Sim {
             let mut x = 14.;
             while x < width - 14. {
                 let reach = 5. + self.rng.next().powf(2.2) * 34.;
-                self.icicles.push(Icicle {
-                    x,
-                    length: reach * (0.5 + self.rng.next() * 0.4),
-                    reach,
-                    width: 2. + self.rng.next() * 3.6,
-                    bend: self.rng.spread(2.),
-                    drip: self.rng.next(),
-                    growing: false,
-                });
+                let length = reach * (0.5 + self.rng.next() * 0.4);
+                let icicle_width = 2. + self.rng.next() * 3.6;
+                let bend = self.rng.spread(2.);
+                let drip = self.rng.next();
+                self.icicles.push(Icicle::new(x, length, reach, icicle_width, bend, drip, false));
                 x += 10. + self.rng.next() * 42.;
             }
         }
         let boost = 1. + self.aurora;
+        let pointer = self.pointer;
+        let dt = self.dt;
         for icicle in &mut self.icicles {
             let rate = if icicle.growing { 0.035 } else { 0.0007 };
             icicle.length += (icicle.reach - icicle.length) * (rate * k).min(1.);
             if icicle.growing && icicle.reach - icicle.length < 0.6 {
                 icicle.growing = false;
             }
-            if icicle.length > 8. {
-                icicle.drip += self.rng.next() * 0.0035 * k * boost;
+            // Ice the agent grew thaws back over a few minutes.
+            if !icicle.growing && icicle.reach > 30. {
+                icicle.reach -= 0.003 * k;
+            }
+            let near = pointer.is_some_and(|(x, y)| {
+                (x - icicle.x - icicle.bend * 0.5).abs() < icicle.width + 12.
+                    && y > bottom - 18.
+                    && y < bottom + icicle.length + 14.
+            });
+            icicle.heat = if near { icicle.heat + dt } else { (icicle.heat - dt * 0.5).max(0.) };
+            let warmth = icicle.heat.min(1.);
+            if warmth > 0. && icicle.length > 2. {
+                icicle.length = (icicle.length - 0.05 * k * warmth).max(2.);
+                icicle.reach = icicle.reach.min(icicle.length);
+                icicle.growing = false;
+            }
+            if icicle.heat > 0.45 && icicle.length > 10. {
+                let keep = icicle.length * (0.2 + self.rng.next() * 0.25);
+                let fraction = keep / icicle.length;
+                self.shards.push(Shard {
+                    x: icicle.x + icicle.bend * fraction,
+                    top: bottom + keep,
+                    length: icicle.length - keep,
+                    width: icicle.width * (1. - fraction * 0.6),
+                    bend: icicle.bend * (1. - fraction),
+                    vx: self.rng.spread(0.5),
+                    vy: 0.3,
+                });
+                icicle.length = keep;
+                icicle.reach = keep;
+                icicle.heat = 0.;
+            }
+            if icicle.length > 8. || warmth > 0. {
+                icicle.drip += self.rng.next() * (0.0035 * boost + 0.09 * warmth) * k;
                 if icicle.drip > 1. {
                     icicle.drip = 0.;
                     let tip = bottom + icicle.length + 2.;
                     self.bits.push(Bit::new(BitKind::Drop, icicle.x + icicle.bend, tip, 0., 0.5, 1.4));
                 }
+            }
+        }
+    }
+
+    /// Snapped ice falls and shatters on the first snow it meets.
+    fn step_shards(&mut self, grounds: &[Ground], k: f32) {
+        let height = self.size.1;
+        let mut shattered = Vec::new();
+        self.shards.retain_mut(|shard| {
+            let tip_before = shard.top + shard.length;
+            shard.vy += 0.24 * k;
+            shard.x += shard.vx * k;
+            shard.top += shard.vy * k;
+            let tip = shard.top + shard.length;
+            if let Some(ground) = land(grounds, &self.packs, shard.x + shard.bend, tip_before, tip, None) {
+                shattered.push((shard.x + shard.bend, ground.top - 1., shard.length));
+                return false;
+            }
+            shard.top < height + 10.
+        });
+        for (x, y, length) in shattered {
+            for _ in 0..(6. + length * 0.35) as usize {
+                let vx = self.rng.spread(3.4);
+                let vy = -1.2 - self.rng.next() * 2.4;
+                self.bits.push(Bit::new(BitKind::Splash, x, y, vx, vy, 1.3));
+            }
+            for _ in 0..3 {
+                let (vx, vy) = (self.rng.spread(1.6), -0.4 - self.rng.next());
+                self.bits.push(Bit::new(BitKind::Spark, x, y - 2., vx, vy, 1.));
             }
         }
     }
@@ -925,15 +1098,19 @@ impl Sim {
             }
             let index = (self.rng.next() * self.icicles.len() as f32) as usize;
             let icicle = &mut self.icicles[index];
-            icicle.reach = (icicle.reach + 10. + self.rng.next() * 14.).min(78.);
+            icicle.reach = (icicle.reach + 10. + self.rng.next() * 14.).min(ICICLE_LONGEST);
             icicle.growing = true;
         }
+        let room = (self.size.0 / ICICLE_SPACING) as usize;
         for _ in 0..2 {
+            if self.icicles.len() >= room {
+                break;
+            }
             let x = 14. + self.rng.next() * (self.size.0 - 28.);
             let reach = 12. + self.rng.next() * 24.;
             let width = 2. + self.rng.next() * 3.;
             let bend = self.rng.spread(2.);
-            self.icicles.push(Icicle { x, length: 0., reach, width, bend, drip: 0., growing: true });
+            self.icicles.push(Icicle::new(x, 0., reach, width, bend, 0., true));
         }
         let mut sparks = Vec::new();
         for icicle in self.icicles.iter().filter(|icicle| icicle.growing) {
@@ -1082,7 +1259,7 @@ fn relax(pack: &mut Pack, ground: &Ground, rng: &mut Rng, bits: &mut Vec<Bit>) {
     }
     for (column, height) in heights.iter_mut().enumerate() {
         let from_end = column.min(count - 1 - column) as f32 * COLUMN;
-        let hold = pack.depth.min(1. + from_end * 0.55);
+        let hold = pack.depth.min(1. + from_end * 0.3);
         if *height > hold {
             pack.spill[usize::from(column >= count / 2)] += *height - hold;
             *height = hold;

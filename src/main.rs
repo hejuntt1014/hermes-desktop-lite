@@ -380,7 +380,8 @@ fn main() -> Result<()> {
                 },
                 |window, cx| {
                     let view = cx.new(|cx| app::Desktop::new(handle, settings, window, cx));
-                    cx.new(|cx| Root::new(view, window, cx).bg(gpui::transparent_black()))
+                    let stage = cx.new(|cx| app::Stage::new(view, window, cx));
+                    cx.new(|cx| Root::new(stage, window, cx).bg(gpui::transparent_black()))
                 },
             );
             match result {

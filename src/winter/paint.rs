@@ -1,13 +1,17 @@
 //! Draws the winter scene with GPUI's primitives: quads for discs and aurora
 //! columns, blurred drop shadows for soft flakes and glows, paths for snow
-//! caps, icicles, crystals and cracks, and one sprite for the frost.
+//! caps, icicles and cracks, and sprites for crystals and the frost.
 
-use std::f32::consts::{PI, TAU};
+use std::{
+    f32::consts::{PI, TAU},
+    sync::Arc,
+};
 
 use gpui::{
-    BoxShadow, Corners, Hsla, PathBuilder, Pixels, Window, fill, hsla, linear_color_stop,
-    linear_gradient, point, px, size,
+    BoxShadow, Corners, Hsla, PathBuilder, Pixels, RenderImage, Window, fill, hsla,
+    linear_color_stop, linear_gradient, point, px, size,
 };
+use image::{Frame, RgbaImage};
 
 use super::{BitKind, COLUMN, Ground, Kind, Sim};
 
@@ -81,11 +85,11 @@ fn aurora(sim: &Sim, window: &mut Window) {
                 let green = hsla(0.44, 0.8, 0.62, alpha * 0.7);
                 let bright = hsla(0.39, 0.95, 0.78, alpha);
                 window.paint_quad(fill(
-                    Bounds::new(point(px(x), px(top)), size(px(4.5), px(upper))),
+                    Bounds::new(point(px(x), px(top)), size(px(8.), px(upper))),
                     linear_gradient(180., linear_color_stop(violet, 0.), linear_color_stop(green, 1.)),
                 ));
                 window.paint_quad(fill(
-                    Bounds::new(point(px(x), px(top + upper)), size(px(4.5), px(length - upper))),
+                    Bounds::new(point(px(x), px(top + upper)), size(px(8.), px(length - upper))),
                     linear_gradient(
                         180.,
                         linear_color_stop(bright, 0.),
@@ -93,7 +97,7 @@ fn aurora(sim: &Sim, window: &mut Window) {
                     ),
                 ));
             }
-            x += 4.;
+            x += 8.;
         }
     }
 }
@@ -105,10 +109,12 @@ pub(super) fn front(sim: &mut Sim, grounds: &[Ground], bounds: Bounds, window: &
     }
     for glint in &sim.glints {
         let shine = (glint.life * PI).sin();
-        let reach = 3.2 * shine;
-        let color = hsla(0., 0., 1., shine);
-        bar(window, glint.x - reach, glint.y - 0.4, reach * 2., 0.8, color);
-        bar(window, glint.x - 0.4, glint.y - reach, 0.8, reach * 2., color);
+        // A soft twinkle: a halo with a faint short cross through it.
+        let reach = 2.4 * shine;
+        glow(window, glint.x, glint.y, 0.9 * shine, 2.2, hsla(0.6, 0.8, 0.97, 0.7 * shine));
+        let color = hsla(0., 0., 1., 0.55 * shine);
+        bar(window, glint.x - reach, glint.y - 0.3, reach * 2., 0.6, color);
+        bar(window, glint.x - 0.3, glint.y - reach, 0.6, reach * 2., color);
     }
     for flake in &sim.flakes {
         match flake.kind {
@@ -116,7 +122,7 @@ pub(super) fn front(sim: &mut Sim, grounds: &[Ground], bounds: Bounds, window: &
                 glow(window, flake.x, flake.y, flake.r * 0.6, flake.r * 0.9, snow(flake.alpha * 0.7));
                 disc(window, flake.x, flake.y, flake.r * 0.5, snow(flake.alpha));
             }
-            Kind::Crystal => crystal(window, flake.x, flake.y, flake.r * 2., flake.angle, flake.alpha),
+            Kind::Crystal => crystal(sim, window, flake.x, flake.y, flake.r * 2., flake.angle, flake.alpha),
             Kind::Bokeh => {}
         }
     }
@@ -157,39 +163,49 @@ fn icicles(sim: &Sim, window: &mut Window) {
         window.paint_path(path, snow(0.55));
     }
     for icicle in &sim.icicles {
-        let (x, length, w) = (icicle.x, icicle.length, icicle.width);
-        if length < 1. {
+        if icicle.length < 1. {
             continue;
         }
-        let tip = (x + icicle.bend, bottom + length);
-        let mut body = PathBuilder::fill();
-        body.move_to(point(px(x - w), px(bottom)));
-        body.curve_to(point(px(tip.0), px(tip.1)), point(px(x - w * 0.3), px(bottom + length * 0.55)));
-        body.curve_to(point(px(x + w), px(bottom)), point(px(x + w * 0.35), px(bottom + length * 0.55)));
-        body.close();
-        if let Ok(path) = body.build() {
-            window.paint_path(
-                path,
-                linear_gradient(
-                    180.,
-                    linear_color_stop(hsla(0.58, 0.8, 0.96, 0.92), 0.),
-                    linear_color_stop(hsla(0.6, 0.75, 0.84, 0.5), 1.),
-                ),
-            );
-        }
-        let mut shine = PathBuilder::stroke(px(0.7));
-        shine.move_to(point(px(x - w * 0.45), px(bottom + 2.)));
-        shine.curve_to(
-            point(px(tip.0 - 0.3), px(bottom + length * 0.8)),
-            point(px(x - w * 0.2), px(bottom + length * 0.4)),
-        );
-        if let Ok(path) = shine.build() {
-            window.paint_path(path, hsla(0., 0., 1., 0.75));
-        }
-        if length > 8. && icicle.drip > 0.18 {
+        // Warm ice turns glassy: clearer and wetter.
+        let wet = icicle.heat.min(1.);
+        let tip = ice(window, icicle.x, bottom, icicle.length, icicle.width, icicle.bend, wet);
+        if (icicle.length > 8. || wet > 0.) && icicle.drip > 0.18 {
             disc(window, tip.0, tip.1 + icicle.drip, icicle.drip * 1.7, hsla(0.58, 0.8, 0.92, 0.75));
         }
     }
+    for shard in &sim.shards {
+        ice(window, shard.x, shard.top, shard.length, shard.width, shard.bend, 0.5);
+    }
+}
+
+/// One tapered spike of ice hanging from `(x, top)`; returns its tip.
+fn ice(window: &mut Window, x: f32, top: f32, length: f32, w: f32, bend: f32, wet: f32) -> (f32, f32) {
+    let tip = (x + bend, top + length);
+    let mut body = PathBuilder::fill();
+    body.move_to(point(px(x - w), px(top)));
+    body.curve_to(point(px(tip.0), px(tip.1)), point(px(x - w * 0.3), px(top + length * 0.55)));
+    body.curve_to(point(px(x + w), px(top)), point(px(x + w * 0.35), px(top + length * 0.55)));
+    body.close();
+    if let Ok(path) = body.build() {
+        window.paint_path(
+            path,
+            linear_gradient(
+                180.,
+                linear_color_stop(hsla(0.58, 0.8, 0.96, 0.92 - wet * 0.3), 0.),
+                linear_color_stop(hsla(0.6, 0.75, 0.84, 0.5 - wet * 0.2), 1.),
+            ),
+        );
+    }
+    let mut shine = PathBuilder::stroke(px(0.7));
+    shine.move_to(point(px(x - w * 0.45), px(top + 2.)));
+    shine.curve_to(
+        point(px(tip.0 - 0.3), px(top + length * 0.8)),
+        point(px(x - w * 0.2), px(top + length * 0.4)),
+    );
+    if let Ok(path) = shine.build() {
+        window.paint_path(path, hsla(0., 0., 1., 0.75 + wet * 0.2));
+    }
+    tip
 }
 
 /// The snow lying on one surface: a soft shadow line, the body shaded from
@@ -248,27 +264,89 @@ fn cap(sim: &Sim, ground: &Ground, window: &mut Window) {
     }
 }
 
-/// A six-armed dendrite.
-fn crystal(window: &mut Window, x: f32, y: f32, radius: f32, angle: f32, alpha: f32) {
-    glow(window, x, y, radius * 0.45, radius * 0.6, snow(alpha * 0.3));
-    let mut arms = PathBuilder::stroke(px(1.));
+// Crystal sprites: a dendrite and its halo, drawn once per turn step and
+// opacity level, since GPUI tints no image and tessellating a path per crystal
+// per frame is costly.
+const SPRITE: usize = 64;
+// How far the sprite reaches, in crystal radii (room for the halo).
+const SPRITE_REACH: f32 = 1.5;
+const TURNS: usize = 12;
+const LEVELS: [f32; 4] = [0.78, 0.86, 0.94, 1.];
+
+/// Every crystal sprite, indexed by turn step then opacity level.
+pub(super) fn crystal_sprites() -> Vec<Arc<RenderImage>> {
+    let mut sprites = Vec::with_capacity(TURNS * LEVELS.len());
+    for turn in 0..TURNS {
+        let coverage = dendrite(turn as f32 / TURNS as f32 * TAU / 6.);
+        for level in LEVELS {
+            // Snow white, hsla(0.6, 0.6, 0.97), in the texture's BGRA order.
+            let mut pixels = Vec::with_capacity(SPRITE * SPRITE * 4);
+            for (arm, halo) in &coverage {
+                let alpha = 1. - (1. - halo * level * 0.3) * (1. - arm * level);
+                pixels.extend_from_slice(&[252, 246, 243, (alpha * 255.) as u8]);
+            }
+            let image = RgbaImage::from_raw(SPRITE as u32, SPRITE as u32, pixels)
+                .expect("the buffer matches the sprite size");
+            sprites.push(Arc::new(RenderImage::new([Frame::new(image)])));
+        }
+    }
+    sprites
+}
+
+/// Per pixel, how much of a six-armed dendrite turned by `angle` covers it,
+/// and its halo.
+fn dendrite(angle: f32) -> Vec<(f32, f32)> {
+    let center = SPRITE as f32 / 2.;
+    let radius = center / SPRITE_REACH;
+    let mut segments = Vec::new();
     for arm in 0..6 {
         let a = angle + arm as f32 * TAU / 6.;
         let (dx, dy) = (a.cos(), a.sin());
-        arms.move_to(point(px(x), px(y)));
-        arms.line_to(point(px(x + dx * radius), px(y + dy * radius)));
+        segments.push(((center, center), (center + dx * radius, center + dy * radius)));
         for (along, twig) in [(0.45, 0.35), (0.7, 0.25)] {
-            let (bx, by) = (x + dx * radius * along, y + dy * radius * along);
+            let (bx, by) = (center + dx * radius * along, center + dy * radius * along);
             for side in [-1., 1.] {
                 let b = a + side * PI / 3.;
-                arms.move_to(point(px(bx), px(by)));
-                arms.line_to(point(px(bx + b.cos() * radius * twig), px(by + b.sin() * radius * twig)));
+                segments.push(((bx, by), (bx + b.cos() * radius * twig, by + b.sin() * radius * twig)));
             }
         }
     }
-    if let Ok(path) = arms.build() {
-        window.paint_path(path, snow(alpha));
+    let half_width = 1.1;
+    let mut coverage = Vec::with_capacity(SPRITE * SPRITE);
+    for row in 0..SPRITE {
+        for column in 0..SPRITE {
+            let p = (column as f32 + 0.5, row as f32 + 0.5);
+            let distance = segments
+                .iter()
+                .map(|(a, b)| segment_distance(p, *a, *b))
+                .fold(f32::MAX, f32::min);
+            let arm = (half_width + 0.5 - distance).clamp(0., 1.);
+            let from_center = (p.0 - center).hypot(p.1 - center) / (radius * 0.55);
+            coverage.push((arm, (-from_center * from_center).exp()));
+        }
     }
+    coverage
+}
+
+fn segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (abx, aby) = (b.0 - a.0, b.1 - a.1);
+    let t = (((p.0 - a.0) * abx + (p.1 - a.1) * aby) / (abx * abx + aby * aby)).clamp(0., 1.);
+    (p.0 - a.0 - abx * t).hypot(p.1 - a.1 - aby * t)
+}
+
+/// A six-armed dendrite, from the sprite nearest its turn and opacity.
+fn crystal(sim: &Sim, window: &mut Window, x: f32, y: f32, radius: f32, angle: f32, alpha: f32) {
+    let turn = ((angle.rem_euclid(TAU / 6.) / (TAU / 6.)) * TURNS as f32).round() as usize % TURNS;
+    let level = LEVELS
+        .iter()
+        .enumerate()
+        .min_by(|a, b| (a.1 - alpha).abs().total_cmp(&(b.1 - alpha).abs()))
+        .map_or(0, |(index, _)| index);
+    let Some(sprite) = sim.crystals.get(turn * LEVELS.len() + level) else {
+        return;
+    };
+    let bounds = square(x, y, radius * SPRITE_REACH);
+    let _ = window.paint_image(bounds, bounds, Corners::default(), sprite.clone(), 0, false);
 }
 
 fn bits(sim: &Sim, window: &mut Window) {

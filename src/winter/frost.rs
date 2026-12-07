@@ -21,9 +21,9 @@ const PATTERN_HEIGHT: usize = 800;
 const CELL: usize = 4;
 const MASK_WIDTH: usize = PATTERN_WIDTH / CELL;
 const MASK_HEIGHT: usize = PATTERN_HEIGHT / CELL;
-const GROWTH_STEP: f32 = 0.1;
-const FAST_UPLOAD: Duration = Duration::from_millis(50);
-const SLOW_UPLOAD: Duration = Duration::from_millis(250);
+const GROWTH_STEP: f32 = 0.4;
+const FAST_UPLOAD: Duration = Duration::from_millis(80);
+const SLOW_UPLOAD: Duration = Duration::from_millis(1000);
 // Frost tint: a cold white, in the texture's BGRA order.
 const TINT: [u8; 3] = [255, 246, 236];
 
@@ -75,18 +75,25 @@ impl Frost {
         }
         let step = std::mem::take(&mut self.growth_clock);
         let (width, height) = size;
-        let depth = 95. + idle.min(40.) * 14.;
+        // Frost stays a frame around the content: a rim along the edges that
+        // swells into the corners, never a sheet over the text.
+        let depth = 46. + idle.min(30.) * 1.6;
         let gain = if idle > 4. { 0.55 } else { 0.26 } * step;
         let evaporation = 0.12 * step;
+        let mut changed = 0f32;
         for row in 0..MASK_HEIGHT {
             for column in 0..MASK_WIDTH {
                 let distance = edge_distance(column, row, width, height);
-                let reach = (1. - distance / depth).clamp(0., 1.).powf(1.6);
+                let corner = (1. - corner_distance(column, row, width, height) / 260.).clamp(0., 1.);
+                let reach = (1. - distance / (depth * (1. + 1.6 * corner * corner))).clamp(0., 1.).powf(1.6);
                 let value = &mut self.mask[row * MASK_WIDTH + column];
-                *value = (*value + gain * reach * (1. - *value) - evaporation * *value).clamp(0., 1.);
+                let next = (*value + gain * reach * (1. - *value) - evaporation * *value).clamp(0., 1.);
+                changed = changed.max((next - *value).abs());
+                *value = next;
             }
         }
-        self.dirty = true;
+        // Settled frost needs no new texture.
+        self.dirty |= changed > 0.004;
     }
 
     /// The warm pointer clears a soft round patch.
@@ -132,6 +139,7 @@ impl Frost {
         let right = (((center.0 + radius) * scale_x).ceil() as usize).min(MASK_WIDTH);
         let top = ((center.1 - radius) * scale_y).floor().max(0.) as usize;
         let bottom = (((center.1 + radius) * scale_y).ceil() as usize).min(MASK_HEIGHT);
+        let mut changed = 0f32;
         for row in top..bottom {
             for column in left..right {
                 let x = (column as f32 + 0.5) / scale_x - center.0;
@@ -139,12 +147,17 @@ impl Frost {
                 let closeness = 1. - (x * x + y * y).sqrt() / radius;
                 if closeness > 0. {
                     let value = &mut self.mask[row * MASK_WIDTH + column];
-                    *value = change(*value, closeness).clamp(0., 1.);
+                    let next = change(*value, closeness).clamp(0., 1.);
+                    changed = changed.max((next - *value).abs());
+                    *value = next;
                 }
             }
         }
-        self.dirty = true;
-        self.urgent = true;
+        // A pointer resting on cleared glass changes nothing worth a new texture.
+        if changed > 0.01 {
+            self.dirty = true;
+            self.urgent = true;
+        }
     }
 
     /// The current frost texture, recomposited when the mask has changed and
@@ -187,6 +200,12 @@ fn edge_distance(column: usize, row: usize, width: f32, height: f32) -> f32 {
     let x = (column as f32 + 0.5) / MASK_WIDTH as f32 * width;
     let y = (row as f32 + 0.5) / MASK_HEIGHT as f32 * height;
     x.min(y).min(width - x).min(height - y)
+}
+
+fn corner_distance(column: usize, row: usize, width: f32, height: f32) -> f32 {
+    let x = (column as f32 + 0.5) / MASK_WIDTH as f32 * width;
+    let y = (row as f32 + 0.5) / MASK_HEIGHT as f32 * height;
+    x.min(width - x).hypot(y.min(height - y))
 }
 
 fn composite(pattern: &[u8], mask: &[f32]) -> RenderImage {
@@ -238,7 +257,7 @@ fn grow_pattern(seed: u64) -> Vec<u8> {
     for _ in 0..count {
         let along = rng.next() * perimeter;
         let deep = rng.next().powf(2.3);
-        let inset = deep * width.min(height) * 0.6;
+        let inset = deep * 70.;
         let (x, y, inward) = if along < width {
             (along, inset, std::f32::consts::FRAC_PI_2)
         } else if along < 2. * width {

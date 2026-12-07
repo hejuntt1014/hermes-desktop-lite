@@ -510,7 +510,6 @@ impl Render for ChatTranscript {
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let winter = self.winter_on();
-        crate::winter::set_enabled(winter);
         crate::winter::set_thinking(
             self.selected
                 .as_ref()
@@ -537,7 +536,7 @@ impl Render for Desktop {
         let composer = showing_chat.then(|| self.composer_panel(window, cx));
         let pet_layer = showing_chat.then(|| self.pane_pet.clone());
         let snow_on = |surface| winter.then(|| crate::winter::anchor(surface));
-        div()
+        let page = div()
             .id("desktop")
             .relative()
             .track_focus(&self.workspace_focus)
@@ -709,8 +708,10 @@ impl Render for Desktop {
             .flex_col()
             .text_size(px(UI_TEXT_SIZE))
             .text_color(ink(INK))
+            // With winter motion on, the stage paints the background under
+            // its back layer.
             .children(
-                self.has_workspace_background()
+                (self.has_workspace_background() && !winter)
                     .then(|| self.workspace_background()),
             )
             .child(
@@ -778,25 +779,31 @@ impl Render for Desktop {
                 self.status_bar(cx)
                     .relative()
                     .children(snow_on(crate::winter::Surface::StatusBar)),
-            )
-            .children(winter.then(|| self.winter_layer.clone()))
-            .children(
-                (!connecting)
-                    .then(|| self.workspace_popup(window, cx))
-                    .flatten(),
-            )
-            .children(self.cron_overlay(window, cx))
-            .children(self.profile_editor_overlay(window, cx))
-            .children(self.voice_stop_notice(cx))
-            .children(self.session_dialog_overlay(window, cx))
-            .children(self.settings_overlay(window, cx))
-            .children(self.palette_element(window, cx))
-            .children(self.image_overlay(window, cx))
-            .children(question_overlay)
-            .children(self.rewrite_overlay(window, cx))
-            .children(self.queue_editor_panel(window, cx))
-            .children(self.pet_generator_overlay(window, cx))
-            .children(self.pet_persona_overlay(window, cx))
+            );
+        let lower = [
+            (!connecting)
+                .then(|| self.workspace_popup(window, cx))
+                .flatten(),
+            self.cron_overlay(window, cx),
+            self.profile_editor_overlay(window, cx),
+        ];
+        let voice_notice = self.voice_stop_notice(cx);
+        let upper = [
+            self.session_dialog_overlay(window, cx),
+            self.settings_overlay(window, cx),
+            self.palette_element(window, cx),
+            self.image_overlay(window, cx),
+            question_overlay,
+            self.rewrite_overlay(window, cx),
+            self.queue_editor_panel(window, cx),
+            self.pet_generator_overlay(window, cx),
+            self.pet_persona_overlay(window, cx),
+        ];
+        // The front snow is painted over the whole desktop, dialogs included.
+        crate::winter::desktop_rendered(lower.iter().chain(&upper).any(Option::is_some));
+        page.children(lower.into_iter().flatten())
+            .children(voice_notice)
+            .children(upper.into_iter().flatten())
             .children(
                 (self.has_linux_client_chrome(window)
                     && !window.is_maximized()
@@ -2484,6 +2491,13 @@ impl Desktop {
             .children(self.voice_status(cx).map(|activity| div().px_2().pt_1().child(activity)))
             .bg(crate::theme::composer(0xf9f9fb).alpha(0.93))
             .border_color(rgb(if focused { ACCENT } else { LINE }))
+            .when(crate::winter::enabled(), |panel| {
+                crate::winter::ice(panel, crate::winter::PANEL_CORNERS, true).border_color(if focused {
+                    gpui::Hsla::from(rgb(ACCENT))
+                } else {
+                    gpui::hsla(0., 0., 1., 0.14)
+                })
+            })
             .when(may_edit_files, |panel| {
                 panel
                     .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(rgb(ACCENT)))
@@ -2517,7 +2531,8 @@ impl Desktop {
             .flex()
             .justify_center()
             .px_3()
-            .pb_3()
+            // 冬夜: clear of the drift piled on the status bar.
+            .pb(px(if crate::winter::enabled() { 20. } else { 12. }))
             .pt_2()
             .child(stack)
     }
@@ -2700,9 +2715,15 @@ fn message_body(
                 .border_color(rgb(if editing { ACCENT } else { USER_MESSAGE_BORDER }))
                 .text_color(ink_alpha((CONVERSATION_INK << 8) | 0xe3))
                 .line_height((font_size * 1.3).max(px(19.)))
-                .children(crate::winter::enabled().then(|| {
-                    crate::winter::anchor(crate::winter::Surface::Message(row_index))
-                }))
+                .when(crate::winter::enabled(), |body| {
+                    crate::winter::ice(body, crate::winter::BUBBLE_CORNERS, true)
+                        .border_color(if editing {
+                            gpui::Hsla::from(rgb(ACCENT))
+                        } else {
+                            gpui::hsla(0., 0., 1., 0.12)
+                        })
+                        .child(crate::winter::anchor(crate::winter::Surface::Message(row_index)))
+                })
         })
         .when_some(highlight.filter(|_| !editing), |body, color| {
             body.bg(rgb(color))
