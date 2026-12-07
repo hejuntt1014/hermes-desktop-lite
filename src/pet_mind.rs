@@ -312,8 +312,8 @@ Your habits (rules) now:
 /// How long ago the pet last spoke, for a report.
 pub fn last_said_line(minutes: Option<u64>, quiet_reports: u32, lang: Lang) -> String {
     match (minutes, lang.english) {
-        (None, true) => "You haven't spoken since the app started.".to_owned(),
-        (None, false) => "这次打开以来你还没开过口。".to_owned(),
+        (None, true) => "You haven't spoken yet.".to_owned(),
+        (None, false) => "你还没开过口。".to_owned(),
         (Some(m), true) => format!("You last spoke {m} min ago; {quiet_reports} reports since without a word."),
         (Some(m), false) => format!("你上次开口是 {m} 分钟前，之后 {quiet_reports} 份简报都没说话。"),
     }

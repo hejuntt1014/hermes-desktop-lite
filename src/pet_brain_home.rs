@@ -63,14 +63,20 @@ async fn ensure(gateway: &Gateway) -> Result<String> {
             made["path"].as_str().unwrap_or_default().to_owned()
         }
     };
-    // On every connect, so an edit elsewhere can't turn them back on.
+    // On every connect, so an edit elsewhere can't turn them back on. The
+    // after-turn reviews read the report stream, not the owner: they grew
+    // skills and memories like "stay quiet". She still saves memories herself.
     gateway
         .api(
             Method::PUT,
             "api/config",
             &[("profile", BRAIN_PROFILE.to_owned())],
             Some(json!({
-                "config": {"skills": {"creation_nudge_interval": 0}, "curator": {"enabled": false}},
+                "config": {
+                    "skills": {"creation_nudge_interval": 0},
+                    "memory": {"nudge_interval": 0},
+                    "curator": {"enabled": false},
+                },
                 "profile": BRAIN_PROFILE,
             })),
         )

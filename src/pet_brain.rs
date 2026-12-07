@@ -117,13 +117,7 @@ pub(super) struct Brain {
     teaching: Vec<(String, String, String)>,
     charge_teaching: bool,
     next_habit_review: Option<Instant>,
-    /// The look and household briefs last sent; resent only when they change.
-    look_told: Option<String>,
-    household_told: Option<String>,
     planning_habits: bool,
-    /// When a report last got a spoken line back, and reports since without one.
-    last_said: Option<Instant>,
-    quiet_reports: u32,
     /// The inbox holds something worth a report of its own (not only window
     /// switches and songs, which ride along or wait longer).
     noteworthy: bool,
@@ -297,8 +291,10 @@ impl Desktop {
     }
 
     fn pet_brain_spoke(&mut self) {
-        self.pet.brain.last_said = Some(Instant::now());
-        self.pet.brain.quiet_reports = 0;
+        let soul = self.pet_soul();
+        soul.last_said = Some(unix_now());
+        soul.quiet_reports = 0;
+        self.schedule_save_later();
     }
 
     pub(super) fn pet_brain_persona_changed(&mut self) {
@@ -395,7 +391,7 @@ impl Desktop {
         if self.pet_household_request(cx) { return; }
         let level_up = self.pet_brain_level_up();
         let plan = self.pet_routines_needing_habits();
-        let family_changed = self.pet_family_brief() != self.pet.brain.household_told;
+        let family_changed = self.pet_family_brief() != self.pet_soul().household_told;
         let brain = &self.pet.brain;
         let cooldown = Duration::from_secs(u64::from(self.settings.display.pet.brain.report_secs.max(30)));
         let since = brain.last_sent.map_or(Duration::MAX, |at| at.elapsed());
@@ -613,7 +609,9 @@ impl Desktop {
             let brief = pet_mind::look_brief(&slug, &look, lang());
             text.push_str("\n\n");
             text.push_str(&brief);
-            self.pet.brain.look_told = Some(brief);
+            self.pet_soul().look_told = Some(brief);
+        } else {
+            self.pet_soul().look_told = None;
         }
         text.push_str("\n\n");
         text.push_str(&crate::pet_games::skill_brief(&slug, is_english(), false));
@@ -624,7 +622,9 @@ impl Desktop {
         // A new brain has heard none of these yet: the next report restates them.
         soul.rules_told.clear();
         soul.games_told.clear();
-        self.pet.brain.household_told = None;
+        soul.household_told = None;
+        soul.last_said = None;
+        soul.quiet_reports = 0;
         self.pet.brain.persona_dirty = false;
         if installs { self.pet.skills.sent_attachment(PetSkill::Evolution); }
         self.persist(cx);
@@ -774,12 +774,10 @@ impl Desktop {
         brain.urgent = false;
         brain.noteworthy = false;
         let last_said = pet_mind::last_said_line(
-            brain.last_said.map(|at| at.elapsed().as_secs() / 60),
-            brain.quiet_reports,
+            soul.last_said.map(|at| (unix_now() - at).max(0) as u64 / 60),
+            soul.quiet_reports,
             lang(),
         );
-        // Counted as quiet until her reply says something.
-        brain.quiet_reports += 1;
         let persona = std::mem::take(&mut brain.persona_dirty).then_some(()).and(soul.persona.as_ref());
         let mut text = pet_mind::report_message(
             &Report {
@@ -803,27 +801,30 @@ impl Desktop {
             lang(),
         );
         let look_now = prefs.evolve.then(|| pet_mind::look_brief(&slug, &look, lang()));
-        if look_now != self.pet.brain.look_told {
+        if look_now != self.pet_soul().look_told {
             if let Some(brief) = &look_now {
                 text.push_str("\n");
                 text.push_str(brief);
             }
-            self.pet.brain.look_told = look_now;
+            self.pet_soul().look_told = look_now;
         }
         {
             let soul = self.pet_soul();
             soul.contract = pet_mind::CONTRACT_VERSION;
             soul.rules_told = habits_now;
+            // Counted as quiet until her reply says something.
+            soul.quiet_reports += 1;
             soul.games_told = games_now;
             if diary {
                 soul.diary_asked = today;
             }
         }
         let family_now = self.pet_family_brief();
-        if family_now != self.pet.brain.household_told {
+        if family_now != self.pet_soul().household_told {
             if let Some(family) = &family_now { text.push_str(family); }
-            self.pet.brain.household_told = family_now;
+            self.pet_soul().household_told = family_now;
         }
+        self.schedule_save_later();
         if !plan.is_empty() {
             self.pet.brain.next_habit_review = Some(Instant::now() + Duration::from_secs(3600));
             text.push_str(crate::pet_rules::contract(is_english()));

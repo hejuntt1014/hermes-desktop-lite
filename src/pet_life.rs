@@ -457,6 +457,14 @@ pub struct PetSoul {
     pub games: std::collections::BTreeMap<String, crate::pet_games::GameStats>,
     /// The games she can invite to, as the brain last heard them.
     pub games_told: String,
+    /// The look and household briefs as the brain last heard them; resent
+    /// only when they change, so restarting the app repeats neither.
+    pub look_told: Option<String>,
+    pub household_told: Option<String>,
+    /// Unix seconds she last spoke up (none since this brain was born), and
+    /// the reports since then she stayed quiet through.
+    pub last_said: Option<i64>,
+    pub quiet_reports: u32,
 }
 
 /// What a pet shares across devices through the gateway: the moves it learned
