@@ -184,7 +184,9 @@ impl Desktop {
             OutfitStep::Draft(run) | OutfitStep::Hatch(run) if self.pet.wardrobe.job.as_ref().is_none_or(|job| job.run != run) => {}
             OutfitStep::Draft(run) => {
                 if let Some(error) = error {
-                    self.pet_outfit_failed(rpc_error(error));
+                    let error = rpc_error(error);
+                    self.pet_offer_backend_fix(&error, cx);
+                    self.pet_outfit_failed(error);
                     return;
                 }
                 let token = string(response, "token").to_owned();
@@ -217,7 +219,9 @@ impl Desktop {
             }
             OutfitStep::Hatch(_) => {
                 if let Some(error) = error {
-                    self.pet_outfit_failed(rpc_error(error));
+                    let error = rpc_error(error);
+                    self.pet_offer_backend_fix(&error, cx);
+                    self.pet_outfit_failed(error);
                     return;
                 }
                 let Some(job) = self.pet.wardrobe.job.take() else { return };

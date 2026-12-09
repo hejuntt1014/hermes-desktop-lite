@@ -181,6 +181,8 @@ pub(super) struct PetRuntime {
     pub buddy_surface: super::pet_companion::BuddySurface,
     pub brain: super::pet_brain::Brain,
     pub brain_home: super::pet_brain_home::BrainHome,
+    /// The missing-backend-fix question was asked this run.
+    pub backend_fix_asked: bool,
     pub persona: super::pet_persona::PersonaDialog,
     /// Rows of learned moves appended below the sheet: name → (row, frames).
     pub move_rows: HashMap<String, (usize, u32)>,

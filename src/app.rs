@@ -151,6 +151,8 @@ mod pet_view;
 mod pet_brain;
 #[path = "pet_brain_home.rs"]
 mod pet_brain_home;
+#[path = "pet_backend_fix.rs"]
+mod pet_backend_fix;
 #[path = "pet_companion.rs"]
 mod pet_companion;
 #[path = "pet_care.rs"]

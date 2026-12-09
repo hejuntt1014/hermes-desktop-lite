@@ -441,7 +441,9 @@ impl Desktop {
             return;
         }
         if let Some(error) = error {
-            self.pet_generation_failed(run, rpc_error(error).into());
+            let error = rpc_error(error);
+            self.pet_offer_backend_fix(&error, cx);
+            self.pet_generation_failed(run, error.into());
             return;
         }
         let generate = &mut self.pet.generate;
@@ -561,7 +563,9 @@ impl Desktop {
             return;
         }
         if let Some(error) = error {
-            self.pet_generation_failed(run, rpc_error(error).into());
+            let error = rpc_error(error);
+            self.pet_offer_backend_fix(&error, cx);
+            self.pet_generation_failed(run, error.into());
             return;
         }
         let payload = SheetPayload::parse(&response["pet"]);

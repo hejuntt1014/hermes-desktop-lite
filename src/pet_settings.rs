@@ -414,7 +414,7 @@ impl Desktop {
         let mut look = card(tr("显示"), None)
             .child(row(
                 tr("在 Lite 中显示宠物"),
-                Some(tr("只影响本机。宠物保存在默认 Profile，所有标签页共用同一只。")),
+                Some(tr("只影响本机。所有标签页共用同一只宠物：造型和动作存在默认 Profile，大脑对话在专用的 lite-pet Profile。")),
                 Switch::new("pet-show")
                     .small()
                     .checked(prefs.show)

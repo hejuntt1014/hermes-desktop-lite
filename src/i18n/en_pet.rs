@@ -256,7 +256,7 @@ pub(super) fn translate(source: &str) -> &str {
         "会话动态" => "Session activity",
         "会话等你确认、出错或完成时冒泡；它想说话时也会冒泡。" => "Bubbles when a chat needs you, fails or finishes, and when it wants to say something.",
         "全部只在这台电脑上收集，按间隔汇总后发给它" => "Collected on this computer, summed up and sent at intervals",
-        "只影响本机。宠物保存在默认 Profile，所有标签页共用同一只。" => "This device only. The pet lives in the default profile and is shared by all tabs.",
+        "只影响本机。所有标签页共用同一只宠物：造型和动作存在默认 Profile，大脑对话在专用的 lite-pet Profile。" => "This device only. All tabs share one pet: its looks and moves live in the default profile, its brain talks in a profile of its own, lite-pet.",
         "各标签页任务完成、出错、等你确认。" => "Tasks in any tab finishing, failing or waiting for you.",
         "和它聊天" => "Chat with it",
         "在「换宠物」里选一只，或者生成一只新的。" => "Pick one under “Pets”, or generate a new one.",
@@ -425,6 +425,10 @@ pub(super) fn translate(source: &str) -> &str {
         "（还没有，给你会的动作配几条吧）" => "(none yet — give the moves you know a few)",
         "Lite 自带" => "Built in",
         "没能把小可酱装到网关上：" => "Couldn't install Xiaoke on the gateway: ",
+        "Hermes 后端可能缺少一个画图修复" => "The Hermes backend may be missing a drawing fix",
+        "这个网关有多个 Profile，官方 Hermes（到 v1.0.0 为止）在这种情况下读不到绘图服务的 key，所以生成新宠物和换装会失败。要让 Hermes 自己检查并打上这个补丁吗？会新开一个会话，把检查方法和修复步骤交给它。" => "This gateway has more than one profile, and official Hermes (up to v1.0.0) can't read the image backend's key in that case, so generating a pet and new outfits fail. Let Hermes check and apply the fix itself? A new conversation opens with the checks and the fix steps.",
+        "先不用" => "Not now",
+        "让 Hermes 修复" => "Let Hermes fix it",
         _ => source,
     }
 }
