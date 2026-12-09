@@ -4,6 +4,7 @@
 //! composited into one texture, re-uploaded only when the mask has changed.
 
 use std::{
+    ops::Range,
     sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
@@ -31,6 +32,7 @@ pub struct Frost {
     pattern: Option<Vec<u8>>,
     pending: Option<mpsc::Receiver<Vec<u8>>>,
     mask: Vec<f32>,
+    changed: Option<MaskRect>,
     image: Option<Arc<RenderImage>>,
     stale: Vec<Arc<RenderImage>>,
     dirty: bool,
@@ -57,6 +59,7 @@ impl Frost {
             pattern: None,
             pending: Some(receive),
             mask,
+            changed: None,
             image: None,
             stale: Vec::new(),
             dirty: true,
@@ -94,6 +97,9 @@ impl Frost {
         }
         // Settled frost needs no new texture.
         self.dirty |= changed > 0.004;
+        if changed > 0. {
+            self.changed = Some(MaskRect::FULL);
+        }
     }
 
     /// The warm pointer clears a soft round patch.
@@ -107,12 +113,19 @@ impl Frost {
     pub fn streak(&mut self, x: f32, from: f32, to: f32, size: (f32, f32)) {
         let (width, height) = size;
         let column = ((x / width) * MASK_WIDTH as f32) as isize;
-        let first = ((from.min(to) / height) * MASK_HEIGHT as f32) as isize;
-        let last = ((from.max(to) / height) * MASK_HEIGHT as f32).ceil() as isize;
-        for row in first.max(0)..=last.min(MASK_HEIGHT as isize - 1) {
-            if (0..MASK_WIDTH as isize).contains(&column) {
+        let first = (((from.min(to) / height) * MASK_HEIGHT as f32) as isize).max(0);
+        let last = (((from.max(to) / height) * MASK_HEIGHT as f32).ceil() as isize)
+            .min(MASK_HEIGHT as isize - 1);
+        if (0..MASK_WIDTH as isize).contains(&column) && first <= last {
+            for row in first..=last {
                 self.mask[row as usize * MASK_WIDTH + column as usize] *= 0.45;
             }
+            self.include(MaskRect {
+                left: column as usize,
+                top: first as usize,
+                right: column as usize + 1,
+                bottom: last as usize + 1,
+            });
         }
         self.dirty = true;
         self.urgent = true;
@@ -154,10 +167,17 @@ impl Frost {
             }
         }
         // A pointer resting on cleared glass changes nothing worth a new texture.
+        if changed > 0. {
+            self.include(MaskRect { left, top, right, bottom });
+        }
         if changed > 0.01 {
             self.dirty = true;
             self.urgent = true;
         }
+    }
+
+    fn include(&mut self, rect: MaskRect) {
+        self.changed = Some(self.changed.map_or(rect, |previous| previous.union(rect)));
     }
 
     /// The current frost texture, recomposited when the mask has changed and
@@ -173,9 +193,14 @@ impl Frost {
         }
         let wait = if self.urgent { FAST_UPLOAD } else { SLOW_UPLOAD };
         if self.dirty && self.uploaded.elapsed() >= wait && let Some(pattern) = &self.pattern {
-            let fresh = Arc::new(composite(pattern, &self.mask));
-            if let Some(previous) = self.image.replace(fresh) {
-                self.stale.push(previous);
+            let previous = self.image.as_ref().and_then(|image| image.as_bytes(0));
+            if let Some(rect) = self.changed.take().or_else(|| previous.is_none().then_some(MaskRect::FULL)) {
+                let pixels = composite(pattern, &self.mask, rect, previous);
+                let image = RgbaImage::from_raw(PATTERN_WIDTH as u32, PATTERN_HEIGHT as u32, pixels)
+                    .expect("the buffer matches the pattern size");
+                if let Some(previous) = self.image.replace(Arc::new(RenderImage::new([Frame::new(image)]))) {
+                    self.stale.push(previous);
+                }
             }
             self.dirty = false;
             self.urgent = false;
@@ -208,35 +233,143 @@ fn corner_distance(column: usize, row: usize, width: f32, height: f32) -> f32 {
     x.min(width - x).hypot(y.min(height - y))
 }
 
-fn composite(pattern: &[u8], mask: &[f32]) -> RenderImage {
-    let mut pixels = vec![0u8; PATTERN_WIDTH * PATTERN_HEIGHT * 4];
-    for y in 0..PATTERN_HEIGHT {
-        let my = ((y as f32 + 0.5) / CELL as f32 - 0.5).clamp(0., (MASK_HEIGHT - 1) as f32);
-        let row0 = my as usize;
-        let row1 = (row0 + 1).min(MASK_HEIGHT - 1);
-        let fy = my - row0 as f32;
-        for x in 0..PATTERN_WIDTH {
-            let index = y * PATTERN_WIDTH + x;
-            let crystal = pattern[index];
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MaskRect {
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+}
+
+impl MaskRect {
+    const FULL: Self = Self { left: 0, top: 0, right: MASK_WIDTH, bottom: MASK_HEIGHT };
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+}
+
+// Bilinear sampling reaches half a cell beyond each changed cell's own pixels.
+fn affected_pixels(start: usize, end: usize, limit: usize) -> Range<usize> {
+    (start * CELL).saturating_sub(CELL / 2)..(end * CELL + CELL / 2).min(limit)
+}
+
+#[derive(Clone, Copy)]
+struct Sample {
+    near: usize,
+    far: usize,
+    fraction: f32,
+}
+
+const fn samples<const N: usize>() -> [Sample; N] {
+    let mut result = [Sample { near: 0, far: 0, fraction: 0. }; N];
+    let max = N / CELL - 1;
+    let mut pixel = 0;
+    while pixel < N {
+        let offset = ((pixel as f32 + 0.5) / CELL as f32 - 0.5).clamp(0., max as f32);
+        let near = offset as usize;
+        let far = if near < max { near + 1 } else { max };
+        result[pixel] = Sample { near, far, fraction: offset - near as f32 };
+        pixel += 1;
+    }
+    result
+}
+
+static COLUMNS: [Sample; PATTERN_WIDTH] = samples();
+static ROWS: [Sample; PATTERN_HEIGHT] = samples();
+
+fn composite(pattern: &[u8], mask: &[f32], changed: MaskRect, previous: Option<&[u8]>) -> Vec<u8> {
+    let (mut pixels, rect) = match previous {
+        Some(pixels) if changed != MaskRect::FULL => (pixels.to_vec(), changed),
+        _ => (vec![0; PATTERN_WIDTH * PATTERN_HEIGHT * 4], MaskRect::FULL),
+    };
+    let columns = affected_pixels(rect.left, rect.right, PATTERN_WIDTH);
+    let rows = affected_pixels(rect.top, rect.bottom, PATTERN_HEIGHT);
+    for y in rows {
+        let row = ROWS[y];
+        let near = &mask[row.near * MASK_WIDTH..][..MASK_WIDTH];
+        let far = &mask[row.far * MASK_WIDTH..][..MASK_WIDTH];
+        let start = y * PATTERN_WIDTH + columns.start;
+        let end = y * PATTERN_WIDTH + columns.end;
+        for ((&crystal, column), pixel) in pattern[start..end].iter()
+            .zip(&COLUMNS[columns.clone()])
+            .zip(pixels[start * 4..end * 4].chunks_exact_mut(4))
+        {
+            // Zero-valued pattern pixels are transparent in every composition.
             if crystal == 0 {
                 continue;
             }
-            let mx = ((x as f32 + 0.5) / CELL as f32 - 0.5).clamp(0., (MASK_WIDTH - 1) as f32);
-            let column0 = mx as usize;
-            let column1 = (column0 + 1).min(MASK_WIDTH - 1);
-            let fx = mx - column0 as f32;
-            let top = mask[row0 * MASK_WIDTH + column0] * (1. - fx) + mask[row0 * MASK_WIDTH + column1] * fx;
-            let bottom = mask[row1 * MASK_WIDTH + column0] * (1. - fx) + mask[row1 * MASK_WIDTH + column1] * fx;
+            let fx = column.fraction;
+            let fy = row.fraction;
+            let top = near[column.near] * (1. - fx) + near[column.far] * fx;
+            let bottom = far[column.near] * (1. - fx) + far[column.far] * fx;
             let coverage = top * (1. - fy) + bottom * fy;
             let alpha = (f32::from(crystal) * coverage) as u8;
-            if alpha > 0 {
-                pixels[index * 4..index * 4 + 4].copy_from_slice(&[TINT[0], TINT[1], TINT[2], alpha]);
-            }
+            let color = if alpha > 0 { [TINT[0], TINT[1], TINT[2], alpha] } else { [0; 4] };
+            pixel.copy_from_slice(&color);
         }
     }
-    let image = RgbaImage::from_raw(PATTERN_WIDTH as u32, PATTERN_HEIGHT as u32, pixels)
-        .expect("the buffer matches the pattern size");
-    RenderImage::new([Frame::new(image)])
+    pixels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn full_reference(pattern: &[u8], mask: &[f32]) -> Vec<u8> {
+        let mut pixels = vec![0; PATTERN_WIDTH * PATTERN_HEIGHT * 4];
+        for y in 0..PATTERN_HEIGHT {
+            let my = ((y as f32 + 0.5) / CELL as f32 - 0.5).clamp(0., (MASK_HEIGHT - 1) as f32);
+            let row0 = my as usize;
+            let row1 = (row0 + 1).min(MASK_HEIGHT - 1);
+            let fy = my - row0 as f32;
+            for x in 0..PATTERN_WIDTH {
+                let index = y * PATTERN_WIDTH + x;
+                let mx = ((x as f32 + 0.5) / CELL as f32 - 0.5).clamp(0., (MASK_WIDTH - 1) as f32);
+                let column0 = mx as usize;
+                let column1 = (column0 + 1).min(MASK_WIDTH - 1);
+                let fx = mx - column0 as f32;
+                let top = mask[row0 * MASK_WIDTH + column0] * (1. - fx)
+                    + mask[row0 * MASK_WIDTH + column1] * fx;
+                let bottom = mask[row1 * MASK_WIDTH + column0] * (1. - fx)
+                    + mask[row1 * MASK_WIDTH + column1] * fx;
+                let coverage = top * (1. - fy) + bottom * fy;
+                let alpha = (f32::from(pattern[index]) * coverage) as u8;
+                if alpha > 0 {
+                    pixels[index * 4..index * 4 + 4].copy_from_slice(&[TINT[0], TINT[1], TINT[2], alpha]);
+                }
+            }
+        }
+        pixels
+    }
+
+    #[test]
+    fn local_frost_composition_matches_every_pixel_of_full_composition() {
+        let mut rng = Rng::new(0x27f0_7059);
+        let pattern: Vec<_> = (0..PATTERN_WIDTH * PATTERN_HEIGHT)
+            .map(|_| (rng.next() * 256.) as u8)
+            .collect();
+        let mut mask: Vec<_> = (0..MASK_WIDTH * MASK_HEIGHT).map(|_| rng.next()).collect();
+        let mut pixels = composite(&pattern, &mask, MaskRect::FULL, None);
+        assert!(pixels == full_reference(&pattern, &mask), "initial full composition");
+
+        for (rect, value) in [
+            (MaskRect { left: 0, top: 0, right: 7, bottom: 9 }, 0.),
+            (MaskRect { left: 155, top: 68, right: 157, bottom: 75 }, 0.91),
+            (MaskRect { left: MASK_WIDTH - 7, top: MASK_HEIGHT - 9, ..MaskRect::FULL }, 0.),
+        ] {
+            for y in rect.top..rect.bottom {
+                mask[y * MASK_WIDTH + rect.left..y * MASK_WIDTH + rect.right].fill(value);
+            }
+            pixels = composite(&pattern, &mask, rect, Some(&pixels));
+            assert!(pixels == full_reference(&pattern, &mask), "composition after local update");
+        }
+    }
 }
 
 /// Fern-like crystals rooted along every edge, heaviest in the corners, over a

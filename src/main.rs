@@ -7,6 +7,12 @@ mod command_receipt;
 mod file_upload;
 mod upload_progress;
 mod gateway;
+mod device_exec;
+mod device_host;
+#[cfg(windows)]
+mod device_indicator;
+#[cfg(windows)]
+mod device_screenshot;
 mod i18n;
 mod icons;
 mod local_gateway;
@@ -44,6 +50,10 @@ mod voice_audio;
 mod voice_live;
 mod wallpapers;
 mod winter;
+mod ambience;
+mod seasons;
+mod xiaoke;
+mod abyss;
 
 use anyhow::Result;
 use gpui::{AppContext, KeyBinding, Size, Styled, TitlebarOptions, WindowOptions, px};
@@ -95,6 +105,10 @@ gpui::actions!(
 );
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--device-screenshot-result")) {
+        return device_screenshot::forward(&std::env::args().nth(2).unwrap_or_default());
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

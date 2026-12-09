@@ -1,4 +1,5 @@
 use crate::theme::{ink, rgb, rgba};
+use crate::settings::DeviceMode;
 
 use crate::i18n::text as tr;
 
@@ -30,6 +31,7 @@ pub(super) enum SettingsPage {
     Chat,
     Layout,
     Connection,
+    Mcp,
     Shortcuts,
     Pet,
 }
@@ -42,6 +44,7 @@ impl SettingsPage {
             Self::Chat => tr("聊天显示"),
             Self::Layout => tr("窗口与布局"),
             Self::Connection => tr("网关连接"),
+            Self::Mcp => "MCP",
             Self::Shortcuts => tr("键盘快捷键"),
             Self::Pet => tr("桌面宠物"),
         }
@@ -54,6 +57,7 @@ impl SettingsPage {
             Self::Chat => icons::DISCUSSION,
             Self::Layout => icons::SIDEBAR_LEFT,
             Self::Connection => icons::WORLD,
+            Self::Mcp => icons::SETTINGS,
             Self::Shortcuts => icons::TERMINAL,
             Self::Pet => icons::PET,
         }
@@ -61,6 +65,7 @@ impl SettingsPage {
 }
 
 pub(super) struct SettingsView {
+    pub(super) mcp: super::mcp_panel::Panel,
     pub page: SettingsPage,
     pub connection_error: Option<gpui::SharedString>,
     focus: FocusHandle,
@@ -88,6 +93,7 @@ impl SettingsView {
         });
         Self {
             page: SettingsPage::General,
+            mcp: Default::default(),
             connection_error: None,
             focus: cx.focus_handle(),
             previous_focus: None,
@@ -252,6 +258,7 @@ impl Desktop {
                     SettingsPage::Layout,
                     SettingsPage::Pet,
                     SettingsPage::Connection,
+                    SettingsPage::Mcp,
                     SettingsPage::Shortcuts,
                 ]
                 .into_iter()
@@ -289,6 +296,7 @@ impl Desktop {
             SettingsPage::Chat => self.chat_preferences(cx),
             SettingsPage::Layout => self.layout_preferences(cx),
             SettingsPage::Connection => self.connection_preferences(cx),
+            SettingsPage::Mcp => self.mcp_preferences(cx),
             SettingsPage::Shortcuts => shortcuts(),
             SettingsPage::Pet => self.pet_preferences(window, cx),
         };
@@ -442,7 +450,7 @@ impl Desktop {
             ))
             .child(setting_row(
                 tr("主题动效"),
-                Some(tr("冬夜主题的落雪、积雪、冰凌和窗霜。")),
+                Some(tr("动态主题的天气与互动：落雪、花瓣、星空、深海等。")),
                 Switch::new("motion-effects")
                     .small()
                     .checked(display.motion_effects)
@@ -639,6 +647,14 @@ impl Desktop {
                     .max_w(px(650.))
                     .child(self.gateway_form(true, cx)),
             )
+            .when(self.device.supported && self.gateway.as_ref().is_some_and(|g| !g.is_local()), |panel| {
+                panel.child(setting_row(
+                    tr("允许访问这台电脑"),
+                    self.device_dependency_note().or(Some(tr("授权范围包括本机文件、终端和屏幕操作。"))),
+                    segments("device-access", [(DeviceMode::Off, tr("关闭")), (DeviceMode::Ask, tr("每次询问")), (DeviceMode::Always, tr("总是允许"))],
+                        self.device_mode(), |this, mode, _, cx| this.set_device_mode(mode, cx), cx),
+                ))
+            })
             .children(self.settings_view.connection_error.as_ref().map(|error| {
                 div()
                     .text_size(px(12.))

@@ -1,216 +1,40 @@
-//! The 冬夜 theme's live layer: snow falling behind and in front of the
-//! window, settling on the composer, the status bar and the user's messages,
-//! icicles under the tab strip that the pointer melts and snaps off, and frost
-//! it can wipe off. The agent
-//! drives the weather: a running turn raises the wind, tool calls grow the
-//! icicles, a finished turn sends an aurora across, a failed one cracks the
-//! glass.
+//! The 冬夜 theme's weather: snow falling behind and in front of the window,
+//! settling on the composer, the status bar and the user's messages, icicles
+//! under the tab strip that the pointer melts and snaps off, and frost it can
+//! wipe off. The agent drives it: a running turn raises the wind, tool calls
+//! grow the icicles, a finished turn sends an aurora across, a failed one
+//! cracks the glass. `crate::ambience` places and schedules it.
 //!
 //! - `frost`: the frost texture and its coverage mask.
 //! - `paint`: drawing the scene with GPUI's paint primitives.
 //! - `ornament`: the hand-traced frames of the ice panels.
-//!
-//! Elements mark where snow can settle with [`anchor`]. The window's stage
-//! paints the back layer under the desktop and the front [`Layer`] over it,
-//! with the desktop cached in between: animating repaints only the two
-//! layers, and the anchors keep the bounds they recorded the last time the
-//! desktop laid out. Every frame the back layer advances the clock and the
-//! front layer steps the simulation and paints it. GPUI runs on one thread,
-//! so the scene is a thread-local.
 
 mod frost;
 mod ornament;
 mod paint;
 
 use std::{
-    cell::RefCell,
     collections::HashMap,
     f32::consts::TAU,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use gpui::{
-    App, Bounds, Context, IntoElement, Pixels, Render, RenderImage, Styled, WeakEntity, Window,
-    canvas,
-};
+use gpui::{Bounds, Pixels, RenderImage, Styled, Window};
 
+use crate::ambience::{BUBBLE_CORNERS, Ground, PANEL_CORNERS, Rng, Surface, View};
 use frost::Frost;
 use ornament::Ornaments;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Surface {
-    /// The conversation pane; user messages outside it are not drawn.
-    TranscriptArea,
-    /// Icicles hang from its lower edge.
-    TabBar,
-    /// The session list, framed and printed with a few paws.
-    Sidebar,
-    Composer,
-    StatusBar,
-    /// A user message, by transcript row.
-    Message(usize),
-}
-
-impl Surface {
-    /// How deep snow may pile on the surface's top edge.
-    fn depth(self) -> f32 {
-        match self {
-            Self::Composer => 11.,
-            Self::StatusBar => 15.,
-            Self::Message(_) => 9.,
-            Self::TranscriptArea | Self::TabBar | Self::Sidebar => 0.,
-        }
+/// How deep snow may pile on a surface's top edge.
+fn depth(surface: Surface) -> f32 {
+    match surface {
+        Surface::Composer => 11.,
+        Surface::StatusBar => 15.,
+        Surface::Message(_) => 9.,
+        Surface::TranscriptArea | Surface::TabBar | Surface::Sidebar => 0.,
     }
 }
-
-/// Small deterministic generator; the weather needs no more.
-pub(crate) struct Rng(u64);
-
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Self(seed | 1)
-    }
-
-    /// Uniform in `[0, 1)`.
-    pub fn next(&mut self) -> f32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 40) as f32 / (1u64 << 24) as f32
-    }
-
-    fn spread(&mut self, width: f32) -> f32 {
-        (self.next() - 0.5) * width
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Anchor {
-    bounds: Bounds<Pixels>,
-    frame: u64,
-    layout: u64,
-    generation: u64,
-}
-
-#[derive(Default)]
-struct Scene {
-    enabled: bool,
-    /// A dialog covers the interface: the front layer keeps time but draws
-    /// nothing, since it would land on top of the dialog.
-    covered: bool,
-    frame: u64,
-    /// Bumped whenever the desktop view renders again. While the window only
-    /// animates, the desktop is reused from its cache and skips its anchors;
-    /// their last bounds stay valid until it renders again.
-    layout: u64,
-    /// The same for the transcript, which is cached on its own.
-    generation: u64,
-    anchors: HashMap<Surface, Anchor>,
-    sim: Option<Sim>,
-    retired: Vec<Arc<RenderImage>>,
-    timer_pending: bool,
-}
-
-thread_local! {
-    static SCENE: RefCell<Scene> = RefCell::default();
-}
-
-fn with<R>(f: impl FnOnce(&mut Scene) -> R) -> R {
-    SCENE.with(|scene| f(&mut scene.borrow_mut()))
-}
-
-pub fn set_enabled(on: bool) {
-    with(|scene| {
-        if scene.enabled == on {
-            return;
-        }
-        scene.enabled = on;
-        if !on {
-            if let Some(sim) = scene.sim.take() {
-                scene.retired.extend(sim.crystals);
-                scene.retired.extend(sim.ornaments.into_images());
-                scene.retired.extend(sim.frost.into_images());
-            }
-            scene.anchors.clear();
-        }
-    });
-}
-
-pub fn enabled() -> bool {
-    with(|scene| scene.enabled)
-}
-
-/// Called as the desktop renders: anchors placed from now on supersede the
-/// previous ones.
-pub fn desktop_rendered(covered: bool) {
-    with(|scene| {
-        scene.layout += 1;
-        scene.covered = covered;
-    });
-}
-
-pub fn set_thinking(on: bool) {
-    with(|scene| {
-        if let Some(sim) = &mut scene.sim {
-            sim.think_target = if on { 1. } else { 0. };
-        }
-    });
-}
-
-pub fn tool_call() {
-    with(|scene| {
-        if let Some(sim) = &mut scene.sim {
-            sim.tool_call();
-        }
-    });
-}
-
-pub fn complete() {
-    with(|scene| {
-        if let Some(sim) = &mut scene.sim {
-            sim.aurora = 1.;
-            sim.wave = Some(-0.2);
-        }
-    });
-}
-
-pub fn error() {
-    with(|scene| {
-        if let Some(sim) = &mut scene.sim {
-            sim.crack();
-        }
-    });
-}
-
-/// Records the bounds of the element it is placed in (which must be
-/// positioned) as `surface`.
-pub fn anchor(surface: Surface) -> impl IntoElement {
-    canvas(
-        move |bounds, _, _| {
-            with(|scene| {
-                let anchor = Anchor {
-                    bounds,
-                    frame: scene.frame,
-                    layout: scene.layout,
-                    generation: scene.generation,
-                };
-                scene.anchors.insert(surface, anchor);
-            })
-        },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
-}
-
-/// Corner radii of the panels the theme shapes like floating ice, in the
-/// order top-left, top-right, bottom-right, bottom-left. The hand-traced
-/// outlines follow the same corners.
-pub const PANEL_CORNERS: [f32; 4] = [22.; 4];
-pub const BUBBLE_CORNERS: [f32; 4] = [18., 18., 6., 18.];
 
 /// A slab of ice floating over the dusk: white gauze, a bright bevel along
 /// the top, shade pooled at the bottom and a soft shadow below.
@@ -241,181 +65,48 @@ pub fn ice<E: Styled>(element: E, corners: [f32; 4], strong: bool) -> E {
         ])
 }
 
-/// Placed first in the transcript view: marks that it laid out again.
-pub fn transcript_root() -> impl IntoElement {
-    canvas(|_, _, _| with(|scene| scene.generation += 1), |_, _, _, _| {})
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_0()
-}
-
-/// Far snow and the aurora, painted behind the interface.
-pub fn back_layer() -> impl IntoElement {
-    canvas(
-        |_, window, _| with(|scene| scene.tick(window)),
-        |bounds, (), window, _| {
-            with(|scene| {
-                if let Some(sim) = &scene.sim {
-                    paint::back(sim, bounds, window);
-                }
-            })
-        },
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
-}
-
-/// The front of the scene, as its own view so that animating it repaints the
-/// window without invalidating the desktop's cached views.
-pub struct Layer;
-
-impl Render for Layer {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let layer = cx.entity().downgrade();
-        canvas(
-            |_, _, _| {},
-            move |bounds, (), window, cx| {
-                let animate = with(|scene| {
-                    for image in scene.retired.drain(..) {
-                        let _ = window.drop_image(image);
-                    }
-                    scene.enabled && {
-                        scene.paint_front(bounds, window);
-                        true
-                    }
-                });
-                if animate {
-                    keep_animating(layer, window, cx);
-                }
-            },
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
+impl Sim {
+    /// Far snow and the aurora, behind the interface.
+    pub(crate) fn paint_back(&self, bounds: Bounds<Pixels>, window: &mut Window) {
+        paint::back(self, bounds, window);
     }
-}
 
-fn keep_animating(layer: WeakEntity<Layer>, window: &mut Window, cx: &mut App) {
-    // Nothing drawn now would be seen (minimized, fully covered, display
-    // asleep): stop, and let the stage wake the layer when the window shows.
-    if !window.is_visible() {
-        return;
-    }
-    if window.is_window_active() {
-        window.request_animation_frame();
-        return;
-    }
-    // A window in the background keeps snowing at a lower rate.
-    if with(|scene| std::mem::replace(&mut scene.timer_pending, true)) {
-        return;
-    }
-    let timer = cx.background_executor().timer(Duration::from_millis(66));
-    cx.spawn(async move |cx| {
-        timer.await;
-        with(|scene| scene.timer_pending = false);
-        let _ = layer.update(cx, |_, cx| cx.notify());
-    })
-    .detach();
-}
-
-impl Scene {
-    fn tick(&mut self, window: &Window) {
-        let size = window.viewport_size();
-        let size = (f32::from(size.width), f32::from(size.height));
-        let sim = self.sim.get_or_insert_with(|| Sim::new(size));
-        if sim.ticked == Some(self.frame) {
-            return;
+    /// Steps the scene against this frame's interface and paints the front.
+    pub(crate) fn frame(&mut self, view: &View, covered: bool, frame: u64, bounds: Bounds<Pixels>, window: &mut Window) {
+        self.area = view.area;
+        self.tab_bottom = view.tab_bottom;
+        self.step(&view.grounds);
+        if !covered {
+            self.ornaments.paint(&view.framed, view.area, frame, window);
+            paint::front(self, &view.grounds, bounds, window);
         }
-        sim.ticked = Some(self.frame);
-        sim.tick(size, window);
-    }
-
-    fn paint_front(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
-        self.tick(window);
-        let frame = self.frame;
-        let layout = self.layout;
-        let generation = self.generation;
-        let current = |surface: &Surface, anchor: &Anchor| match surface {
-            Surface::Message(_) => anchor.generation == generation,
-            _ => anchor.layout == layout,
-        };
-        let mut area = None;
-        let mut grounds = Vec::new();
-        let mut framed = Vec::new();
-        let mut tab_bottom = None;
-        for (surface, anchor) in &self.anchors {
-            if !current(surface, anchor) {
-                continue;
-            }
-            let b = anchor.bounds;
-            if matches!(surface, Surface::Sidebar | Surface::Composer | Surface::Message(_)) {
-                framed.push((*surface, b));
-            }
-            match surface {
-                Surface::TranscriptArea => area = Some(b),
-                Surface::TabBar => tab_bottom = Some(f32::from(b.bottom())),
-                Surface::Sidebar => {}
-                _ => {
-                    // Snow lies on the flat of a rounded top, not over its corners.
-                    let corner = match surface {
-                        Surface::Composer => PANEL_CORNERS[0],
-                        Surface::Message(_) => BUBBLE_CORNERS[0],
-                        _ => 0.,
-                    } * 0.55;
-                    grounds.push(Ground {
-                        surface: *surface,
-                        left: f32::from(b.left()) + corner,
-                        top: f32::from(b.top()),
-                        width: (f32::from(b.size.width) - corner * 2.).max(4.),
-                    });
-                }
-            }
-        }
-        let composer_top = grounds
-            .iter()
-            .find(|ground| ground.surface == Surface::Composer)
-            .map(|ground| ground.top);
-        grounds.retain(|ground| match ground.surface {
-            Surface::Message(_) => area.is_some_and(|area| {
-                let floor = composer_top.unwrap_or(f32::from(area.bottom()));
-                ground.top >= f32::from(area.top()) + 2. && ground.top <= floor - 24.
-            }),
-            _ => true,
-        });
-        self.anchors.retain(|surface, anchor| {
-            current(surface, anchor) || frame.saturating_sub(anchor.frame) < 600
-        });
-        let sim = self.sim.as_mut().expect("ticked above");
-        sim.area = area;
-        sim.tab_bottom = tab_bottom;
-        sim.step(&grounds);
-        if !self.covered {
-            sim.ornaments.paint(&framed, area, frame, window);
-            paint::front(sim, &grounds, bounds, window);
-        }
-        for image in sim.frost.take_stale().into_iter().chain(sim.ornaments.sweep(frame)) {
+        for image in self.frost.take_stale().into_iter().chain(self.ornaments.sweep(frame)) {
             let _ = window.drop_image(image);
         }
-        self.frame += 1;
     }
-}
 
-/// A surface snow can settle on this frame.
-#[derive(Clone, Copy)]
-struct Ground {
-    surface: Surface,
-    left: f32,
-    top: f32,
-    width: f32,
+    pub(crate) fn set_thinking(&mut self, on: bool) {
+        self.think_target = if on { 1. } else { 0. };
+    }
+
+    pub(crate) fn complete(&mut self) {
+        self.aurora = 1.;
+        self.wave = Some(-0.2);
+    }
+
+    pub(crate) fn into_images(self) -> Vec<Arc<RenderImage>> {
+        self.crystals
+            .into_iter()
+            .chain(self.ornaments.into_images())
+            .chain(self.frost.into_images())
+            .collect()
+    }
 }
 
 /// The snow lying on one surface, as heights in 2px columns.
 struct Pack {
     heights: Vec<f32>,
+    mesh: Option<paint::CapMesh>,
     depth: f32,
     spill: [f32; 2],
     left: f32,
@@ -498,11 +189,12 @@ struct Icicle {
     growing: bool,
     /// Seconds of warmth from the pointer: the ice thins, runs, then snaps.
     heat: f32,
+    mesh: Option<paint::IceMesh>,
 }
 
 impl Icicle {
     fn new(x: f32, length: f32, reach: f32, width: f32, bend: f32, drip: f32, growing: bool) -> Self {
-        Self { x, length, reach, width, bend, drip, growing, heat: 0. }
+        Self { x, length, reach, width, bend, drip, growing, heat: 0., mesh: None }
     }
 }
 
@@ -536,10 +228,9 @@ struct Crack {
     healed: bool,
 }
 
-struct Sim {
+pub(crate) struct Sim {
     rng: Rng,
     last: Instant,
-    ticked: Option<u64>,
     dt: f32,
     t: f32,
     size: (f32, f32),
@@ -548,6 +239,7 @@ struct Sim {
     bits: Vec<Bit>,
     glints: Vec<Glint>,
     icicles: Vec<Icicle>,
+    ridge: Option<paint::RidgeMesh>,
     icicle_width: f32,
     shards: Vec<Shard>,
     beads: Vec<Bead>,
@@ -569,7 +261,7 @@ struct Sim {
 }
 
 impl Sim {
-    fn new(size: (f32, f32)) -> Self {
+    pub(crate) fn new(size: (f32, f32)) -> Self {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos() as u64)
@@ -577,7 +269,6 @@ impl Sim {
         let mut sim = Self {
             rng: Rng::new(seed),
             last: Instant::now(),
-            ticked: None,
             dt: 0.,
             t: 0.,
             size,
@@ -586,6 +277,7 @@ impl Sim {
             bits: Vec::new(),
             glints: Vec::new(),
             icicles: Vec::new(),
+            ridge: None,
             icicle_width: 0.,
             shards: Vec::new(),
             beads: Vec::new(),
@@ -679,7 +371,7 @@ impl Sim {
         0.2 + gust * 0.32 + self.think * 2.1
     }
 
-    fn tick(&mut self, size: (f32, f32), window: &Window) {
+    pub(crate) fn tick(&mut self, size: (f32, f32), window: &Window) {
         let now = Instant::now();
         self.dt = (now - self.last).as_secs_f32().min(0.05);
         self.last = now;
@@ -737,7 +429,7 @@ impl Sim {
     fn settle_packs(&mut self, grounds: &[Ground]) {
         let now = Instant::now();
         for ground in grounds {
-            let depth = ground.surface.depth();
+            let depth = depth(ground.surface);
             let columns = (ground.width / COLUMN).ceil().max(1.) as usize;
             let fresh = match ground.surface {
                 Surface::Message(row) => {
@@ -759,6 +451,7 @@ impl Sim {
                         }
                     })
                     .collect(),
+                mesh: None,
                 depth,
                 spill: [0.; 2],
                 left: ground.left,
@@ -792,8 +485,12 @@ impl Sim {
                 }
             }
         }
-        self.packs
-            .retain(|_, pack| now.duration_since(pack.seen) < Duration::from_secs(20));
+        self.packs.retain(|_, pack| {
+            if pack.seen != now {
+                pack.mesh = None;
+            }
+            now.duration_since(pack.seen) < Duration::from_secs(20)
+        });
     }
 
     fn step_flakes(&mut self, grounds: &[Ground], k: f32) {
@@ -1088,7 +785,7 @@ impl Sim {
         }
     }
 
-    fn tool_call(&mut self) {
+    pub(crate) fn tool_call(&mut self) {
         let Some(bottom) = self.tab_bottom else {
             return;
         };
@@ -1124,7 +821,7 @@ impl Sim {
         }
     }
 
-    fn crack(&mut self) {
+    pub(crate) fn crack(&mut self) {
         let (width, height) = self.size;
         let (left, top, w, h) = self.area.map_or((0., 0., width, height), |area| {
             (

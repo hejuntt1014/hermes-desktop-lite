@@ -427,6 +427,44 @@ impl Desktop {
         )
     }
 
+    fn cache_deadline(&self) -> Option<i64> {
+        self.sessions.get(self.selected.as_ref()?)?.cache_warm_until
+    }
+
+    pub(super) fn schedule_cache_tick(&mut self, cx: &mut Context<Self>) {
+        let now = Utc::now().timestamp_millis();
+        let Some(left) = self.cache_deadline()
+            .map(|deadline| deadline.saturating_mul(1000).saturating_sub(now))
+            .filter(|left| *left > 0)
+        else {
+            self.cache_tick = None;
+            return;
+        };
+        // Wake at the next displayed minute, including the transition to cold.
+        let delay = (left - 1) % 60_000 + 1;
+        let next = now + delay;
+        if self.cache_tick.as_ref().is_some_and(|(at, _)| *at == next) {
+            return;
+        }
+        self.cache_tick = Some((next, cx.spawn(async move |owner, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(delay as u64 + 1)).await;
+            let _ = owner.update(cx, |_, cx| cx.notify());
+        })));
+    }
+
+    pub(super) fn prompt_cache_badge(&self) -> Option<AnyElement> {
+        let remaining = self.cache_deadline()?.saturating_sub(Utc::now().timestamp());
+        let label = if remaining > 0 {
+            let minutes = (remaining - 1) / 60 + 1;
+            crate::i18n::format_text!("缓存 · {minutes} 分钟", "Cache · {minutes}m")
+        } else {
+            crate::i18n::format_text!("缓存已冷却", "Cache cold")
+        };
+        Some(div().flex_none().px_1().text_size(px(11.))
+            .text_color(ink(if remaining > 0 { 0x427762 } else { MUTED }))
+            .child(label).into_any_element())
+    }
+
     pub(super) fn codex_quota(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self
             .shown_model()

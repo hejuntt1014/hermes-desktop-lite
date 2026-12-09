@@ -114,6 +114,10 @@ Lite 自带一只桌面宠物「小可酱」。她不只是会动的贴图：每
 
 需要 Rust 1.100（由 `rust-toolchain.toml` 固定）。
 
+在 Windows 上试界面时，在本目录运行 `cargo build-ui-windows`。它使用增量缓存和 Rust 自带的链接器，生成 `target/debug/hermes-desktop-lite.exe`。需要用调试器查看变量时，使用 `cargo build --locked`。
+
+发布版使用 Cargo 的 `release` 配置。
+
 ```sh
 cargo build --release
 ```

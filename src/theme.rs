@@ -18,13 +18,26 @@ pub enum Preset {
     Paper,
     Terminal,
     Winter,
+    Frost,
+    Spring,
+    Summer,
+    Autumn,
+    Kawaii,
+    Xiaoke,
+    Abyss,
 }
 
-/// A live effect a theme layers over the window (see `winter.rs`).
+/// A live effect a theme layers over the window (see `ambience.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Effect {
     Winter,
+    Spring,
+    Summer,
+    Autumn,
+    Kawaii,
+    Xiaoke,
+    Abyss,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -79,12 +92,19 @@ pub struct Palette {
 }
 
 impl Preset {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 12] = [
         Self::Default,
         Self::Pink,
         Self::Paper,
         Self::Terminal,
         Self::Winter,
+        Self::Frost,
+        Self::Spring,
+        Self::Summer,
+        Self::Autumn,
+        Self::Kawaii,
+        Self::Xiaoke,
+        Self::Abyss,
     ];
 
     pub fn id(self) -> &'static str {
@@ -94,6 +114,13 @@ impl Preset {
             Self::Paper => "paper",
             Self::Terminal => "terminal",
             Self::Winter => "winter",
+            Self::Frost => "frost",
+            Self::Spring => "spring",
+            Self::Summer => "summer",
+            Self::Autumn => "autumn",
+            Self::Kawaii => "kawaii",
+            Self::Xiaoke => "xiaoke",
+            Self::Abyss => "abyss",
         }
     }
 
@@ -102,7 +129,7 @@ impl Preset {
     }
 
     pub fn appearance(self) -> Appearance {
-        if matches!(self, Self::Terminal | Self::Winter) {
+        if matches!(self, Self::Terminal | Self::Winter | Self::Frost | Self::Xiaoke | Self::Abyss) {
             Appearance::Dark
         } else {
             Appearance::Light
@@ -116,11 +143,27 @@ impl Preset {
             Self::Paper => tr("纸黄"),
             Self::Terminal => tr("蓝调时刻"),
             Self::Winter => tr("冬夜"),
+            Self::Frost => tr("晴雪"),
+            Self::Spring => tr("春樱"),
+            Self::Summer => tr("夏日"),
+            Self::Autumn => tr("金秋"),
+            Self::Kawaii => tr("甜梦"),
+            Self::Xiaoke => tr("小克"),
+            Self::Abyss => tr("深海"),
         }
     }
 
     pub fn effect(self) -> Option<Effect> {
-        (self == Self::Winter).then_some(Effect::Winter)
+        match self {
+            Self::Winter | Self::Frost => Some(Effect::Winter),
+            Self::Spring => Some(Effect::Spring),
+            Self::Summer => Some(Effect::Summer),
+            Self::Autumn => Some(Effect::Autumn),
+            Self::Kawaii => Some(Effect::Kawaii),
+            Self::Xiaoke => Some(Effect::Xiaoke),
+            Self::Abyss => Some(Effect::Abyss),
+            Self::Default | Self::Pink | Self::Paper | Self::Terminal => None,
+        }
     }
 
     pub fn palette(self) -> Palette {
@@ -203,7 +246,7 @@ impl Preset {
             },
             // Snow at dusk: blue-violet fading to rose, white text, ice-blue light.
             Self::Winter => Palette {
-                canvas: 0x464c7e,
+                canvas: 0x5a608c,
                 surface: 0x5a5888,
                 chrome: 0x3f4373,
                 line: 0x8a84b6,
@@ -217,6 +260,146 @@ impl Preset {
                 positive: 0x9be3c4,
                 warning: 0xf0cf8e,
                 danger: 0xffb3bd,
+                sidebar: None,
+                composer: None,
+                code: None,
+            },
+            // 冬夜 without the rose: cold navy to periwinkle, white text, ice-blue light.
+            Self::Frost => Palette {
+                canvas: 0x4a5f8f,
+                surface: 0x4b5c8c,
+                chrome: 0x34466f,
+                line: 0x7d92c2,
+                selection: 0x5c74ac,
+                message: 0x627aae,
+                accent: 0xb9dcff,
+                primary: 0x6f93d8,
+                foreground: 0xf4f8ff,
+                muted: 0xbfcce6,
+                link: 0xc6e0ff,
+                positive: 0x9be3c4,
+                warning: 0xf0cf8e,
+                danger: 0xffb3bd,
+                sidebar: None,
+                composer: None,
+                code: None,
+            },
+            // Cherry blossom morning: blush pink glass, plum-brown ink.
+            Self::Spring => Palette {
+                canvas: 0xfdf3f6,
+                surface: 0xfff9fb,
+                chrome: 0xf8e3ea,
+                line: 0xedc6d3,
+                selection: 0xf9d9e4,
+                message: 0xfde6ee,
+                accent: 0xe07a9b,
+                primary: 0xc2557c,
+                foreground: 0x4a3440,
+                muted: 0x86677a,
+                link: 0xbf4f78,
+                positive: 0x3c8c66,
+                warning: 0xa8732a,
+                danger: 0xb8434f,
+                sidebar: None,
+                composer: None,
+                code: None,
+            },
+            // A seaside afternoon: sky glass, deep sea ink.
+            Self::Summer => Palette {
+                canvas: 0xf1f9fd,
+                surface: 0xfafdff,
+                chrome: 0xdcf0f9,
+                line: 0xb6dbee,
+                selection: 0xcfe9f7,
+                message: 0xe1f3fc,
+                accent: 0x2a9ed8,
+                primary: 0x1a76b3,
+                foreground: 0x163345,
+                muted: 0x52718a,
+                link: 0x1872ad,
+                positive: 0x23866a,
+                warning: 0xae7710,
+                danger: 0xc2473f,
+                sidebar: None,
+                composer: None,
+                code: None,
+            },
+            // A golden park in autumn: warm parchment glass, chestnut ink.
+            Self::Autumn => Palette {
+                canvas: 0xfbf1e4,
+                surface: 0xfff8ee,
+                chrome: 0xf3dfc4,
+                line: 0xe1c29b,
+                selection: 0xf3d9ba,
+                message: 0xf8e4cb,
+                accent: 0xd06c28,
+                primary: 0xa64e1b,
+                foreground: 0x442e1d,
+                muted: 0x7c5f46,
+                link: 0xa64e1b,
+                positive: 0x4d7d3a,
+                warning: 0xa8651a,
+                danger: 0xb33b2e,
+                sidebar: None,
+                composer: None,
+                code: None,
+            },
+            // Pastel sky with candy: lavender glass, berry ink.
+            Self::Kawaii => Palette {
+                canvas: 0xfaf3ff,
+                surface: 0xfff9ff,
+                chrome: 0xf0e2fb,
+                line: 0xe0c6f2,
+                selection: 0xf6d7ef,
+                message: 0xfde4f3,
+                accent: 0xee6aae,
+                primary: 0xad58d4,
+                foreground: 0x4a3358,
+                muted: 0x876c99,
+                link: 0xa94fcf,
+                positive: 0x3c9a7c,
+                warning: 0xb47a1f,
+                danger: 0xd0486b,
+                sidebar: None,
+                composer: None,
+                code: None,
+            },
+            // A night sky that thinks: smoked indigo glass, warm starlight ink.
+            Self::Xiaoke => Palette {
+                canvas: 0x221f2e,
+                surface: 0x2b2739,
+                chrome: 0x1c1a27,
+                line: 0x4d4659,
+                selection: 0x3f3752,
+                message: 0x383149,
+                accent: 0xe8a36b,
+                primary: 0xc27449,
+                foreground: 0xf4ede4,
+                muted: 0xbdb1bf,
+                link: 0xf2bd8c,
+                positive: 0x9fd8b5,
+                warning: 0xf0cf8e,
+                danger: 0xff9e95,
+                sidebar: None,
+                composer: None,
+                code: None,
+            },
+            // Under the sea: deep teal glass, pale aqua ink, glowing cyan.
+            Self::Abyss => Palette {
+                canvas: 0x0d2a3b,
+                surface: 0x12344a,
+                chrome: 0x0a2232,
+                line: 0x2c5a70,
+                selection: 0x1d4a62,
+                message: 0x174159,
+                accent: 0x5fe3d6,
+                primary: 0x2a9db0,
+                foreground: 0xe8fbff,
+                muted: 0xa3c7d3,
+                link: 0x8beee6,
+                positive: 0x8ee6b8,
+                warning: 0xf2d38c,
+                danger: 0xff9fa6,
                 sidebar: None,
                 composer: None,
                 code: None,

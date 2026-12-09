@@ -8,12 +8,12 @@ use std::{
 };
 
 use gpui::{
-    BoxShadow, Corners, Hsla, PathBuilder, Pixels, RenderImage, Window, fill, hsla,
+    BoxShadow, Corners, Hsla, Path, PathBuilder, Pixels, RenderImage, Window, fill, hsla,
     linear_color_stop, linear_gradient, point, px, size,
 };
 use image::{Frame, RgbaImage};
 
-use super::{BitKind, COLUMN, Ground, Kind, Sim};
+use super::{BitKind, COLUMN, Ground, Kind, Pack, Sim};
 
 type Bounds = gpui::Bounds<Pixels>;
 
@@ -105,7 +105,11 @@ fn aurora(sim: &Sim, window: &mut Window) {
 pub(super) fn front(sim: &mut Sim, grounds: &[Ground], bounds: Bounds, window: &mut Window) {
     icicles(sim, window);
     for ground in grounds {
-        cap(sim, ground, window);
+        if let Some(pack) = sim.packs.get_mut(&ground.surface)
+            && let Some(mesh) = CapMesh::for_pack(pack, ground)
+        {
+            mesh.paint(window);
+        }
     }
     for glint in &sim.glints {
         let shine = (glint.life * PI).sin();
@@ -144,123 +148,271 @@ pub(super) fn front(sim: &mut Sim, grounds: &[Ground], bounds: Bounds, window: &
     }
 }
 
-fn icicles(sim: &Sim, window: &mut Window) {
+fn icicles(sim: &mut Sim, window: &mut Window) {
     let Some(bottom) = sim.tab_bottom else {
         return;
     };
     let width = sim.size.0;
-    let mut ridge = PathBuilder::fill();
-    ridge.move_to(point(px(0.), px(bottom)));
-    let mut x = 0.;
-    while x <= width {
-        let y = bottom + 1.6 + (x * 0.07).sin() * 0.9 + (x * 0.23).sin() * 0.6;
-        ridge.line_to(point(px(x), px(y)));
-        x += 6.;
+    if !sim.ridge.as_ref().is_some_and(|ridge| ridge.width == width && ridge.bottom == bottom) {
+        sim.ridge = Some(RidgeMesh::new(width, bottom));
     }
-    ridge.line_to(point(px(width), px(bottom)));
-    ridge.close();
-    if let Ok(path) = ridge.build() {
-        window.paint_path(path, snow(0.55));
+    if let Some(path) = sim.ridge.as_ref().and_then(|ridge| ridge.path.as_ref()) {
+        window.paint_path(path.clone(), snow(0.55));
     }
-    for icicle in &sim.icicles {
+    for icicle in &mut sim.icicles {
         if icicle.length < 1. {
             continue;
         }
         // Warm ice turns glassy: clearer and wetter.
         let wet = icicle.heat.min(1.);
-        let tip = ice(window, icicle.x, bottom, icicle.length, icicle.width, icicle.bend, wet);
+        let shape = IceShape {
+            x: icicle.x, top: bottom, length: icicle.length, width: icicle.width, bend: icicle.bend,
+        };
+        IceMesh::for_shape(&mut icicle.mesh, shape).paint(window, wet);
+        let tip = shape.tip();
         if (icicle.length > 8. || wet > 0.) && icicle.drip > 0.18 {
             disc(window, tip.0, tip.1 + icicle.drip, icicle.drip * 1.7, hsla(0.58, 0.8, 0.92, 0.75));
         }
     }
     for shard in &sim.shards {
-        ice(window, shard.x, shard.top, shard.length, shard.width, shard.bend, 0.5);
+        IcePaths::new(IceShape {
+            x: shard.x, top: shard.top, length: shard.length, width: shard.width, bend: shard.bend,
+        }).paint(window, 0.5);
     }
 }
 
-/// One tapered spike of ice hanging from `(x, top)`; returns its tip.
-fn ice(window: &mut Window, x: f32, top: f32, length: f32, w: f32, bend: f32, wet: f32) -> (f32, f32) {
-    let tip = (x + bend, top + length);
-    let mut body = PathBuilder::fill();
-    body.move_to(point(px(x - w), px(top)));
-    body.curve_to(point(px(tip.0), px(tip.1)), point(px(x - w * 0.3), px(top + length * 0.55)));
-    body.curve_to(point(px(x + w), px(top)), point(px(x + w * 0.35), px(top + length * 0.55)));
-    body.close();
-    if let Ok(path) = body.build() {
-        window.paint_path(
-            path,
-            linear_gradient(
-                180.,
-                linear_color_stop(hsla(0.58, 0.8, 0.96, 0.92 - wet * 0.3), 0.),
-                linear_color_stop(hsla(0.6, 0.75, 0.84, 0.5 - wet * 0.2), 1.),
-            ),
-        );
-    }
-    let mut shine = PathBuilder::stroke(px(0.7));
-    shine.move_to(point(px(x - w * 0.45), px(top + 2.)));
-    shine.curve_to(
-        point(px(tip.0 - 0.3), px(top + length * 0.8)),
-        point(px(x - w * 0.2), px(top + length * 0.4)),
-    );
-    if let Ok(path) = shine.build() {
-        window.paint_path(path, hsla(0., 0., 1., 0.75 + wet * 0.2));
-    }
-    tip
+pub(super) struct RidgeMesh {
+    width: f32,
+    bottom: f32,
+    path: Option<Path<Pixels>>,
 }
 
-/// The snow lying on one surface: a soft shadow line, the body shaded from
-/// bright top to cool underside, and a bright crest.
-fn cap(sim: &Sim, ground: &Ground, window: &mut Window) {
-    let Some(pack) = sim.packs.get(&ground.surface) else {
-        return;
-    };
-    if pack.heights.iter().all(|height| *height <= 0.25) {
-        return;
-    }
-    let outline = |lift: f32| {
-        let mut builder = PathBuilder::fill();
-        builder.move_to(point(px(ground.left), px(ground.top + 1.5 + lift)));
-        for (column, height) in pack.heights.iter().enumerate() {
-            let x = ground.left + column as f32 * COLUMN + 1.;
-            builder.line_to(point(px(x), px(ground.top + 1. + lift - height)));
+impl RidgeMesh {
+    fn new(width: f32, bottom: f32) -> Self {
+        let mut ridge = PathBuilder::fill();
+        ridge.move_to(point(px(0.), px(bottom)));
+        let mut x = 0.;
+        while x <= width {
+            let y = bottom + 1.6 + (x * 0.07).sin() * 0.9 + (x * 0.23).sin() * 0.6;
+            ridge.line_to(point(px(x), px(y)));
+            x += 6.;
         }
-        builder.line_to(point(px(ground.left + ground.width), px(ground.top + 1.5 + lift)));
-        builder.close();
-        builder.build()
-    };
-    if let Ok(path) = outline(1.8) {
-        window.paint_path(path, hsla(0.62, 0.5, 0.05, 0.35));
+        ridge.line_to(point(px(width), px(bottom)));
+        ridge.close();
+        Self { width, bottom, path: ridge.build().ok() }
     }
-    if let Ok(path) = outline(0.) {
-        window.paint_path(
-            path,
-            linear_gradient(
-                180.,
-                linear_color_stop(hsla(0.6, 0.6, 1., 1.), 0.),
-                linear_color_stop(hsla(0.59, 0.6, 0.84, 1.), 1.),
-            ),
-        );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct IceShape {
+    x: f32,
+    top: f32,
+    length: f32,
+    width: f32,
+    bend: f32,
+}
+
+impl IceShape {
+    fn tip(self) -> (f32, f32) {
+        (self.x + self.bend, self.top + self.length)
     }
-    let mut crest = PathBuilder::stroke(px(0.8));
-    let mut drawing = false;
-    for (column, height) in pack.heights.iter().enumerate() {
-        let at = point(
-            px(ground.left + column as f32 * COLUMN + 1.),
-            px(ground.top + 1. - height),
+}
+
+pub(super) struct IceMesh {
+    shape: IceShape,
+    paths: Option<IcePaths>,
+}
+
+impl IceMesh {
+    fn for_shape(cache: &mut Option<Self>, shape: IceShape) -> IcePaths {
+        if let Some(previous) = cache
+            && previous.shape == shape
+        {
+            return previous.paths.get_or_insert_with(|| IcePaths::new(shape)).clone();
+        }
+        // Growing and falling ice usually has new geometry every frame.
+        *cache = Some(Self { shape, paths: None });
+        IcePaths::new(shape)
+    }
+}
+
+/// The wetness tint can change without rebuilding the spike and its highlight.
+#[derive(Clone)]
+struct IcePaths {
+    body: Option<Path<Pixels>>,
+    shine: Option<Path<Pixels>>,
+}
+
+impl IcePaths {
+    fn new(shape: IceShape) -> Self {
+        let IceShape { x, top, length, width: w, .. } = shape;
+        let tip = shape.tip();
+        let mut body = PathBuilder::fill();
+        body.move_to(point(px(x - w), px(top)));
+        body.curve_to(point(px(tip.0), px(tip.1)), point(px(x - w * 0.3), px(top + length * 0.55)));
+        body.curve_to(point(px(x + w), px(top)), point(px(x + w * 0.35), px(top + length * 0.55)));
+        body.close();
+
+        let mut shine = PathBuilder::stroke(px(0.7));
+        shine.move_to(point(px(x - w * 0.45), px(top + 2.)));
+        shine.curve_to(
+            point(px(tip.0 - 0.3), px(top + length * 0.8)),
+            point(px(x - w * 0.2), px(top + length * 0.4)),
         );
-        if *height > 0.4 {
-            if drawing {
-                crest.line_to(at);
-            } else {
-                crest.move_to(at);
+        Self { body: body.build().ok(), shine: shine.build().ok() }
+    }
+
+    fn paint(self, window: &mut Window, wet: f32) {
+        if let Some(path) = self.body {
+            window.paint_path(
+                path,
+                linear_gradient(
+                    180.,
+                    linear_color_stop(hsla(0.58, 0.8, 0.96, 0.92 - wet * 0.3), 0.),
+                    linear_color_stop(hsla(0.6, 0.75, 0.84, 0.5 - wet * 0.2), 1.),
+                ),
+            );
+        }
+        if let Some(path) = self.shine {
+            window.paint_path(path, hsla(0., 0., 1., 0.75 + wet * 0.2));
+        }
+    }
+}
+
+pub(super) struct CapMesh {
+    placement: (f32, f32, f32),
+    heights: Vec<f32>,
+    paths: Option<Box<CapPaths>>,
+}
+
+impl CapMesh {
+    fn for_pack(pack: &mut Pack, ground: &Ground) -> Option<CapPaths> {
+        if pack.heights.iter().all(|height| *height <= 0.25) {
+            pack.mesh = None;
+            return None;
+        }
+        let placement = (ground.left, ground.top, ground.width);
+        let paths = match &mut pack.mesh {
+            Some(cache) if cache.placement == placement && cache.heights == pack.heights => {
+                let paths = cache.paths.get_or_insert_with(|| {
+                    Box::new(CapPaths::new(ground, &pack.heights))
+                });
+                return Some(paths.as_ref().clone());
             }
-            drawing = true;
-        } else {
-            drawing = false;
+            Some(cache) => {
+                cache.placement = placement;
+                cache.heights.clone_from(&pack.heights);
+                &mut cache.paths
+            }
+            slot => &mut slot.insert(Self {
+                placement,
+                heights: pack.heights.clone(),
+                paths: None,
+            }).paths,
+        };
+        // Scrolling or changing accumulation owns the new paths for this frame.
+        *paths = None;
+        Some(CapPaths::new(ground, &pack.heights))
+    }
+}
+
+#[derive(Clone)]
+struct CapPaths {
+    shadow: Option<Path<Pixels>>,
+    body: Option<Path<Pixels>>,
+    crest: Option<Path<Pixels>>,
+}
+
+impl CapPaths {
+    /// A soft shadow line, the shaded snow body, and a bright crest.
+    fn new(ground: &Ground, heights: &[f32]) -> Self {
+        let outline = |lift: f32| {
+            let mut builder = PathBuilder::fill();
+            // The base sits on the zero-height line so bare stretches draw nothing.
+            builder.move_to(point(px(ground.left), px(ground.top + 1. + lift)));
+            for (column, height) in heights.iter().enumerate() {
+                let x = ground.left + column as f32 * COLUMN + 1.;
+                builder.line_to(point(px(x), px(ground.top + 1. + lift - height)));
+            }
+            builder.line_to(point(px(ground.left + ground.width), px(ground.top + 1. + lift)));
+            builder.close();
+            builder.build()
+        };
+        let mut crest = PathBuilder::stroke(px(0.8));
+        let mut drawing = false;
+        for (column, height) in heights.iter().enumerate() {
+            let at = point(
+                px(ground.left + column as f32 * COLUMN + 1.),
+                px(ground.top + 1. - height),
+            );
+            if *height > 0.4 {
+                if drawing {
+                    crest.line_to(at);
+                } else {
+                    crest.move_to(at);
+                }
+                drawing = true;
+            } else {
+                drawing = false;
+            }
+        }
+        Self {
+            shadow: outline(1.).ok(),
+            body: outline(0.).ok(),
+            crest: crest.build().ok(),
         }
     }
-    if let Ok(path) = crest.build() {
-        window.paint_path(path, hsla(0., 0., 1., 0.95));
+
+    fn paint(self, window: &mut Window) {
+        if let Some(path) = self.shadow {
+            window.paint_path(path, hsla(0.62, 0.5, 0.2, 0.18));
+        }
+        if let Some(path) = self.body {
+            window.paint_path(
+                path,
+                linear_gradient(
+                    180.,
+                    linear_color_stop(hsla(0.6, 0.6, 1., 1.), 0.),
+                    linear_color_stop(hsla(0.59, 0.6, 0.84, 1.), 1.),
+                ),
+            );
+        }
+        if let Some(path) = self.crest {
+            window.paint_path(path, hsla(0., 0., 1., 0.95));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn snow_cap_tracks_layout_and_accumulation() {
+        let mut ground = Ground { surface: super::super::Surface::Composer, left: 18.25, top: 43.75, width: 60. };
+        let mut pack = Pack {
+            heights: vec![4.; 30],
+            mesh: None,
+            depth: 11.,
+            spill: [0.; 2],
+            left: ground.left,
+            top: Some(ground.top),
+            seen: Instant::now(),
+        };
+        let bounds = |pack: &mut Pack, ground: &Ground| {
+            CapMesh::for_pack(pack, ground).unwrap().body.as_ref().unwrap().bounds
+        };
+        let original = bounds(&mut pack, &ground);
+        assert_eq!(bounds(&mut pack, &ground), original);
+        assert_eq!(bounds(&mut pack, &ground), original);
+        ground.top += 12.;
+        let moved = bounds(&mut pack, &ground);
+        assert_ne!(original, moved);
+        pack.heights[15] += 3.;
+        assert_ne!(bounds(&mut pack, &ground), moved);
+        pack.heights.fill(0.);
+        assert!(CapMesh::for_pack(&mut pack, &ground).is_none());
     }
 }
 

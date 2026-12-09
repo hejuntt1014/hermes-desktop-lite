@@ -1,3 +1,12 @@
 [target.x86_64-pc-windows-msvc]
 # The LiveKit WebRTC archive is built with the static MSVC runtime.
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[alias]
+# Use Rust's bundled linker only for the Windows UI executable.
+build-ui-windows = [
+    "rustc", "--locked", "--bin", "hermes-desktop-lite",
+    "--config", "profile.dev.package.hermes-desktop-lite.debug=false",
+    "--", "-C", "linker=rust-lld", "-C", "linker-flavor=lld-link",
+    "-C", "link-arg=/DEBUG:NONE",
+]

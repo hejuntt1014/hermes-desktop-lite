@@ -1,8 +1,8 @@
-//! The main window's root view. With the 冬夜 theme's motion on, it paints
-//! the workspace background and the winter scene's back layer, then the
-//! desktop from its view cache, then the scene's front layer. Animating
-//! notifies only the front layer, so each frame repaints the two layers and
-//! replays the desktop instead of laying the whole interface out again.
+//! The main window's root view. With a live theme's motion on, it paints the
+//! theme's backdrop and the weather's back layer, then the desktop from its
+//! view cache, then the weather's front layer. Animating notifies only the
+//! front layer, so each frame repaints the two layers and replays the
+//! desktop instead of laying the whole interface out again.
 
 use gpui::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, StyleRefinement, Styled,
@@ -13,13 +13,13 @@ use super::Desktop;
 
 pub struct Stage {
     desktop: Entity<Desktop>,
-    front: Entity<crate::winter::Layer>,
+    front: Entity<crate::ambience::Layer>,
     _visibility: Subscription,
 }
 
 impl Stage {
     pub fn new(desktop: Entity<Desktop>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let front = cx.new(|_| crate::winter::Layer);
+        let front = cx.new(|_| crate::ambience::Layer);
         // The front layer stops animating while the window cannot be seen.
         let wake = front.downgrade();
         let visibility = window.observe_window_visibility(move |visibility, _, cx| {
@@ -32,18 +32,18 @@ impl Stage {
 }
 
 impl Render for Stage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let desktop = self.desktop.read(cx);
-        let winter = desktop.winter_on();
-        crate::winter::set_enabled(winter);
-        if !winter {
+        let effect = desktop.ambient_effect();
+        crate::ambience::set_effect(effect, window);
+        let Some(effect) = effect else {
             return div().size_full().child(self.desktop.clone());
-        }
+        };
         div()
             .size_full()
             .relative()
-            .child(desktop.winter_backdrop())
-            .child(crate::winter::back_layer())
+            .child(desktop.ambient_backdrop(effect))
+            .child(crate::ambience::back_layer())
             .child(self.desktop.clone().cached(StyleRefinement::default().size_full()))
             .child(self.front.clone())
     }

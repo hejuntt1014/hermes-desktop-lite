@@ -318,13 +318,13 @@ impl<'a> TranscriptImages<'a> {
         )
     }
 
-    pub(super) fn tool_thumbnail(
+    pub(super) fn tool_thumbnails(
         &self,
-        image: &ChatImage,
+        images: &[ChatImage],
         entity: &Entity<Desktop>,
         app: &mut App,
     ) -> Option<Div> {
-        self.sized_strip(std::slice::from_ref(image), (64., 42.), true, entity, app)
+        self.sized_strip(images, (64., 42.), true, entity, app)
     }
 
     fn sized_strip(
@@ -342,7 +342,8 @@ impl<'a> TranscriptImages<'a> {
         let mut strip = div()
             .w_full()
             .flex()
-            .flex_col()
+            .when(compact, |strip| strip.flex_wrap())
+            .when(!compact, |strip| strip.flex_col())
             .items_start()
             .gap_2()
             .pt_1();
@@ -417,6 +418,7 @@ impl<'a> TranscriptImages<'a> {
                 .w(px(width))
                 .h(px(height))
                 .max_w_full()
+                .when(compact, |card| card.flex_none())
                 .rounded(px(4.))
                 .bg(rgb(0xf3f5f8))
                 .flex()

@@ -461,6 +461,7 @@ pub struct Session {
     pub effort_on_wire: SharedString,
     pub speed: SharedString,
     pub context: Option<ContextUsage>,
+    pub cache_warm_until: Option<i64>,
     pub next_model: Option<ModelChoice>,
     pub next_effort: Option<String>,
     pub rows: Vec<Row>,
@@ -501,6 +502,10 @@ pub struct Session {
     segment: Option<u64>,
     turn: String,
     missing_prompt: Option<(u64, usize)>,
+    /// The running admission the last pending list named, with its row: a
+    /// canonical `message.start` carries no text, and a re-attach clears the
+    /// queue that held it before its replay reaches that start.
+    started_input: Option<(String, Value)>,
 }
 
 impl Session {
@@ -590,6 +595,7 @@ impl Session {
         let same_runtime = self.runtime == string(response, "session_id");
         if !same_runtime {
             self.activity = Default::default();
+            self.cache_warm_until = None;
         }
         self.runtime = string(response, "session_id").to_owned();
         self.update_workspace(&response["info"]);
@@ -922,6 +928,7 @@ impl Session {
         };
         self.queued.clear();
         self.unknown.clear();
+        self.started_input = None;
         for item in pending {
             let id = string(item, "admission_id").to_owned();
             let body = string(item, "text").to_owned().into();
@@ -938,6 +945,7 @@ impl Session {
                     );
                 }
                 "started" if item["steering"] != true => {
+                    self.started_input = Some((id.clone(), item.clone()));
                     if let Some(sequence) = self.missing_prompt_sequence() {
                         self.supply_turn_prompt(sequence, string(item, "text"), item);
                     }
@@ -1063,11 +1071,20 @@ impl Session {
                     .as_str()
                     .or_else(|| payload["admission_id"].as_str());
                 let queued = self.take_queued(id.unwrap_or_default());
+                let started = self
+                    .started_input
+                    .take()
+                    .filter(|(started, _)| id.is_some_and(|id| id == started))
+                    .map(|(_, row)| row);
                 let given = string(payload, "text");
-                let user = if given.is_empty() {
-                    queued.as_ref().map_or("", |row| row.text.as_ref())
+                let (user, payload) = if !given.is_empty() {
+                    (given, payload)
+                } else if let Some(row) = &queued {
+                    (row.text.as_ref(), payload)
+                } else if let Some(row) = &started {
+                    (string(row, "text"), row)
                 } else {
-                    given
+                    ("", payload)
                 };
                 self.missing_prompt = (user.is_empty()
                     && !self.live.last().is_some_and(|last| last.prompt_text().is_some()))
@@ -1268,6 +1285,7 @@ impl Session {
             && provider != self.provider.as_ref()
         {
             self.context = None;
+            self.cache_warm_until = None;
         }
         if !info
             .as_object()
@@ -1294,6 +1312,7 @@ impl Session {
         if !model.is_empty() && model != self.model.as_ref() {
             self.model = model.to_owned().into();
             self.context = None;
+            self.cache_warm_until = None;
         }
     }
 
@@ -1304,6 +1323,14 @@ impl Session {
             !model.is_empty() && !self.model.is_empty() && model != self.model.as_ref()
         }) {
             return;
+        }
+        if let Some(deadline) = stats["cache_warm_until"].as_f64()
+            .or_else(|| value["prompt_cache_warm_until"].as_f64())
+        {
+            self.cache_warm_until = Some(deadline.ceil() as i64);
+        } else if stats["calls"].is_number() {
+            // Complete usage snapshots omit the deadline when this route no longer has a known window.
+            self.cache_warm_until = None;
         }
         let Some(used) = stats["context_used"]
             .as_u64()

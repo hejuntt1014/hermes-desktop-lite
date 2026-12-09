@@ -344,6 +344,48 @@ pub(super) enum ToolGroup {
     Commands,
     Reading,
     Search,
+    Skills,
+    Images,
+}
+
+#[cfg(test)]
+mod tool_group_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn consecutive_skill_loads_and_image_analyses_have_separate_foldable_rows() {
+        let tool = |name, done| Row::Tool(Tool::from_payload(&json!({"name": name}), done));
+        let mut session = Session::default();
+        let mut history = Vec::new();
+        for (index, name) in ["skill_view"; 8]
+            .into_iter()
+            .chain([
+                "terminal",
+                "execute_code",
+                "vision_analyze",
+                "vision_analyze",
+            ])
+            .enumerate()
+        {
+            let id = format!("call-{index}");
+            history.push(json!({"role": "assistant", "tool_calls": [
+                {"id": id, "function": {"name": name, "arguments": "{}"}}
+            ]}));
+            history.push(json!({"role": "tool", "tool_call_id": id, "content": "ok"}));
+        }
+        session.replace_history(Some(&history), None);
+        session.live.extend([
+            tool("vision_analyze", false),
+            Row::Notice("Separate activity".into()),
+            tool("vision_analyze", false),
+        ]);
+        let (items, _, _) = project(&session, false);
+        assert_eq!(
+            items.into_iter().map(|item| item.rows).collect::<Vec<_>>(),
+            [0..8, 8..10, 10..13, 13..14, 14..15]
+        );
+    }
 }
 
 pub(super) fn tool_group(tool: &Tool) -> Option<ToolGroup> {
@@ -351,12 +393,14 @@ pub(super) fn tool_group(tool: &Tool) -> Option<ToolGroup> {
         "terminal" | "execute_code" => Some(ToolGroup::Commands),
         "read_file" | "list_files" | "file_search" => Some(ToolGroup::Reading),
         "web_search" | "web_extract" => Some(ToolGroup::Search),
+        "skill_view" => Some(ToolGroup::Skills),
+        "vision_analyze" => Some(ToolGroup::Images),
         _ => None,
     }
 }
 
 impl ToolGroup {
-    pub(super) fn label(self, total: usize, pending: usize) -> String {
+    pub(super) fn label(self, total: usize, pending: usize, failed: usize) -> String {
         match (self, pending > 0) {
             (Self::Commands, false) => {
                 crate::i18n::format_text!("执行了 {total} 条命令", "Ran {total} command(s)")
@@ -380,6 +424,26 @@ impl ToolGroup {
                 "正在搜索 · {pending} / {total}",
                 "Searching · {pending} / {total}"
             ),
+            (Self::Skills, true) => crate::i18n::format_text!(
+                "正在加载技能 · {pending} / {total}",
+                "Loading skills · {pending} / {total}"
+            ),
+            (Self::Skills, false) if failed > 0 => {
+                crate::i18n::format_text!("技能加载 · {total} 项", "Skill loads · {total}")
+            }
+            (Self::Skills, false) => {
+                crate::i18n::format_text!("已加载 {total} 项技能", "Loaded {total} skills")
+            }
+            (Self::Images, true) => crate::i18n::format_text!(
+                "正在分析图片 · {pending} / {total}",
+                "Analyzing images · {pending} / {total}"
+            ),
+            (Self::Images, false) if failed > 0 => {
+                crate::i18n::format_text!("图片分析 · {total} 项", "Image analyses · {total}")
+            }
+            (Self::Images, false) => {
+                crate::i18n::format_text!("已分析 {total} 张图片", "Analyzed {total} images")
+            }
         }
     }
 }

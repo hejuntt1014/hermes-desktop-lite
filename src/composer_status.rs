@@ -452,7 +452,11 @@ impl Desktop {
             .text_size(px(12.))
             .text_color(ink(MUTED))
             .border_b_1()
-            .border_color(rgb(0xe0e6ee))
+            .border_color(if crate::ambience::enabled() {
+                gpui::hsla(0., 0., 1., 0.07)
+            } else {
+                rgb(0xe0e6ee).into()
+            })
             .child(
                 Button::new("composer-review")
                     .ghost()

@@ -1,0 +1,459 @@
+use super::Desktop;
+use super::view::{SURFACE, control, primary};
+use crate::settings::DeviceMode;
+use crate::theme::{ink, rgb};
+use crate::{device_exec, device_host::Host, gateway::Outgoing, i18n::text as tr};
+use gpui::{Context, Window, div, prelude::*, px};
+use gpui_component::WindowExt;
+use serde_json::{Value, json};
+use std::{cell::Cell, rc::Rc};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+type Sender = mpsc::UnboundedSender<Outgoing>;
+struct Grant {
+    session: String,
+    expiry: Instant,
+}
+struct Running {
+    session: String,
+    cancel: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Default)]
+pub(super) struct DeviceAccess {
+    pub supported: bool,
+    epoch: Uuid,
+    host: Option<Arc<Host>>,
+    prompt: bool,
+    grants: HashMap<String, Grant>,
+    running: HashMap<String, Running>,
+    #[cfg(windows)]
+    indicator: Option<crate::device_indicator::Indicator>,
+    #[cfg(windows)]
+    indicator_hide: Option<gpui::Task<()>>,
+    #[cfg(windows)]
+    screen_calls: usize,
+}
+
+fn answer(out: &Sender, id: Value, result: Value) {
+    let _ = out.send(json!({"jsonrpc":"2.0","id":id,"result":result}).into());
+}
+fn refuse(out: &Sender, id: Value, code: i32, message: &str) {
+    let _ =
+        out.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}).into());
+}
+fn field<'a>(p: &'a Value, key: &str) -> &'a str {
+    p[key].as_str().unwrap_or("")
+}
+
+fn device_dialog(
+    window: &mut Window,
+    cx: &mut Context<Desktop>,
+    title: &'static str,
+    detail: String,
+    labels: Vec<&'static str>,
+    accent: usize,
+    cancel: usize,
+    enter: usize,
+) -> oneshot::Receiver<usize> {
+    let (send, receive) = oneshot::channel();
+    let response = Rc::new(Cell::new(Some(send)));
+    window.open_dialog(cx, move |dialog, window, _| {
+        let close = response.clone();
+        let confirm = response.clone();
+        let buttons = labels.iter().enumerate().map(|(index, &label)| {
+            let response = response.clone();
+            let button = if index == accent {
+                primary("device-dialog-primary", label, true)
+            } else {
+                control(("device-dialog-option", index), label)
+            };
+            button.on_click(move |_, window, cx| {
+                if let Some(send) = response.take() {
+                    let _ = send.send(index);
+                }
+                window.close_dialog(cx);
+            })
+        });
+        dialog
+            .title(title)
+            .w((window.viewport_size().width - px(32.)).min(px(470.)))
+            .bg(rgb(SURFACE))
+            .text_color(ink(0x28374d))
+            .overlay_closable(false)
+            .child(
+                div()
+                    .id("device-dialog-detail")
+                    .max_h(window.viewport_size().height * 0.40)
+                    .overflow_y_scroll()
+                    .text_sm()
+                    .child(detail.clone()),
+            )
+            .footer(div().flex().justify_end().gap_2().children(buttons))
+            .on_ok(move |_, _, _| {
+                if let Some(send) = confirm.take() {
+                    let _ = send.send(enter);
+                }
+                true
+            })
+            .on_close(move |_, _, _| {
+                if let Some(send) = close.take() {
+                    let _ = send.send(cancel);
+                }
+            })
+    });
+    receive
+}
+
+impl Desktop {
+    pub(super) fn device_dependency_note(&self) -> Option<&'static str> {
+        if !self.device_enabled() {
+            return None;
+        }
+        let host = self.device.host.as_ref()?;
+        if host.shell.is_none() {
+            return Some(tr(
+                "需要 Bash 才能执行本机操作。Windows 请安装 Git for Windows。",
+            ));
+        }
+        host.driver
+            .is_none()
+            .then(|| tr("文件和终端已就绪。屏幕操作需要本机安装 cua-driver。"))
+    }
+
+    pub(super) fn device_mode(&self) -> DeviceMode {
+        self.gateway
+            .as_ref()
+            .filter(|g| !g.is_local())
+            .and_then(|g| self.settings.device_modes.get(g.url.as_str()).copied())
+            .unwrap_or(DeviceMode::Off)
+    }
+
+    fn device_enabled(&self) -> bool {
+        self.device_mode() != DeviceMode::Off
+    }
+
+    pub(super) fn offer_device_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(gateway) = self.gateway.as_ref() else {
+            return;
+        };
+        if !self.device.supported
+            || gateway.is_local()
+            || self
+                .settings
+                .device_modes
+                .contains_key(gateway.url.as_str())
+        {
+            return;
+        }
+        let endpoint = gateway.url.to_string();
+        let epoch = self.device.epoch;
+        let detail = format!(
+            "{}\n\n{}",
+            endpoint,
+            tr("总是允许后，此网关可以访问本机文件、运行命令和控制屏幕。")
+        );
+        let prompt = device_dialog(
+            window,
+            cx,
+            tr("允许此网关访问这台电脑？"),
+            detail,
+            vec![tr("总是允许"), tr("每次询问"), tr("关闭")],
+            0,
+            2,
+            0,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let mode = match prompt.await {
+                Ok(0) => DeviceMode::Always,
+                Ok(1) => DeviceMode::Ask,
+                _ => DeviceMode::Off,
+            };
+            let _ = view.update_in(cx, |this, _, cx| {
+                if this.device.epoch == epoch
+                    && this.out.as_ref().is_some_and(|out| !out.is_closed())
+                {
+                    this.set_device_mode(mode, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn set_device_mode(&mut self, mode: DeviceMode, cx: &mut Context<Self>) {
+        let Some(gateway) = &self.gateway else { return };
+        if gateway.is_local() || !self.device.supported {
+            return;
+        }
+        self.settings
+            .device_modes
+            .insert(gateway.url.to_string(), mode);
+        if self.settings.device_id.is_empty() {
+            self.settings.device_id = Uuid::new_v4().to_string();
+        }
+        self.persist(cx);
+        self.device_connected(true);
+        cx.notify();
+    }
+
+    pub(super) fn device_connected(&mut self, supported: bool) {
+        // Dropping the cancellation senders stops active process trees, even on reconnect to the same URL.
+        self.device = DeviceAccess {
+            supported,
+            epoch: Uuid::new_v4(),
+            ..Default::default()
+        };
+        if !supported || self.gateway.as_ref().is_none_or(|g| g.is_local()) {
+            return;
+        }
+        if self.settings.device_id.is_empty() {
+            return;
+        }
+        let id = &self.settings.device_id;
+        let mut descriptor = json!({"device_id":id,"mode":"off"});
+        if self.device_enabled() {
+            if let Some(host) = Host::detect() {
+                descriptor = host.declaration(
+                    id,
+                    if self.device_mode() == DeviceMode::Always {
+                        "always"
+                    } else {
+                        "ask"
+                    },
+                );
+                self.device.host = Some(Arc::new(host));
+            }
+        }
+        if let Some(out) = &self.out {
+            let _ = out.send(json!({"jsonrpc":"2.0","id":format!("lite-device-{}",self.device.epoch),
+                "method":"client.capabilities","params":{"server_requests":true,"device":descriptor}}).into());
+        }
+    }
+
+    pub(super) fn device_request(
+        &mut self,
+        frame: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(out) = self.out.clone() else { return };
+        let id = frame["id"].clone();
+        if id.is_null() {
+            return;
+        }
+        let p = &frame["params"];
+        let session = field(p, "session_id");
+        if !self.device_enabled() || !self.device.supported || self.device.host.is_none() {
+            refuse(&out, id, 4403, "Device access is off.");
+            return;
+        }
+        if session.is_empty() || field(p, "device_id") != self.settings.device_id {
+            refuse(&out, id, 4404, "Different device or missing session.");
+            return;
+        }
+        self.device.grants.retain(|_, g| g.expiry > Instant::now());
+        match field(frame, "method") {
+            "device.authorize" => self.authorize_device(out, id, p, window, cx),
+            "device.release" => {
+                let key = field(p, "grant");
+                let owned = self
+                    .device
+                    .grants
+                    .get(key)
+                    .is_some_and(|g| g.session == session);
+                if owned {
+                    self.device.grants.remove(key);
+                }
+                answer(&out, id, json!({"released":owned}));
+            }
+            "device.cancel" => {
+                let cancel = self
+                    .device
+                    .running
+                    .get_mut(field(p, "exec_id"))
+                    .filter(|r| r.session == session)
+                    .and_then(|r| r.cancel.take());
+                let stopped = cancel.is_some_and(|c| c.send(()).is_ok());
+                answer(&out, id, json!({"cancelled":stopped}));
+            }
+            "device.exec" => self.execute_device(out, id, p, window, cx),
+            _ => refuse(&out, id, -32601, "Unsupported device request."),
+        }
+    }
+
+    fn authorize_device(
+        &mut self,
+        out: Sender,
+        id: Value,
+        p: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tool = field(p, "tool");
+        if self.device.prompt
+            || !matches!(
+                tool,
+                "terminal" | "read_file" | "write_file" | "patch" | "search_files" | "computer_use"
+            )
+        {
+            answer(
+                &out,
+                id,
+                json!({"denied":true,"reason":"busy or unsupported action"}),
+            );
+            return;
+        }
+        let session = field(p, "session_id").to_owned();
+        if self.device_mode() == DeviceMode::Always {
+            self.grant_device(&out, id, session, true);
+            return;
+        }
+        let host = self.gateway.as_ref().map(|g| g.url.as_str()).unwrap_or("");
+        let details = format!(
+            "{host}\n{session}\n\n{tool}\n{}\n{}",
+            field(p, "summary"),
+            field(p, "detail")
+        );
+        let choice = device_dialog(
+            window,
+            cx,
+            tr("允许远程 Hermes 在本机执行这次操作？"),
+            details,
+            vec![tr("拒绝"), tr("允许这次操作")],
+            1,
+            0,
+            0,
+        );
+        let epoch = self.device.epoch;
+        self.device.prompt = true;
+        cx.spawn_in(window, async move |view, cx| {
+            let allowed = matches!(choice.await, Ok(1));
+            let _ = view.update_in(cx, |this, _, _| {
+                if this.device.epoch != epoch || out.is_closed() {
+                    answer(
+                        &out,
+                        id,
+                        json!({"denied":true,"reason":"connection or permission changed"}),
+                    );
+                    return;
+                }
+                this.device.prompt = false;
+                if allowed && this.device_enabled() {
+                    this.grant_device(&out, id, session, false);
+                } else {
+                    answer(&out, id, json!({"denied":true,"reason":"user declined"}));
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn grant_device(&mut self, out: &Sender, id: Value, session: String, standing: bool) {
+        let grant = Uuid::new_v4().to_string();
+        let (scope, seconds) = if standing {
+            ("session", 12 * 3600)
+        } else {
+            ("once", 120)
+        };
+        self.device.grants.insert(
+            grant.clone(),
+            Grant {
+                session,
+                expiry: Instant::now() + Duration::from_secs(seconds),
+            },
+        );
+        answer(
+            out,
+            id,
+            json!({"grant":grant,"scope":scope,"expires_in_s":seconds}),
+        );
+    }
+
+    fn execute_device(
+        &mut self,
+        out: Sender,
+        id: Value,
+        p: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = field(p, "session_id");
+        let exec = field(p, "exec_id").to_owned();
+        if !self
+            .device
+            .grants
+            .get(field(p, "grant"))
+            .is_some_and(|g| g.session == session)
+        {
+            refuse(&out, id, 4403, "Missing or expired grant for this chat.");
+            return;
+        }
+        if exec.is_empty() || self.device.running.contains_key(&exec) {
+            refuse(&out, id, 4403, "Invalid or active execution ID.");
+            return;
+        }
+        let Ok(script) = serde_json::from_value::<device_exec::Script>(p.clone()) else {
+            refuse(&out, id, -32602, "Invalid device script.");
+            return;
+        };
+        let Some(host) = self.device.host.clone() else {
+            refuse(&out, id, 4500, "Device unavailable.");
+            return;
+        };
+        #[cfg(windows)]
+        let screen = script.command.contains("cua-driver") && script.command.contains("--socket");
+        #[cfg(windows)]
+        if screen {
+            self.device.indicator_hide = None;
+            self.device.screen_calls += 1;
+            self.device
+                .indicator
+                .get_or_insert_with(crate::device_indicator::Indicator::show);
+        }
+        let (cancel, stop) = oneshot::channel();
+        self.device.running.insert(
+            exec.clone(),
+            Running {
+                session: session.into(),
+                cancel: Some(cancel),
+            },
+        );
+        let epoch = self.device.epoch;
+        let job = self.runtime.spawn(device_exec::run(host, script, stop));
+        cx.spawn_in(window, async move |view, cx| {
+            let result = job.await;
+            let _ = view.update_in(cx, |this, _, _cx| {
+                if this.device.epoch != epoch {
+                    return;
+                }
+                this.device.running.remove(&exec);
+                #[cfg(windows)]
+                if screen {
+                    this.device.screen_calls -= 1;
+                    if this.device.screen_calls == 0 {
+                        this.device.indicator_hide = Some(_cx.spawn(async move |view, cx| {
+                            cx.background_executor().timer(Duration::from_secs(2)).await;
+                            let _ = view.update(cx, |this, _| {
+                                if this.device.epoch == epoch && this.device.screen_calls == 0 {
+                                    this.device.indicator = None;
+                                }
+                            });
+                        }));
+                    }
+                }
+                match result {
+                    Ok(Ok(value)) => answer(&out, id, value),
+                    Ok(Err(e)) => refuse(&out, id, 4500, &e.to_string()),
+                    Err(_) => refuse(&out, id, 4500, "Execution interrupted."),
+                }
+            });
+        })
+        .detach();
+    }
+}

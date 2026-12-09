@@ -4,11 +4,12 @@ use crate::i18n::text as tr;
 
 use anyhow::{Result, bail};
 use gpui::{
-    Anchor, AnyElement, Context, Div, FontWeight, IntoElement, SharedString, Task, Window, div,
-    prelude::*, px,
+    Anchor, AnyElement, Context, Div, Entity, FontWeight, IntoElement, SharedString, Task, Window,
+    div, prelude::*, px,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
+    input::InputState,
     popover::Popover,
 };
 use serde_json::{Value, json};
@@ -17,7 +18,7 @@ use crate::{
     gateway::Gateway,
     icons,
     local_gateway::LocalTickets,
-    settings::{GatewayMode, RemoteAuth, Settings},
+    settings::{GatewayMode, RemoteAuth, SavedGateway, Settings},
     style::{ACCENT, INK, MUTED},
 };
 
@@ -33,6 +34,7 @@ const REMOTE_LABEL: &str = "远程网关";
 pub(super) struct GatewayPanel {
     mode: GatewayMode,
     auth: RemoteAuth,
+    name: Entity<InputState>,
     job: Option<Task<()>>,
     probing: bool,
     feedback: Option<SharedString>,
@@ -51,10 +53,16 @@ struct Diagnostics {
 }
 
 impl GatewayPanel {
-    pub fn new(mode: GatewayMode, auth: RemoteAuth) -> Self {
+    pub fn new(settings: &Settings, window: &mut Window, cx: &mut Context<Desktop>) -> Self {
+        let name = settings
+            .saved_gateways
+            .get(&settings.address)
+            .map(|saved| saved.name.clone())
+            .unwrap_or_default();
         Self {
-            mode,
-            auth,
+            mode: settings.gateway_mode,
+            auth: settings.suggested_auth(),
+            name: cx.new(|cx| InputState::new(window, cx).default_value(name)),
             job: None,
             probing: false,
             feedback: None,
@@ -214,15 +222,66 @@ impl Desktop {
                 return;
             }
         };
-        self.remember_reading();
-        self.settings.gateway_mode = GatewayMode::Remote;
-        self.settings.remote_auth = Some(target.auth);
-        self.settings.address = target.url.as_str().to_owned();
+        let saved = SavedGateway {
+            name: self.gateway_panel.name.read(cx).value().trim().to_owned(),
+            auth: target.auth,
+        };
+        self.settings
+            .saved_gateways
+            .insert(target.url.to_string(), saved);
         self.token
             .update(cx, |field, cx| field.set_value("", window, cx));
         self.close_settings(window, cx);
+        self.activate_remote(target, window, cx);
+    }
+
+    fn activate_remote(&mut self, target: Gateway, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_reading();
+        self.settings.gateway_mode = GatewayMode::Remote;
+        self.settings.remote_auth = Some(target.auth);
+        self.settings.address = target.url.to_string();
         self.persist(cx);
         self.activate_gateway(target, window, cx);
+    }
+
+    fn edit_remote(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = self.settings.saved_gateways.get(address);
+        let name = saved.map(|s| s.name.as_str()).unwrap_or_default();
+        self.gateway_panel.mode = GatewayMode::Remote;
+        self.gateway_panel.auth = saved.map(|s| s.auth).unwrap_or(RemoteAuth::Password);
+        self.gateway_panel.clear_probe();
+        self.settings_view.connection_error = None;
+        self.address.update(cx, |field, cx| {
+            field.set_value(address.to_owned(), window, cx)
+        });
+        self.gateway_panel
+            .name
+            .update(cx, |field, cx| field.set_value(name.to_owned(), window, cx));
+        self.token
+            .update(cx, |field, cx| field.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn switch_remote(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.gateway_panel.switch_open = false;
+        if self.gateway_panel.job.is_some() && !self.gateway_panel.probing {
+            cx.notify();
+            return;
+        }
+        self.edit_remote(address, window, cx);
+        if self.settings.gateway_mode == GatewayMode::Remote
+            && address == self.settings.address
+            && self.out.is_some()
+        {
+            return;
+        }
+        match self.remote_target(address, self.gateway_panel.auth, "", false) {
+            Ok(target) => self.activate_remote(target, window, cx),
+            Err(error) => {
+                self.open_settings(SettingsPage::Connection, window, cx);
+                self.show_connection_error(error.to_string(), cx);
+            }
+        }
     }
 
     fn connect_local(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -297,36 +356,19 @@ impl Desktop {
         self.restart(gateway, window, cx);
     }
 
-    fn switch_gateway(&mut self, mode: GatewayMode, window: &mut Window, cx: &mut Context<Self>) {
+    fn switch_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.gateway_panel.switch_open = false;
         if self.gateway_panel.job.is_some() && !self.gateway_panel.probing {
             cx.notify();
             return;
         }
-        self.gateway_panel.mode = mode;
+        self.gateway_panel.mode = GatewayMode::Local;
         self.gateway_panel.clear_probe();
-        if mode == self.settings.gateway_mode && self.out.is_some() {
+        if self.settings.gateway_mode == GatewayMode::Local && self.out.is_some() {
             cx.notify();
             return;
         }
-        if mode == GatewayMode::Local {
-            self.connect_local(false, window, cx);
-        } else {
-            let address = self.settings.address.clone();
-            let auth = self.settings.suggested_auth();
-            self.gateway_panel.auth = auth;
-            self.address
-                .update(cx, |field, cx| field.set_value(&address, window, cx));
-            match self.remote_target(&address, auth, "", false) {
-                Ok(gateway) => {
-                    self.remember_reading();
-                    self.settings.gateway_mode = GatewayMode::Remote;
-                    self.persist(cx);
-                    self.activate_gateway(gateway, window, cx);
-                }
-                Err(_) => self.open_settings(SettingsPage::Connection, window, cx),
-            }
-        }
+        self.connect_local(false, window, cx);
     }
 
     fn sign_out_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -488,7 +530,15 @@ impl Desktop {
                         })
                     });
             form = form
-                .child(field(tr("远程 URL"), super::view::text_field(&self.address)))
+                .child(self.saved_gateway_list(busy, cx))
+                .child(field(
+                    tr("网关名称（可选）"),
+                    super::view::text_field(&self.gateway_panel.name),
+                ))
+                .child(field(
+                    tr("远程 URL"),
+                    super::view::text_field(&self.address),
+                ))
                 .child(
                     div()
                         .flex()
@@ -592,18 +642,108 @@ impl Desktop {
         }))
     }
 
+    fn saved_gateway_list(&self, busy: bool, cx: &mut Context<Self>) -> Div {
+        let selected = Gateway::normalize_address(&self.address.read(cx).value()).ok();
+        let list = div().flex().flex_col().gap_1();
+        if self.settings.saved_gateways.is_empty() {
+            return list;
+        }
+        list.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(heading(tr("已保存的网关")))
+                .child(
+                    control("new-remote-gateway", tr("添加网关")).when(!busy, |button| {
+                        button.on_click(
+                            cx.listener(|this, _, window, cx| this.edit_remote("", window, cx)),
+                        )
+                    }),
+                ),
+        )
+        .child(
+            div()
+                .id("saved-gateway-editor-list")
+                .max_h(px(150.))
+                .overflow_y_scroll()
+                .children(self.settings.saved_gateways.iter().enumerate().map(
+                    |(index, (address, saved))| {
+                        let current = self.settings.gateway_mode == GatewayMode::Remote
+                            && self.settings.address == *address;
+                        let edit = address.clone();
+                        let remove = address.clone();
+                        let selected = selected
+                            .as_ref()
+                            .is_some_and(|url| url.as_str() == address.as_str());
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                menu_button(
+                                    ("edit-remote-gateway", index),
+                                    saved_remote_label(address, saved),
+                                    selected,
+                                )
+                                .flex_1()
+                                .min_w_0()
+                                .when(!saved.name.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .text_color(ink(MUTED))
+                                            .child(address.clone()),
+                                    )
+                                })
+                                .when(!busy, |row| {
+                                    row.on_click(cx.listener(move |this, _, window, cx| {
+                                        this.edit_remote(&edit, window, cx);
+                                    }))
+                                }),
+                            )
+                            .when(!current && !busy, |row| {
+                                row.child(
+                                    control(("remove-remote-gateway", index), tr("移除")).on_click(
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.settings.saved_gateways.remove(&remove);
+                                            this.settings.device_modes.remove(&remove);
+                                            if this.settings.address == remove {
+                                                this.settings.address.clear();
+                                                this.settings.remote_auth = None;
+                                            }
+                                            if this.address.read(cx).value().as_ref()
+                                                == remove.as_str()
+                                            {
+                                                this.edit_remote("", window, cx);
+                                            }
+                                            this.persist(cx);
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                            })
+                    },
+                )),
+        )
+    }
+
     pub(super) fn gateway_switcher(&self, host: String, cx: &mut Context<Self>) -> AnyElement {
         let mode = self.settings.gateway_mode;
         let owner = cx.entity().downgrade();
         let toggle = owner.clone();
-        let remote_host = Gateway::normalize_address(&self.settings.address)
-            .ok()
-            .filter(|_| !self.settings.address.is_empty())
-            .map_or_else(|| tr(REMOTE_LABEL).to_owned(), |url| display_host(&url));
+        let saved = self.settings.saved_gateways.clone();
+        let active = self.settings.address.clone();
         let label = if mode == GatewayMode::Local {
             tr("本机").to_owned()
         } else {
-            host
+            saved
+                .get(&active)
+                .map(|s| s.name.clone())
+                .filter(|name| !name.is_empty())
+                .unwrap_or(host)
         };
         let icon = if mode == GatewayMode::Local {
             icons::DESKTOP
@@ -622,31 +762,56 @@ impl Desktop {
             .trigger(status_button("gateway-switcher-button", icon, label, true))
             .content(move |_, _, _| {
                 let manage = owner.clone();
+                let local = owner.clone();
+                let add = owner.clone();
                 div()
-                    .w(px(206.))
+                    .w(px(246.))
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .children(
-                        [
-                            (GatewayMode::Local, tr("本机").to_owned(), icons::DESKTOP),
-                            (GatewayMode::Remote, remote_host.clone(), icons::WORLD),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (choice, label, icon))| {
-                            let owner = owner.clone();
-                            gateway_menu_row(
-                                ("switch-gateway-choice", index),
-                                icon,
-                                label,
-                                choice == mode,
-                            )
-                            .on_click(move |_, window, cx| {
-                                let _ = owner
-                                    .update(cx, |this, cx| this.switch_gateway(choice, window, cx));
-                            })
+                    .child(
+                        gateway_menu_row(
+                            "switch-local-gateway",
+                            icons::DESKTOP,
+                            tr("本机"),
+                            mode == GatewayMode::Local,
+                        )
+                        .on_click(move |_, window, cx| {
+                            let _ = local.update(cx, |this, cx| this.switch_local(window, cx));
                         }),
+                    )
+                    .child(
+                        div()
+                            .id("switch-remote-gateways")
+                            .max_h(px(300.))
+                            .overflow_y_scroll()
+                            .children(saved.iter().enumerate().map(|(index, (address, saved))| {
+                                let owner = owner.clone();
+                                let selected = mode == GatewayMode::Remote && address == &active;
+                                let label = saved_remote_label(address, saved);
+                                let address = address.clone();
+                                gateway_menu_row(
+                                    ("switch-remote-gateway", index),
+                                    icons::WORLD,
+                                    label,
+                                    selected,
+                                )
+                                .on_click(move |_, window, cx| {
+                                    let _ = owner.update(cx, |this, cx| {
+                                        this.switch_remote(&address, window, cx)
+                                    });
+                                })
+                            })),
+                    )
+                    .child(
+                        gateway_menu_row("add-remote-gateway", icons::WORLD, tr("添加网关"), false)
+                            .on_click(move |_, window, cx| {
+                                let _ = add.update(cx, |this, cx| {
+                                    this.gateway_panel.switch_open = false;
+                                    this.open_settings(SettingsPage::Connection, window, cx);
+                                    this.edit_remote("", window, cx);
+                                });
+                            }),
                     )
                     .child(
                         div().border_t_1().border_color(rgb(0xe2e8f0)).pt_1().child(
@@ -945,10 +1110,12 @@ impl Diagnostics {
     }
 }
 
-fn display_host(url: &url::Url) -> String {
-    let hostname = url.host_str().unwrap_or_default();
-    url.port()
-        .map_or_else(|| hostname.to_owned(), |port| format!("{hostname}:{port}"))
+fn saved_remote_label(address: &str, saved: &SavedGateway) -> String {
+    if saved.name.is_empty() {
+        address.to_owned()
+    } else {
+        saved.name.clone()
+    }
 }
 
 fn heading(label: &'static str) -> Div {

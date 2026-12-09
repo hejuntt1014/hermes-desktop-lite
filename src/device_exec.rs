@@ -1,0 +1,233 @@
+use crate::device_host::Host;
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    sync::oneshot,
+};
+
+#[derive(Deserialize)]
+pub(crate) struct Script {
+    pub command: String,
+    pub cwd: Option<String>,
+    pub stdin: Option<String>,
+    #[serde(default)]
+    pub login: bool,
+    pub timeout_s: Option<f64>,
+}
+
+#[cfg(windows)]
+mod tree {
+    use anyhow::Result;
+    use std::{io, mem, ptr};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        },
+    };
+
+    pub struct Tree(usize);
+    impl Tree {
+        pub fn attach(child: &tokio::process::Child) -> Result<Self> {
+            let process = child
+                .raw_handle()
+                .ok_or_else(|| io::Error::other("Process has exited"))?;
+            unsafe {
+                let job = CreateJobObjectW(ptr::null(), ptr::null());
+                if job.is_null() {
+                    return Err(io::Error::last_os_error().into());
+                }
+                let tree = Tree(job as usize);
+                let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = mem::zeroed();
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    mem::size_of_val(&limits) as u32,
+                ) == 0
+                    || AssignProcessToJobObject(job, process as HANDLE) == 0
+                {
+                    return Err(io::Error::last_os_error().into());
+                }
+                Ok(tree)
+            }
+        }
+
+        pub fn release(self) -> Result<()> {
+            // A successfully launched application may outlive its shell.
+            unsafe {
+                let limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = mem::zeroed();
+                if SetInformationJobObject(
+                    self.0 as HANDLE,
+                    JobObjectExtendedLimitInformation,
+                    (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    mem::size_of_val(&limits) as u32,
+                ) == 0
+                {
+                    return Err(io::Error::last_os_error().into());
+                }
+            }
+            Ok(())
+        }
+    }
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0 as HANDLE);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+mod tree {
+    use anyhow::{Context, Result};
+    pub struct Tree(i32);
+    impl Tree {
+        pub fn attach(child: &tokio::process::Child) -> Result<Self> {
+            Ok(Self(child.id().context("Process has exited")? as i32))
+        }
+        pub fn release(mut self) -> Result<()> {
+            self.0 = 0;
+            Ok(())
+        }
+    }
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            unsafe extern "C" {
+                fn kill(pid: i32, signal: i32) -> i32;
+            }
+            unsafe {
+                if self.0 > 0 {
+                    kill(-self.0, 9);
+                }
+            }
+        }
+    }
+}
+
+const OUTPUT_LIMIT: usize = 1024 * 1024;
+async fn collect(
+    mut pipe: tokio::process::ChildStdout,
+    shell_done: oneshot::Receiver<()>,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let drain = async {
+        let _ = shell_done.await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    tokio::pin!(drain);
+    let mut tail = std::collections::VecDeque::new();
+    let mut truncated = false;
+    let mut buffer = [0u8; 16384];
+    loop {
+        let n = tokio::select! {
+            biased;
+            _ = &mut drain => return Ok((tail.into(), truncated)),
+            n = pipe.read(&mut buffer) => n?,
+        };
+        if n == 0 {
+            return Ok((tail.into(), truncated));
+        }
+        let remove = (tail.len() + n).saturating_sub(OUTPUT_LIMIT);
+        if remove > 0 {
+            tail.drain(..remove);
+            truncated = true;
+        }
+        tail.extend(&buffer[..n]);
+    }
+}
+
+pub(crate) async fn run(
+    host: std::sync::Arc<Host>,
+    script: Script,
+    mut cancel: oneshot::Receiver<()>,
+) -> Result<Value> {
+    let shell = host
+        .shell
+        .as_ref()
+        .context("Bash is unavailable on this computer")?;
+    let seconds = script.timeout_s.unwrap_or(180.);
+    if !seconds.is_finite() || script.command.is_empty() {
+        bail!("Invalid device command");
+    }
+    let mut cmd = Command::new(shell);
+    host.environment(&mut cmd);
+    // Stage the shell before attaching its process tree. No requested code runs before the gate opens.
+    cmd.args([
+        "--noprofile",
+        "--norc",
+        "-c",
+        r#"IFS= read -r gate && [ "$gate" = start ] || exit 126
+exec 2>&1
+[ -z "$1" ] || cd -- "$1" || exit 126
+shift
+# Old session snapshots can replace PATH with an expired adapter directory.
+# Export the override so the driver's nested watchdog shell uses it as well.
+if [ -n "${HERMES_LITE_CUA_SHIM:-}" ]; then
+    function cua-driver { "$HERMES_LITE_CUA_SHIM" "$@"; }
+    export -f cua-driver
+fi
+exec "$@""#,
+        "lite-device",
+    ])
+    .arg(script.cwd.as_deref().unwrap_or(""))
+    .arg(shell)
+    .arg(if script.login { "-lc" } else { "-c" })
+    .arg(&script.command)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn()?;
+    let tree = tree::Tree::attach(&child)?;
+    let mut input = child.stdin.take().context("Missing input pipe")?;
+    let pipe = child.stdout.take().context("Missing output pipe")?;
+    let feed = async move {
+        input.write_all(b"start\n").await?;
+        if let Some(text) = script.stdin {
+            input.write_all(text.as_bytes()).await?;
+        }
+        input.shutdown().await
+    };
+    let execute = async {
+        let (done, closed) = oneshot::channel();
+        let wait = async {
+            let status = tokio::select! {
+                status = child.wait() => status,
+                _ = feed => child.wait().await,
+            };
+            let _ = done.send(());
+            status
+        };
+        let (status, output) = tokio::join!(wait, collect(pipe, closed));
+        let (output, truncated) = output?;
+        Ok::<_, anyhow::Error>(
+            json!({"output":String::from_utf8_lossy(&output),"truncated":truncated,
+            "exit_code":status?.code().unwrap_or(1)}),
+        )
+    };
+    let result = tokio::select! {
+        biased;
+        _ = &mut cancel => Ok(json!({"output":"[Cancelled]","exit_code":130,"truncated":false})),
+        _ = tokio::time::sleep(Duration::from_secs_f64(seconds.clamp(1.,86400.))) =>
+            Ok(json!({"output":"[Timed out]","exit_code":124,"truncated":false})),
+        result = execute => {
+            let value = result?;
+            tree.release()?;
+            return Ok(value);
+        },
+    };
+    drop(tree);
+    result
+}

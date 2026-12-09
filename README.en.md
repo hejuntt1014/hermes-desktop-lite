@@ -114,6 +114,10 @@ Lite ships with a desktop pet, Xiaoke (小可酱). She is more than an animated 
 
 Requires Rust 1.100, pinned by `rust-toolchain.toml`.
 
+To try UI changes on Windows, run `cargo build-ui-windows` from this directory. It uses the incremental cache and Rust’s bundled linker to build `target/debug/hermes-desktop-lite.exe`. Use `cargo build --locked` for variable inspection in a debugger.
+
+Use Cargo’s `release` profile for release builds.
+
 ```sh
 cargo build --release
 ```

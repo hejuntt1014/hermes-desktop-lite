@@ -34,6 +34,24 @@ impl Desktop {
                 .hover(|style| style.bg(rgb(super::sidebar_view::SIDEBAR_HOVER)))
                 .child(svg_symbol(icons::CLOCK, 13., ACCENT))
                 .child(div().flex_1().child(tr("定时任务")))
+                .children(self.cron.inbox.visible().then(|| {
+                    let unread = self.cron.inbox.result.as_ref().map_or(0, |inbox| inbox.unread_count);
+                    div()
+                        .id("cron-inbox-shortcut")
+                        .px_1()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded(px(3.))
+                        .hover(|style| style.bg(rgb(SELECTED)))
+                        .child(svg_symbol(icons::MAIL, 13., if unread > 0 { ACCENT } else { MUTED }))
+                        .children((unread > 0).then(|| unread.to_string()))
+                        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(tr("任务收件箱")).build(window, cx))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_cron_inbox(window, cx);
+                        }))
+                }))
                 .child(svg_symbol(
                     if expanded {
                         icons::CHEVRON_DOWN
@@ -173,6 +191,7 @@ impl Desktop {
         let width = (window.viewport_size().width - px(32.)).min(px(740.));
         let height = (window.viewport_size().height - px(104.)).min(px(550.));
         let content = match (editor, job) {
+            _ if self.cron.inbox.open => self.cron_inbox_view(cx),
             (Some(editor), _) => self.cron_form(editor, available, cx),
             (None, Some(job)) => self.cron_detail(job, available, cx),
             (None, None) => div()
@@ -248,6 +267,7 @@ impl Desktop {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.refresh_cron_jobs(cx);
                                             this.refresh_cron_runs(cx);
+                                            this.fetch_cron_inbox(std::time::Duration::ZERO);
                                         })),
                                 )
                                 .child(
@@ -271,6 +291,23 @@ impl Desktop {
                                         .border_r_1()
                                         .border_color(rgb(LINE))
                                         .bg(rgb(0xfafbfd))
+                                        .children(self.cron.inbox.visible().then(|| {
+                                            div()
+                                                .id("cron-inbox-tab")
+                                                .m_2()
+                                                .mb_0()
+                                                .px_2()
+                                                .h(px(30.))
+                                                .flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .rounded(px(4.))
+                                                .cursor_pointer()
+                                                .when(self.cron.inbox.open, |row| row.bg(rgb(SELECTED)))
+                                                .child(svg_symbol(icons::MAIL, 14., ACCENT))
+                                                .child(tr("任务收件箱"))
+                                                .on_click(cx.listener(|this, _, window, cx| this.open_cron_inbox(window, cx)))
+                                        }))
                                         .child(
                                             div()
                                                 .id("cron-job-list")
@@ -310,6 +347,69 @@ impl Desktop {
                         ),
                 ),
         )
+    }
+
+    fn cron_inbox_view(&self, cx: &mut Context<Self>) -> Div {
+        let inbox = &self.cron.inbox;
+        let items = inbox.result.as_ref().map_or(&[][..], |page| page.items.as_slice());
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .p_3()
+            .gap_2()
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(tr("任务收件箱")))
+            .children(inbox.error.clone().map(cron_error))
+            .children((items.is_empty() && inbox.error.is_none()).then(|| quiet(tr("暂无任务结果"))))
+            .child(
+                div()
+                    .id("cron-inbox-results")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(items.iter().map(|item| {
+                        let id = item.session_id.clone();
+                        let mark_id = id.clone();
+                        let read = item.unread;
+                        let when = chrono::DateTime::from_timestamp(item.delivered_at as i64, 0)
+                            .map(|at| at.with_timezone(&chrono::Local).format(tr("%m月%d日 %H:%M")).to_string());
+                        div()
+                            .id(SharedString::from(format!("inbox-result-{id}")))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .border_b_1()
+                            .border_color(rgb(LINE))
+                            .py_2()
+                            .when(!item.running && self.out.is_some(), |row| {
+                                row.cursor_pointer().hover(|style| style.bg(rgb(SELECTED)))
+                                    .on_click(cx.listener(move |this, _, window, cx| this.open_inbox_item(&id, window, cx)))
+                            })
+                            .child(div().w(px(5.)).flex_none().when(read, |d| d.h(px(5.)).rounded_full().bg(rgb(ACCENT))))
+                            .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
+                                .child(div().flex().items_center().gap_2()
+                                    .child(div().flex_1().min_w_0().truncate().text_color(ink(INK)).child(item.job_name.clone()))
+                                    .children(item.running.then(|| quiet(tr("执行中"))))
+                                    .children(when.map(quiet)))
+                                .children((!item.preview.is_empty()).then(|| quiet(item.preview.clone()).truncate())))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("inbox-read-{mark_id}")))
+                                    .p_1()
+                                    .rounded(px(4.))
+                                    .child(svg_symbol(if read { icons::MAIL_READ } else { icons::MAIL }, 14., MUTED))
+                                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(
+                                        if read { tr("标记为已读") } else { tr("标记为未读") }).build(window, cx))
+                                    .when(self.out.is_some() && !inbox.writes.contains(&mark_id), |button| {
+                                        button.cursor_pointer().hover(|style| style.bg(rgb(LINE)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.set_inbox_read(&mark_id, read);
+                                            }))
+                                    }),
+                            )
+                    })),
+            )
     }
 
     fn cron_detail(&self, job: &CronJob, available: bool, cx: &mut Context<Self>) -> Div {

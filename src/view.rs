@@ -502,15 +502,17 @@ impl Render for ChatTranscript {
             .min_h_0()
             .flex()
             .flex_col()
-            .children(crate::winter::enabled().then(crate::winter::transcript_root))
+            .children(crate::ambience::enabled().then(crate::ambience::transcript_root))
             .children(content)
     }
 }
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let winter = self.winter_on();
-        crate::winter::set_thinking(
+        self.schedule_cache_tick(cx);
+        self.sync_mcp_scope(cx);
+        let winter = self.ambient_effect().is_some();
+        crate::ambience::set_thinking(
             self.selected
                 .as_ref()
                 .and_then(|key| self.sessions.get(key))
@@ -535,7 +537,7 @@ impl Render for Desktop {
         ));
         let composer = showing_chat.then(|| self.composer_panel(window, cx));
         let pet_layer = showing_chat.then(|| self.pane_pet.clone());
-        let snow_on = |surface| winter.then(|| crate::winter::anchor(surface));
+        let snow_on = |surface| winter.then(|| crate::ambience::anchor(surface));
         let page = div()
             .id("desktop")
             .relative()
@@ -717,7 +719,7 @@ impl Render for Desktop {
             .child(
                 self.title_strip(connecting, window, cx)
                     .relative()
-                    .children(snow_on(crate::winter::Surface::TabBar)),
+                    .children(snow_on(crate::ambience::Surface::TabBar)),
             )
             .child(
                 div()
@@ -731,7 +733,7 @@ impl Render for Desktop {
                             .flex_1()
                             .min_w_0()
                             .relative()
-                            .children(snow_on(crate::winter::Surface::TranscriptArea))
+                            .children(snow_on(crate::ambience::Surface::TranscriptArea))
                             .when(!self.has_workspace_background(), |pane| {
                                 pane.bg(rgb(CANVAS))
                             })
@@ -778,7 +780,7 @@ impl Render for Desktop {
             .child(
                 self.status_bar(cx)
                     .relative()
-                    .children(snow_on(crate::winter::Surface::StatusBar)),
+                    .children(snow_on(crate::ambience::Surface::StatusBar)),
             );
         let lower = [
             (!connecting)
@@ -800,7 +802,7 @@ impl Render for Desktop {
             self.pet_persona_overlay(window, cx),
         ];
         // The front snow is painted over the whole desktop, dialogs included.
-        crate::winter::desktop_rendered(lower.iter().chain(&upper).any(Option::is_some));
+        crate::ambience::desktop_rendered(lower.iter().chain(&upper).any(Option::is_some));
         page.children(lower.into_iter().flatten())
             .children(voice_notice)
             .children(upper.into_iter().flatten())
@@ -1323,6 +1325,7 @@ impl Desktop {
             .child(self.attachment_download_menu(cx))
             .child(div().min_w_0().flex_1())
             .children(self.context_indicator(cx))
+            .children(self.prompt_cache_badge())
             .children(self.codex_quota(cx))
             .children(self.busy_input_selector(cx))
             .children(self.approval_selector(cx))
@@ -1734,7 +1737,8 @@ impl Desktop {
                                 tool_run(index, tools, &images, &entity, window, app)
                             }
                             Row::Tool(tool) => {
-                                let details = tool_row(index, tool, &images, &entity, window, app);
+                                let details =
+                                    tool_row(index, tool, Some(&images), &entity, window, app);
                                 let media = images.strip(generated.as_slice(), false, &entity, app);
                                 div()
                                     .child(details)
@@ -2044,14 +2048,19 @@ impl Desktop {
         let rewrite_pending = rewrite.is_some();
         stack = stack.children(rewrite);
         if let Some(error) = error {
+            // A card like the other notices above the composer, not loose red text
+            // floating over the ambience art.
             stack = stack.child(
-                div()
+                panel()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .pl_3()
+                    .pr_1()
+                    .py_1()
                     .text_size(px(12.))
-                    .text_color(ink(DANGER))
-                    .child(div().flex_1().child(error))
+                    .child(div().size(px(6.)).flex_none().rounded_full().bg(ink(DANGER)))
+                    .child(div().flex_1().min_w_0().text_color(ink(MUTED)).child(error))
                     .child(
                         control("reload-session", tr("重新读取")).on_click(cx.listener(
                             |this, _, _, cx| {
@@ -2062,6 +2071,21 @@ impl Desktop {
                                 cx.notify();
                             },
                         )),
+                    )
+                    .child(
+                        control("dismiss-session-error", "")
+                            .w(px(24.))
+                            .h(px(24.))
+                            .child(symbol(icons::TAB_CLOSE, 12.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let key = this.key();
+                                if let Some(session) = this.sessions.get_mut(&key) {
+                                    session.error = None;
+                                    session.turn_error = None;
+                                    session.history_error = None;
+                                }
+                                cx.notify();
+                            })),
                     ),
             );
         }
@@ -2491,12 +2515,9 @@ impl Desktop {
             .children(self.voice_status(cx).map(|activity| div().px_2().pt_1().child(activity)))
             .bg(crate::theme::composer(0xf9f9fb).alpha(0.93))
             .border_color(rgb(if focused { ACCENT } else { LINE }))
-            .when(crate::winter::enabled(), |panel| {
-                crate::winter::ice(panel, crate::winter::PANEL_CORNERS, true).border_color(if focused {
-                    gpui::Hsla::from(rgb(ACCENT))
-                } else {
-                    gpui::hsla(0., 0., 1., 0.14)
-                })
+            .when(crate::ambience::enabled(), |panel| {
+                crate::ambience::panel(panel, crate::ambience::PANEL_CORNERS, true)
+                    .border_color(crate::ambience::edge(focused))
             })
             .when(may_edit_files, |panel| {
                 panel
@@ -2518,8 +2539,8 @@ impl Desktop {
                 .relative()
                 .child(composer)
                 .children(
-                    crate::winter::enabled()
-                        .then(|| crate::winter::anchor(crate::winter::Surface::Composer)),
+                    crate::ambience::enabled()
+                        .then(|| crate::ambience::anchor(crate::ambience::Surface::Composer)),
                 )
                 .children(status_grip)
                 .children(reference.then(|| self.reference_element(pane_width, cx)))
@@ -2532,7 +2553,7 @@ impl Desktop {
             .justify_center()
             .px_3()
             // 冬夜: clear of the drift piled on the status bar.
-            .pb(px(if crate::winter::enabled() { 20. } else { 12. }))
+            .pb(px(crate::ambience::composer_gap()))
             .pt_2()
             .child(stack)
     }
@@ -2715,14 +2736,10 @@ fn message_body(
                 .border_color(rgb(if editing { ACCENT } else { USER_MESSAGE_BORDER }))
                 .text_color(ink_alpha((CONVERSATION_INK << 8) | 0xe3))
                 .line_height((font_size * 1.3).max(px(19.)))
-                .when(crate::winter::enabled(), |body| {
-                    crate::winter::ice(body, crate::winter::BUBBLE_CORNERS, true)
-                        .border_color(if editing {
-                            gpui::Hsla::from(rgb(ACCENT))
-                        } else {
-                            gpui::hsla(0., 0., 1., 0.12)
-                        })
-                        .child(crate::winter::anchor(crate::winter::Surface::Message(row_index)))
+                .when(crate::ambience::enabled(), |body| {
+                    crate::ambience::panel(body, crate::ambience::BUBBLE_CORNERS, true)
+                        .border_color(crate::ambience::edge(editing))
+                        .child(crate::ambience::anchor(crate::ambience::Surface::Message(row_index)))
                 })
         })
         .when_some(highlight.filter(|_| !editing), |body, color| {

@@ -1219,7 +1219,7 @@ impl Gateway {
         )
         .await??;
         let mut early_frames = Vec::new();
-        let clarify_batch = time::timeout(Duration::from_secs(3), async {
+        let (clarify_batch, device_bridge) = time::timeout(Duration::from_secs(3), async {
             while let Some(frame) = socket.next().await {
                 match frame? {
                     Message::Text(text) => {
@@ -1227,7 +1227,7 @@ impl Gateway {
                             continue;
                         };
                         if value["id"] == capability_id && value["method"].is_null() {
-                            return Ok(value["result"]["canonical_clarify_batch"] == true);
+                            return Ok((value["result"]["canonical_clarify_batch"] == true, value["result"]["device_bridge"] == true));
                         }
                         early_frames.push(value);
                     }
@@ -1239,8 +1239,15 @@ impl Gateway {
             bail!(tr("网关在协商客户端能力时断开"))
         })
         .await
-        .unwrap_or(Ok(false))?;
+        .unwrap_or(Ok((false, false)))?;
 
+        if self.is_local() {
+            // A native ticket can continue finished inbox runs as a desktop client.
+            // Send this separately so older gateways keep their server-request negotiation.
+            let desktop = json!({"jsonrpc":"2.0","id":"lite-local-desktop",
+                "method":"client.capabilities","params":{"desktop_local":true}});
+            time::timeout(TIMEOUT, socket.send(Message::Text(desktop.to_string().into()))).await??;
+        }
         let (out, mut outgoing) = mpsc::unbounded_channel::<Outgoing>();
         let epoch = ready["replay_epoch"]
             .as_str()
@@ -1254,6 +1261,7 @@ impl Gateway {
                 out,
                 canonical,
                 clarify_batch: canonical && clarify_batch,
+                device_bridge,
                 epoch,
                 version,
             })
@@ -1408,6 +1416,7 @@ pub enum Update {
         out: mpsc::UnboundedSender<Outgoing>,
         canonical: bool,
         clarify_batch: bool,
+        device_bridge: bool,
         epoch: String,
         version: Option<String>,
     },

@@ -56,7 +56,7 @@ impl Desktop {
         let search = self.search.read(cx);
         let searching = search.focus_handle(cx).is_focused(window);
         let has_query = search.text().len() > 0;
-        let winter = self.winter_on();
+        let winter = self.ambient_effect().is_some();
         let list = div()
             .w(px(self.sidebar_width(window)))
             .flex_none()
@@ -234,12 +234,12 @@ impl Desktop {
             return list;
         }
         // 冬夜: the list floats as a slab of ice inside the window.
-        crate::winter::ice(
+        crate::ambience::panel(
             list.relative().overflow_hidden().mt(px(8.)).mb(px(18.)).ml(px(10.)),
-            crate::winter::PANEL_CORNERS,
+            crate::ambience::PANEL_CORNERS,
             false,
         )
-        .child(crate::winter::anchor(crate::winter::Surface::Sidebar))
+        .child(crate::ambience::anchor(crate::ambience::Surface::Sidebar))
     }
 
     fn profile_picker(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

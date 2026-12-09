@@ -184,6 +184,7 @@ pub(super) struct CronEditor {
 
 #[derive(Default)]
 pub(super) struct CronTasks {
+    pub inbox: super::cron_inbox::CronInbox,
     pub open: bool,
     pub profile: String,
     pub selected: Option<String>,
@@ -208,6 +209,12 @@ impl Desktop {
         self.cron.open || self.sidebar_open && self.cron_expanded()
     }
 
+    pub(super) fn stop_idle_cron_poll(&mut self) {
+        if self.out.is_none() || (!self.cron_visible() && !self.cron.inbox.can_refresh()) {
+            self.cron.poll = None;
+        }
+    }
+
     pub(super) fn toggle_cron_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace_mut().cron_expanded = !self.cron_expanded();
         self.persist(cx);
@@ -218,6 +225,7 @@ impl Desktop {
     pub(super) fn sync_cron(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let profile = self.active_profile().to_owned();
         if self.cron.profile != profile {
+            self.cron.inbox.reset();
             self.cron.profile = profile;
             self.cron.open = false;
             self.cron.selected = None;
@@ -225,11 +233,14 @@ impl Desktop {
             self.cron.confirmation = None;
             self.cron.error = None;
         }
-        if !self.cron_visible() {
-            self.cron.poll = None;
+        if self.out.is_none() || (!self.cron_visible() && !self.cron.inbox.can_refresh()) {
+            self.stop_idle_cron_poll();
             return;
         }
-        self.refresh_cron_jobs(cx);
+        self.fetch_cron_inbox(Duration::from_secs(45));
+        if self.cron_visible() {
+            self.refresh_cron_jobs(cx);
+        }
         if self.cron.poll.is_none() {
             self.cron.poll = Some(cx.spawn_in(window, async move |view, cx| {
                 loop {
@@ -238,11 +249,14 @@ impl Desktop {
                         .await;
                     if view
                         .update_in(cx, |this, _, cx| {
-                            this.refresh_cron_jobs(cx);
+                            this.fetch_cron_inbox(Duration::from_secs(45));
+                            if this.cron_visible() {
+                                this.refresh_cron_jobs(cx);
+                                cx.notify();
+                            }
                             if this.cron.open {
                                 this.refresh_cron_runs(cx);
                             }
-                            cx.notify();
                         })
                         .is_err()
                     {
@@ -261,6 +275,7 @@ impl Desktop {
     ) {
         self.sync_cron(window, cx);
         self.cron.open = true;
+        self.cron.inbox.open = false;
         self.cron.selected = id;
         self.cron.editor = None;
         self.cron.confirmation = None;
@@ -276,13 +291,12 @@ impl Desktop {
             return;
         }
         self.cron.open = false;
+        self.cron.inbox.open = false;
         self.cron.selected = None;
         self.cron.editor = None;
         self.cron.confirmation = None;
         self.cron.error = None;
-        if !self.cron_visible() {
-            self.cron.poll = None;
-        }
+        self.stop_idle_cron_poll();
         self.workspace_focus.focus(window, cx);
         cx.notify();
     }
@@ -436,6 +450,7 @@ impl Desktop {
     ) {
         self.cron.error = None;
         self.cron.confirmation = None;
+        self.cron.inbox.open = false;
         let name = job.and_then(|job| job.name.as_deref()).unwrap_or_default();
         let schedule = job
             .and_then(|job| {

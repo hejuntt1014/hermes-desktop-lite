@@ -65,6 +65,8 @@ mod theme_editor;
 use background_view::BackgroundView;
 #[path = "settings_view.rs"]
 mod settings_view;
+#[path = "mcp_panel.rs"]
+mod mcp_panel;
 use settings_view::SettingsView;
 #[path = "palette.rs"]
 mod palette;
@@ -106,6 +108,8 @@ use slash_menu::{Lookup, SlashMenu};
 #[path = "reference_menu.rs"]
 mod reference_menu;
 use reference_menu::{PathLookup, ReferenceMenu};
+#[path = "cron_inbox.rs"]
+mod cron_inbox;
 #[path = "cron_tasks.rs"]
 mod cron_tasks;
 #[path = "stage.rs"]
@@ -136,6 +140,8 @@ use profiles::Profiles;
 #[path = "gateway_panel.rs"]
 mod gateway_panel;
 use gateway_panel::GatewayPanel;
+#[path = "device_access.rs"]
+mod device_access;
 
 #[path = "pet_controller.rs"]
 mod pet_controller;
@@ -183,6 +189,7 @@ mod pet_game_sync;
 mod pet_sharpen;
 
 enum Call {
+    Mcp(u64, mcp_panel::Action),
     Create {
         draft: String,
         request: String,
@@ -207,6 +214,7 @@ enum Call {
     Resolve(String, String),
     ModelChange(String),
     ReasoningDisplay(slash_menu::Scope),
+    CronInbox(cron_inbox::InboxRequest),
     WorkStatus(activity::WorkRequest),
     WorkRoster(String),
     ModelOptions(model_controls::MenuScope, model_controls::MenuRequest),
@@ -272,6 +280,7 @@ pub struct Desktop {
     refreshing: bool,
     list_job: Option<Task<()>>,
     save_job: Option<Task<()>>,
+    cache_tick: Option<(i64, Task<()>)>,
     query: String,
     hide_reasoning: bool,
     gateway_reasoning: HashMap<String, crate::reasoning::Display>,
@@ -305,6 +314,7 @@ pub struct Desktop {
     file_download: FileDownload,
     login_url: Option<String>,
     gateway_panel: GatewayPanel,
+    device: device_access::DeviceAccess,
     sidebar_open: bool,
     pane_resize: Option<PaneResize>,
     #[cfg(target_os = "linux")]
@@ -377,7 +387,7 @@ impl Desktop {
                 .masked(true)
                 .placeholder(tr("输入网关令牌"))
         });
-        let gateway_panel = GatewayPanel::new(settings.gateway_mode, settings.suggested_auth());
+        let gateway_panel = GatewayPanel::new(&settings, window, cx);
         let rename = cx.new(|cx| InputState::new(window, cx).placeholder(tr("会话标题")));
         let subscriptions = vec![
             cx.subscribe_in(&palette_input, window, |this, _, event, _, cx| {
@@ -465,6 +475,7 @@ impl Desktop {
             banner,
             gateway: None,
             connection: None,
+            device: Default::default(),
             voice: Default::default(),
             voice_wake: Default::default(),
             out: None,
@@ -491,6 +502,7 @@ impl Desktop {
             refreshing: false,
             list_job: None,
             save_job: None,
+            cache_tick: None,
             query: String::new(),
             hide_reasoning,
             gateway_reasoning: HashMap::new(),
@@ -646,6 +658,7 @@ impl Desktop {
     }
 
     fn restart(&mut self, gateway: Gateway, window: &mut Window, cx: &mut Context<Self>) {
+        self.device_connected(false);
         self.pet_prepare_connection(cx);
         self.reset_voice_connection();
         self.voice_wake = Default::default();
@@ -1415,14 +1428,18 @@ impl Desktop {
                 out,
                 canonical,
                 clarify_batch,
+                device_bridge,
                 epoch,
                 version,
             } => {
                 self.out = Some(out);
+                self.device_connected(device_bridge);
+                self.offer_device_access(window,cx);
                 for session in self.sessions.values_mut() {
                     session.history_rest_unavailable = false;
                 }
                 self.gateway_version = version;
+                self.cron.inbox.reset();
                 self.refresh_slash_connection(cx);
                 self.refresh_reference_connection(cx);
                 self.login_url = None;
@@ -1465,6 +1482,7 @@ impl Desktop {
                 }
             }
             Update::Offline { reason, retry } => {
+                self.device_connected(false);
                 self.voice_socket_offline(retry, cx);
                 self.voice_wake = Default::default();
                 self.login_url = None;
@@ -1472,6 +1490,7 @@ impl Desktop {
                 self.model_controls.picker = None;
                 self.status = if retry { "正在重连" } else { "未连接" };
                 self.out = None;
+                self.stop_idle_cron_poll();
                 self.work_monitor = activity::WorkMonitor::default();
                 self.busy_input = BusyInput::default();
                 self.unread_sessions.clear();
@@ -1566,6 +1585,7 @@ impl Desktop {
 
     fn lost(&mut self, call: Call, timeout: bool, cx: &mut Context<Self>) {
         match call {
+            Call::Mcp(request, _) => self.mcp_lost(request),
             Call::Create { .. } => {
                 self.banner = Some(tr("未收到新会话确认，草稿已保留").into());
             }
@@ -1587,6 +1607,7 @@ impl Desktop {
             Call::ReasoningDisplay(_) => {
                 self.banner = Some(tr("未收到思考显示设置的确认").into());
             }
+            Call::CronInbox(request) => self.lost_inbox_request(request, timeout),
             Call::WorkStatus(request) => self.finish_work(request, &Value::Null, None),
             Call::WorkRoster(profile) => self.finish_work_roster(&profile, &Value::Null, None),
             Call::ModelOptions(scope, request) => self.cancel_model_options(&scope, request),
@@ -1640,6 +1661,15 @@ impl Desktop {
     }
 
     fn frame(&mut self, frame: Value, window: &mut Window, cx: &mut Context<Self>) {
+        if frame["method"].as_str().is_some_and(|name| name.starts_with("device.")) {
+            self.device_request(&frame, window, cx);
+            return;
+        }
+        if frame["id"] == "lite-capabilities" && frame["result"]["device_bridge"] == true {
+            self.device_connected(true);
+            self.offer_device_access(window,cx);
+            return;
+        }
         let received = Instant::now();
         if let Some(id) = frame["id"].as_u64().filter(|_| frame["method"].is_null()) {
             if let Some(call) = self.pending.remove(&id) {
@@ -1667,6 +1697,9 @@ impl Desktop {
             if kind.starts_with("pet.") {
                 self.pet_event(kind, &event["payload"], cx);
                 return;
+            }
+            if kind == "sessions.changed" && event["profile"].as_str().is_none_or(|profile| profile == self.cron.profile) {
+                self.fetch_cron_inbox(std::time::Duration::from_secs(3));
             }
             if kind == "cron.changed"
                 && self.cron_visible()
@@ -1769,10 +1802,10 @@ impl Desktop {
             let completed = was_running && !session.running && kind == "message.complete";
             if self.selected.as_deref() == Some(key.as_str()) {
                 match kind {
-                    "tool.start" => crate::winter::tool_call(),
-                    "error" => crate::winter::error(),
-                    _ if completed && session.turn_error.is_some() => crate::winter::error(),
-                    _ if completed => crate::winter::complete(),
+                    "tool.start" => crate::ambience::tool_call(),
+                    "error" => crate::ambience::error(),
+                    _ if completed && session.turn_error.is_some() => crate::ambience::error(),
+                    _ if completed => crate::ambience::complete(),
                     _ => {}
                 }
             }
@@ -1866,6 +1899,7 @@ impl Desktop {
         let response = &frame["result"];
         let error = frame.get("error").filter(|value| !value.is_null());
         match call {
+            Call::Mcp(request, action) => self.mcp_reply(request, action, response, error, cx),
             Call::Create {
                 draft,
                 request,
@@ -1884,6 +1918,7 @@ impl Desktop {
             Call::VoiceWake(request) => self.voice_wake_result(request, response, error, cx),
             Call::WakeFeed(ack) => { let _ = ack.send(error.is_none() && response["fed"] == true); }
             Call::SetVoiceEngine(profile, engine) => self.voice_engine_saved(&profile, engine, error, cx),
+            Call::CronInbox(request) => self.finish_inbox_request(request, response, error, cx),
             Call::WorkStatus(request) => self.finish_work(request, response, error),
             Call::WorkRoster(profile) => self.finish_work_roster(&profile, response, error),
             Call::ReasoningDisplay(scope) => {
@@ -2979,9 +3014,34 @@ impl Desktop {
 
 fn rpc_error(error: &Value) -> String {
     let message = string(error, "message");
-    if message.is_empty() {
+    if let Some(text) = refusal_text(message) {
+        return text;
+    }
+    // The session authority answers with a bare reason code; its detail is the readable part.
+    let detail = string(&error["data"], "detail");
+    let bare_code = !message.is_empty() && message.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if bare_code && !detail.is_empty() {
+        detail.to_owned()
+    } else if message.is_empty() {
         tr("网关请求失败").to_owned()
     } else {
         message.to_owned()
     }
+}
+
+/// Short names for the reason codes the gateway's session authority refuses with.
+fn refusal_text(code: &str) -> Option<String> {
+    use crate::i18n::format_text;
+    Some(match code {
+        "session_read_only" => format_text!("会话只读", "Session is read-only"),
+        "workspace_unavailable" => format_text!("会话的文件夹已不存在", "Session folder no longer exists"),
+        "launch_credentials_unavailable" => format_text!("会话的 API 密钥已失效", "Session API key is no longer available"),
+        "SESSION_NOT_OWNED" => format_text!("会话已在别处打开", "Session is open elsewhere"),
+        "permission_denied" => format_text!("没有权限", "Permission denied"),
+        "runtime_draining" => format_text!("网关正在重启", "Gateway is restarting"),
+        "session_busy" => tr("会话正在运行，请稍后重试").to_owned(),
+        "revision_conflict" | "stale_generation" => tr("会话状态已变化，请重试").to_owned(),
+        "not_found" => tr("找不到这段会话").to_owned(),
+        _ => return None,
+    })
 }

@@ -62,7 +62,7 @@ pub(super) fn tool_run(
         (Some(ToolGroup::Commands), Some(first)) => {
             let first = command_preview(first);
             if first.is_empty() {
-                ToolGroup::Commands.label(tools.len(), pending)
+                ToolGroup::Commands.label(tools.len(), pending, failed)
             } else {
                 crate::i18n::format_text!(
                     "{} {} + {} 条命令",
@@ -77,39 +77,49 @@ pub(super) fn tool_run(
                 )
             }
         }
-        (Some(group), _) => group.label(tools.len(), pending),
+        (Some(ToolGroup::Skills), Some(first))
+            if pending == 0 && failed == 0 && !first.context.is_empty() =>
+        {
+            let name = compact_preview(&first.context, 80);
+            let more = tools.len() - 1;
+            crate::i18n::format_text!(
+                "已加载技能 · {name} + {more} 项技能",
+                "Loaded skill · {name} + {more} more"
+            )
+        }
+        (Some(group), _) => group.label(tools.len(), pending, failed),
         _ => crate::i18n::format_text!("{} 项工具活动", "{} tool action(s)", tools.len()),
     };
     let weak = entity.downgrade();
-    let header = disclosure(
-        ("tool-run", start),
-        open,
-        title.into(),
-        match group {
-            Some(ToolGroup::Commands) => icons::TERMINAL,
-            Some(ToolGroup::Reading) => icons::FILE_TEXT,
-            Some(ToolGroup::Search) => icons::SIDEBAR_SEARCH,
-            _ => icons::LIST_DETAILS,
-        },
-    )
-    .when(failed > 0, |row| {
-        row.child(badge(
-            crate::i18n::format_text!("{failed} 项失败", "{failed} failed"),
-            true,
-        ))
-    })
-    .on_click(move |_, _, app| {
-        let _ = weak.update(app, |desktop, cx| {
-            desktop.hold_transcript_row_position(start);
-            if !desktop.tool_history.groups.remove(&start) {
-                desktop.tool_history.groups.insert(start);
-            }
-            cx.notify();
+    let header = disclosure(("tool-run", start), open, title.into(), tool_icon(group))
+        .when(failed > 0, |row| {
+            row.child(badge(
+                crate::i18n::format_text!("{failed} 项失败", "{failed} failed"),
+                true,
+            ))
+        })
+        .on_click(move |_, _, app| {
+            let _ = weak.update(app, |desktop, cx| {
+                desktop.hold_transcript_row_position(start);
+                if !desktop.tool_history.groups.remove(&start) {
+                    desktop.tool_history.groups.insert(start);
+                }
+                cx.notify();
+            });
         });
-    });
+    let thumbnails = (group == Some(ToolGroup::Images))
+        .then(|| {
+            let inputs: Vec<_> = tools
+                .iter()
+                .filter_map(|tool| tool.input_image.clone())
+                .collect();
+            images.tool_thumbnails(&inputs, entity, app)
+        })
+        .flatten();
     div()
         .w_full()
         .child(header)
+        .children(thumbnails.map(tool_thumbnail_row))
         .when(open, |run| {
             run.child(
                 div()
@@ -118,7 +128,7 @@ pub(super) fn tool_run(
                     .border_l_1()
                     .border_color(rgb(0xe4e9ef))
                     .children(tools.into_iter().enumerate().map(|(offset, tool)| {
-                        tool_row(start + offset, tool, images, entity, window, app)
+                        tool_row(start + offset, tool, None, entity, window, app)
                     })),
             )
         })
@@ -128,7 +138,7 @@ pub(super) fn tool_run(
 pub(super) fn tool_row(
     index: usize,
     tool: Tool,
-    images: &TranscriptImages<'_>,
+    images: Option<&TranscriptImages<'_>>,
     entity: &Entity<Desktop>,
     window: &mut Window,
     app: &mut App,
@@ -172,13 +182,7 @@ pub(super) fn tool_row(
     let show_fetch = missing && (retry || fetch.is_none());
     let scope = open.then(|| format!("tool-details-{key}-{index}-{}", tool.id));
     let title = tool_title(&tool);
-    let icon = match tool_group(&tool) {
-        Some(ToolGroup::Commands) => icons::TERMINAL,
-        Some(ToolGroup::Reading) => icons::FILE_TEXT,
-        Some(ToolGroup::Search) => icons::SIDEBAR_SEARCH,
-        _ if tool.name.as_ref() == "vision_analyze" => icons::EYE,
-        _ => icons::LIST_DETAILS,
-    };
+    let icon = tool_icon(tool_group(&tool));
     let weak = entity.downgrade();
     let weak_retry = weak.clone();
     let id = tool.id.clone();
@@ -189,10 +193,11 @@ pub(super) fn tool_row(
     } else {
         None
     };
-    let thumbnail = tool
-        .input_image
-        .as_ref()
-        .and_then(|image| images.tool_thumbnail(image, entity, app));
+    let thumbnail = images
+        .zip(tool.input_image.as_ref())
+        .and_then(|(images, image)| {
+            images.tool_thumbnails(std::slice::from_ref(image), entity, app)
+        });
     div()
         .id(("tool-entry", index))
         .w_full()
@@ -211,7 +216,7 @@ pub(super) fn tool_row(
                     });
                 }),
         )
-        .children(thumbnail.map(|image| div().ml_4().px_2().pb_1().child(image)))
+        .children(thumbnail.map(tool_thumbnail_row))
         .when_some(scope, |row, scope| {
             let id = tool.id.clone();
             row.child(
@@ -239,6 +244,20 @@ pub(super) fn tool_row(
             )
         })
         .into_any_element()
+}
+
+fn tool_thumbnail_row(thumbnails: Div) -> Div {
+    div().ml_4().px_2().pb_1().child(thumbnails)
+}
+
+fn tool_icon(group: Option<ToolGroup>) -> &'static str {
+    match group {
+        Some(ToolGroup::Commands) => icons::TERMINAL,
+        Some(ToolGroup::Reading) => icons::FILE_TEXT,
+        Some(ToolGroup::Search) => icons::SIDEBAR_SEARCH,
+        Some(ToolGroup::Images) => icons::EYE,
+        Some(ToolGroup::Skills) | None => icons::LIST_DETAILS,
+    }
 }
 
 fn disclosure(

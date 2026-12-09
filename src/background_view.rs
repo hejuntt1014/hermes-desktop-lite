@@ -21,7 +21,7 @@ use crate::{
 use super::{
     Desktop,
     settings_view::setting_row,
-    view::{CANVAS, control, svg_symbol},
+    view::{CANVAS, control},
 };
 
 pub(super) struct BackgroundView {
@@ -281,7 +281,9 @@ impl Desktop {
                 .text_color(ink(0x68768b))
                 .child(tr("正在读取…"));
         };
-        for (heading, section) in [(tr("内置背景"), &tiles[..2]), (tr("我的背景"), &tiles[2..])]
+        let builtin = wallpapers::Builtin::ALL.len().min(tiles.len());
+        for (heading, section) in
+            [(tr("内置背景"), &tiles[..builtin]), (tr("我的背景"), &tiles[builtin..])]
         {
             if section.is_empty() {
                 continue;
@@ -294,7 +296,7 @@ impl Desktop {
                             .text_color(ink(0x68768b))
                             .child(heading),
                     )
-                    .child(div().grid().grid_cols(4).gap_2().children(
+                    .child(div().grid().grid_cols(5).gap_2().children(
                         section.iter().enumerate().map(|(index, tile)| {
                             let prefs = self.settings.display.background();
                             let is_selected = match &tile.source {
@@ -305,9 +307,14 @@ impl Desktop {
                             };
                             let source = tile.source.clone();
                             let label: SharedString = source.label().into();
+                            let forget = match &tile.source {
+                                WallpaperSource::File(path) => Some(path.clone()),
+                                WallpaperSource::Builtin(_) => None,
+                            };
                             div()
                                 .id((heading, index))
                                 .aria_label(label.clone())
+                                .relative()
                                 .min_w_0()
                                 .p_1()
                                 .rounded(px(6.))
@@ -316,7 +323,8 @@ impl Desktop {
                                 .bg(rgb(if is_selected { 0xe2e9f7 } else { 0xffffff }))
                                 .child(
                                     div()
-                                        .h(px(57.))
+                                        .w_full()
+                                        .aspect_ratio(16. / 9.)
                                         .rounded(px(4.))
                                         .overflow_hidden()
                                         .bg(rgb(0xf4f5f7))
@@ -348,6 +356,29 @@ impl Desktop {
                                         .text_color(ink(0x68768b))
                                         .child(tr("原图不可用"))
                                 }))
+                                .children(forget.map(|path| {
+                                    div()
+                                        .id(("forget-wallpaper", index))
+                                        .aria_label(tr("移除"))
+                                        .absolute()
+                                        .top(px(7.))
+                                        .right(px(7.))
+                                        .size(px(18.))
+                                        .rounded_full()
+                                        .bg(gpui::hsla(0., 0., 0., 0.55))
+                                        .hover(|button| button.bg(gpui::hsla(0., 0.7, 0.45, 0.9)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(12.))
+                                        .text_color(gpui::white())
+                                        .cursor_pointer()
+                                        .child("×")
+                                        .on_click(cx.listener(move |desktop, _, window, cx| {
+                                            cx.stop_propagation();
+                                            desktop.forget_wallpaper(path.clone(), window, cx)
+                                        }))
+                                }))
                         }),
                     ));
         }
@@ -368,16 +399,18 @@ impl Desktop {
 
     pub(super) fn has_workspace_background(&self) -> bool {
         let prefs = self.settings.display.background();
-        prefs.window_transparency() != 0 || self.background_view.image.is_some() || self.winter_on()
+        prefs.window_transparency() != 0
+            || self.background_view.image.is_some()
+            || self.ambient_effect().is_some()
     }
 
-    /// The theme's live effect is on (and the user allows motion).
-    pub(super) fn winter_on(&self) -> bool {
+    /// The theme's live effect, if it has one and the user allows motion.
+    pub(super) fn ambient_effect(&self) -> Option<Effect> {
         let effect = match self.installed_theme() {
             Some(entry) => entry.manifest.effect,
             None => Preset::named(&self.settings.display.theme).and_then(Preset::effect),
         };
-        self.settings.display.motion_effects && effect == Some(Effect::Winter)
+        effect.filter(|_| self.settings.display.motion_effects)
     }
 
     pub(super) fn workspace_tint(&self, solid: u32, tint: f32) -> Rgba {
@@ -417,14 +450,22 @@ impl Desktop {
             }))
     }
 
-    /// The 冬夜 backdrop: the photo under a dusk veil that runs from blue-violet
-    /// at the top to rose at the bottom. The image opacity setting decides how
-    /// much of the photo shows through.
-    pub(super) fn winter_backdrop(&self) -> Div {
+    /// A live theme's backdrop: the photo under a veil in the theme's colors
+    /// (for 冬夜 a dusk running from blue-violet to rose). The image opacity
+    /// setting decides how much of the photo shows through.
+    pub(super) fn ambient_backdrop(&self, effect: Effect) -> Div {
         let prefs = self.settings.display.background();
         let window_opacity = 1. - f32::from(prefs.window_transparency()) / 100.;
         let image = self.background_view.image.as_ref();
         let veil = image.map_or(1., |_| 1. - f32::from(prefs.image_opacity()) / 100.);
+        let (top, bottom) = match effect {
+            Effect::Winter if self.settings.display.theme == Preset::Frost.id() => (0x3e5a92, 0x7090c6),
+            Effect::Winter if self.settings.display.theme == Preset::Winter.id() => (0x575e8a, 0x9977a2),
+            Effect::Winter => (0x424a7c, 0x8c6696),
+            Effect::Xiaoke => crate::xiaoke::VEIL,
+            Effect::Abyss => crate::abyss::VEIL,
+            effect => crate::seasons::veil(effect),
+        };
         div()
             .absolute()
             .inset_0()
@@ -438,8 +479,8 @@ impl Desktop {
             }))
             .child(div().absolute().inset_0().bg(gpui::linear_gradient(
                 180.,
-                gpui::linear_color_stop(gpui::rgb(0x424a7c).alpha(veil * window_opacity), 0.),
-                gpui::linear_color_stop(gpui::rgb(0x8c6696).alpha(veil * 0.86 * window_opacity), 1.),
+                gpui::linear_color_stop(gpui::rgb(top).alpha(veil * window_opacity), 0.),
+                gpui::linear_color_stop(gpui::rgb(bottom).alpha(veil * 0.86 * window_opacity), 1.),
             )))
     }
 
@@ -484,27 +525,35 @@ impl Desktop {
                     button.on_click(cx.listener(|desktop, _, _, cx| desktop.choose_background(cx)))
                 }),
             );
-        div()
+        let current = div()
+            .w(px(200.))
+            .flex_none()
+            .aspect_ratio(16. / 9.)
+            .rounded(px(6.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(0xd4dfef))
+            .bg(rgb(CANVAS))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(11.))
+            .text_color(ink(0x68768b))
+            .map(|frame| match self.background_view.image.clone() {
+                Some(image) => frame.child(img(image).size_full().object_fit(ObjectFit::Cover)),
+                None => frame.child(tr("无背景图")),
+            });
+        let settings = div()
+            .min_w_0()
+            .flex_1()
             .flex()
             .flex_col()
-            .child(self.theme_presets(cx))
-            .child(self.background_preview())
-            .child(setting_row(tr("背景图"), None, picker))
-            .child(self.wallpaper_gallery(cx))
             .children(file_name.map(|file_name| {
                 div()
-                    .py_2()
                     .truncate()
-                    .text_size(px(11.))
-                    .text_color(ink(0x68768b))
-                    .child(file_name)
-            }))
-            .children(self.background_view.error.as_ref().map(|error| {
-                div()
-                    .py_2()
                     .text_size(px(12.))
-                    .text_color(ink(0xa74941))
-                    .child(error.clone())
+                    .text_color(ink(0x4d596d))
+                    .child(file_name)
             }))
             .child(setting_row(
                 tr("图片不透明度"),
@@ -525,7 +574,68 @@ impl Desktop {
                     prefs.window_transparency(),
                     true,
                 ),
-            ))
+            ));
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(self.theme_presets(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(13.))
+                                    .text_color(ink(0x29374a))
+                                    .child(tr("背景图")),
+                            )
+                            .child(picker),
+                    )
+                    .child(div().flex().items_center().gap_4().child(current).child(settings))
+                    .children(self.background_view.error.as_ref().map(|error| {
+                        div()
+                            .text_size(px(12.))
+                            .text_color(ink(0xa74941))
+                            .child(error.clone())
+                    }))
+                    .child(self.wallpaper_gallery(cx)),
+            )
+    }
+
+    /// Drops a picture from 我的背景; themes that showed it fall back to
+    /// their own default.
+    fn forget_wallpaper(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let display = &mut self.settings.display;
+        let showing = display.background().image.as_ref() == Some(&path);
+        display.wallpaper_history.retain(|entry| entry != &path);
+        let release = |prefs: &mut BackgroundPreferences, fallback: &BackgroundPreferences| {
+            if prefs.image.as_ref() == Some(&path) {
+                prefs.image = None;
+                prefs.builtin_image = fallback.builtin_image;
+            }
+        };
+        release(&mut display.background, &BackgroundPreferences::DEFAULT);
+        if let Some(prefs) = display.terminal_background.as_mut() {
+            release(prefs, &BackgroundPreferences::TERMINAL);
+        }
+        for (id, prefs) in display.theme_backgrounds.iter_mut() {
+            release(prefs, BackgroundPreferences::for_theme(id));
+        }
+        if showing {
+            self.background_view.image = None;
+            self.restore_background(window, cx);
+        }
+        self.persist(cx);
+        self.refresh_wallpaper_gallery(cx);
+        cx.notify();
     }
 
     fn theme_presets(&self, cx: &mut Context<Self>) -> Div {
@@ -592,6 +702,7 @@ impl Desktop {
                     .children(choices.into_iter().enumerate().map(
                         |(index, (id, name, palette))| {
                             let selected = self.settings.display.theme == id;
+                            let picture = self.theme_picture(id);
                             let id = id.to_owned();
                             let name: SharedString = name.to_owned().into();
                             div()
@@ -605,7 +716,7 @@ impl Desktop {
                                 .bg(rgb(if selected { 0xe2e9f7 } else { 0xffffff }))
                                 .hover(|card| card.border_color(rgb(0x185aff)))
                                 .cursor_pointer()
-                                .child(theme_thumbnail(palette))
+                                .child(theme_thumbnail(palette, picture))
                                 .child(
                                     div()
                                         .truncate()
@@ -621,6 +732,24 @@ impl Desktop {
                         },
                     )),
             )
+    }
+
+    /// The gallery thumbnail of the picture a theme shows behind it.
+    fn theme_picture(&self, id: &str) -> Option<(Arc<RenderImage>, f32)> {
+        let prefs = self.settings.display.background_for(id);
+        let source = match (prefs.builtin_image, &prefs.image) {
+            (Some(image), _) => WallpaperSource::Builtin(image),
+            (None, Some(path)) => WallpaperSource::File(path.clone()),
+            (None, None) => return None,
+        };
+        self.background_view
+            .gallery
+            .as_ref()?
+            .iter()
+            .find(|tile| tile.source == source)?
+            .thumbnail
+            .clone()
+            .map(|image| (image, f32::from(prefs.image_opacity()) / 100.))
     }
 
     pub(super) fn installed_theme(&self) -> Option<&InstalledTheme> {
@@ -743,86 +872,6 @@ impl Desktop {
         }));
     }
 
-    fn background_preview(&self) -> Div {
-        let line = |width| {
-            div()
-                .h(px(4.))
-                .w(px(width))
-                .rounded(px(2.))
-                .bg(rgb(0x7f90a6).alpha(0.38))
-        };
-        div()
-            .mt_2()
-            .mb_2()
-            .h(px(154.))
-            .flex_none()
-            .rounded(px(8.))
-            .bg(rgb(0xdce6f4))
-            .p_3()
-            .child(
-                div()
-                    .relative()
-                    .size_full()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgb(0xd4dfef))
-                    .shadow_sm()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .child(self.workspace_background())
-                    .child(
-                        div()
-                            .relative()
-                            .h(px(23.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .px_2()
-                            .bg(self.workspace_tint(0xf4f5f7, 0.48))
-                            .child(svg_symbol(crate::icons::SIDEBAR_LEFT, 12., 0x647990)),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .flex()
-                            .child(
-                                div()
-                                    .w(px(78.))
-                                    .p_2()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .bg(self.workspace_tint(0xfafafa, 0.34))
-                                    .child(line(39.))
-                                    .child(line(47.))
-                                    .child(line(34.)),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .p_2()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .h(px(19.))
-                                            .rounded(px(4.))
-                                            .bg(rgb(0xe8f1fc).alpha(0.76))
-                                            .flex()
-                                            .items_center()
-                                            .px_2()
-                                            .child(line(88.)),
-                                    )
-                                    .child(line(120.))
-                                    .child(line(94.)),
-                            ),
-                    ),
-            )
-    }
 }
 
 pub(super) fn wallpaper_bytes(
@@ -867,42 +916,78 @@ pub(super) fn apply_theme(
     );
 }
 
-fn theme_thumbnail(palette: Palette) -> Div {
+/// A miniature of the window in a theme: its picture (if it has one) under
+/// the tab strip, sidebar, two messages and the composer in its colors.
+fn theme_thumbnail(palette: Palette, picture: Option<(Arc<RenderImage>, f32)>) -> Div {
+    let glass: f32 = if picture.is_some() { 0.72 } else { 1. };
+    let tone = |color: u32, alpha: f32| gpui::rgb(color).alpha(alpha);
+    let bubble = |width: f32, color: u32| {
+        div()
+            .h(px(8.))
+            .w(gpui::relative(width))
+            .rounded(px(2.))
+            .bg(tone(color, (glass + 0.1).min(1.)))
+    };
     div()
+        .relative()
+        .w_full()
+        .aspect_ratio(2.)
         .rounded(px(4.))
         .overflow_hidden()
-        .h(px(36.))
-        .flex()
-        .flex_col()
         .bg(gpui::rgb(palette.canvas))
+        .children(picture.map(|(image, opacity)| {
+            div()
+                .absolute()
+                .inset_0()
+                .child(img(image).size_full().object_fit(ObjectFit::Cover))
+                .child(div().absolute().inset_0().bg(tone(palette.canvas, 1. - opacity)))
+        }))
         .child(
             div()
-                .h(px(9.))
-                .flex_none()
-                .bg(gpui::rgb(palette.chrome))
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div().h(px(9.)).flex_none().bg(tone(palette.chrome, glass)).child(
+                        div()
+                            .ml(px(18.))
+                            .h_full()
+                            .w(px(26.))
+                            .bg(tone(palette.surface, glass))
+                            .border_b_1()
+                            .border_color(gpui::rgb(palette.accent)),
+                    ),
+                )
                 .child(
                     div()
-                        .ml_2()
-                        .h_full()
-                        .w(px(22.))
-                        .bg(gpui::rgb(palette.surface))
-                        .border_b_1()
-                        .border_color(gpui::rgb(palette.accent)),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .child(div().w(px(12.)).h_full().bg(gpui::rgb(palette.surface)))
-                .child(
-                    div().flex_1().px_1().pt_1().child(
-                        div()
-                            .h(px(7.))
-                            .w_full()
-                            .rounded(px(2.))
-                            .bg(gpui::rgb(palette.message)),
-                    ),
+                        .flex()
+                        .flex_1()
+                        .child(div().w(px(16.)).h_full().bg(tone(palette.surface, glass * 0.85)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .p(px(5.))
+                                .child(bubble(0.7, palette.message))
+                                .child(div().flex().justify_end().child(bubble(0.45, palette.selection)))
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .h(px(10.))
+                                        .rounded(px(3.))
+                                        .bg(tone(palette.surface, (glass + 0.1).min(1.)))
+                                        .border_1()
+                                        .border_color(tone(palette.line, 0.8))
+                                        .flex()
+                                        .justify_end()
+                                        .items_center()
+                                        .pr(px(2.))
+                                        .child(div().size(px(5.)).rounded_full().bg(gpui::rgb(palette.accent))),
+                                ),
+                        ),
                 ),
         )
 }

@@ -14,7 +14,12 @@ use serde::{Deserialize, Serialize};
 pub struct Settings {
     pub address: String,
     pub gateway_mode: GatewayMode,
+    pub device_id: String,
+    #[serde(skip_serializing)]
+    device_gateways: BTreeSet<String>,
+    pub device_modes: BTreeMap<String, DeviceMode>,
     pub remote_auth: Option<RemoteAuth>,
+    pub saved_gateways: BTreeMap<String, SavedGateway>,
     pub workspaces: BTreeMap<String, Workspace>,
     pub display: DisplayPreferences,
     pub attachment_transport: AttachmentTransport,
@@ -25,6 +30,16 @@ pub struct Settings {
     pub window: Option<SavedWindow>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub clipboard_files: BTreeSet<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceMode { Off, Ask, Always }
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SavedGateway {
+    pub name: String,
+    pub auth: RemoteAuth,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,7 +258,12 @@ impl DisplayPreferences {
     }
 
     pub fn background(&self) -> &BackgroundPreferences {
-        match self.theme.as_str() {
+        self.background_for(&self.theme)
+    }
+
+    /// The background a theme shows, whether or not it is the active one.
+    pub fn background_for(&self, theme: &str) -> &BackgroundPreferences {
+        match theme {
             "terminal" => self
                 .terminal_background
                 .as_ref()
@@ -252,7 +272,7 @@ impl DisplayPreferences {
             id => self
                 .theme_backgrounds
                 .get(id)
-                .unwrap_or(&BackgroundPreferences::DEFAULT),
+                .unwrap_or_else(|| BackgroundPreferences::for_theme(id)),
         }
     }
 
@@ -262,7 +282,10 @@ impl DisplayPreferences {
                 .terminal_background
                 .get_or_insert(BackgroundPreferences::TERMINAL),
             "default" => &mut self.background,
-            id => self.theme_backgrounds.entry(id.to_owned()).or_default(),
+            id => self
+                .theme_backgrounds
+                .entry(id.to_owned())
+                .or_insert_with(|| BackgroundPreferences::for_theme(id).clone()),
         }
     }
 
@@ -282,6 +305,7 @@ impl DisplayPreferences {
 pub struct BackgroundPreferences {
     pub image: Option<PathBuf>,
     pub use_theme_image: bool,
+    #[serde(default, deserialize_with = "crate::wallpapers::read_optional_builtin")]
     pub builtin_image: Option<crate::wallpapers::Builtin>,
     pub image_opacity: u8,
     pub window_transparency: u8,
@@ -309,6 +333,42 @@ impl BackgroundPreferences {
         image_opacity: 15,
         window_transparency: 0,
     };
+
+    const fn seasonal(image: crate::wallpapers::Builtin) -> Self {
+        Self {
+            image: None,
+            builtin_image: Some(image),
+            use_theme_image: false,
+            image_opacity: 72,
+            window_transparency: 0,
+        }
+    }
+
+    /// What a theme starts with before the user picks a background: the
+    /// seasonal themes come with their own picture.
+    pub fn for_theme(id: &str) -> &'static Self {
+        use crate::wallpapers::Builtin;
+        static PLAIN: BackgroundPreferences = BackgroundPreferences::DEFAULT;
+        static WINTER: BackgroundPreferences = BackgroundPreferences::seasonal(Builtin::WinterPosterFull);
+        static FROST: BackgroundPreferences = BackgroundPreferences::seasonal(Builtin::WinterWink);
+        static SPRING: BackgroundPreferences = BackgroundPreferences::seasonal(Builtin::Spring);
+        static SUMMER: BackgroundPreferences = BackgroundPreferences::seasonal(Builtin::Summer);
+        static AUTUMN: BackgroundPreferences = BackgroundPreferences::seasonal(Builtin::Autumn);
+        static KAWAII: BackgroundPreferences = BackgroundPreferences::seasonal(Builtin::Kawaii);
+        static XIAOKE: BackgroundPreferences = BackgroundPreferences::seasonal(Builtin::Xiaoke);
+        static ABYSS: BackgroundPreferences = BackgroundPreferences::seasonal(Builtin::Abyss);
+        match id {
+            "winter" => &WINTER,
+            "frost" => &FROST,
+            "spring" => &SPRING,
+            "summer" => &SUMMER,
+            "autumn" => &AUTUMN,
+            "kawaii" => &KAWAII,
+            "xiaoke" => &XIAOKE,
+            "abyss" => &ABYSS,
+            _ => &PLAIN,
+        }
+    }
 
     pub fn image_opacity(&self) -> u8 {
         self.image_opacity.min(100)
@@ -693,7 +753,17 @@ impl Settings {
 
     pub fn load() -> Result<Self> {
         match fs::read(Self::path()?) {
-            Ok(data) => Ok(serde_json::from_slice(&data).context(tr("无法读取应用配置"))?),
+            Ok(data) => {
+                let mut settings: Self = serde_json::from_slice(&data).context(tr("无法读取应用配置"))?;
+                if !settings.address.is_empty() && !settings.saved_gateways.contains_key(&settings.address) {
+                    let saved = SavedGateway { name: String::new(), auth: settings.suggested_auth() };
+                    settings.saved_gateways.insert(settings.address.clone(), saved);
+                }
+                for url in std::mem::take(&mut settings.device_gateways) {
+                    settings.device_modes.entry(url).or_insert(DeviceMode::Ask);
+                }
+                Ok(settings)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error.into()),
         }
