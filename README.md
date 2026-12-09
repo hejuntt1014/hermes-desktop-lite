@@ -4,7 +4,7 @@
 
 # Hermes Lite
 
-**[Hermes Agent](https://github.com/NousResearch/hermes-agent) 的原生客户端：启动快、占内存少，还会下雪**
+**[Hermes Agent](https://github.com/NousResearch/hermes-agent) 第三方客户端：Rust + GPUI 原生桌面端与 Flutter 移动端**
 
 简体中文 · [English](README.en.md)
 
@@ -17,17 +17,17 @@
 
 <p align="center">
   <img src="docs/screenshots/themes-hero.webp" alt="冬夜、甜梦、深海、夏日四套动态主题" width="100%">
-  <br><sub>冬夜 · 甜梦 · 深海 · 夏日：雪花、爱心、水母和泡泡都是实时渲染的，不是视频</sub>
+  <br><sub>动态主题：冬夜 · 甜梦 · 深海 · 夏日（实时渲染）</sub>
 </p>
 
-Hermes Lite 是 Hermes Agent 的第三方客户端，包含桌面端（Rust + GPUI）和移动端（Flutter）。连上你自己的 Hermes 网关，就能浏览会话、收发消息、传附件、语音对话，还能让 Hermes 远程操作你的电脑。
+Hermes Lite 是 Hermes Agent 的第三方客户端，包含桌面端（Rust + GPUI）和移动端（Flutter）。连接自建的 Hermes 网关后，可浏览会话、收发消息、上传附件、进行语音对话，并支持由 Hermes 远程操作电脑。
 
-- **快**：冷启动 0.85 秒出窗口，内存只有官方桌面端的七分之一左右，见[性能](#性能)
-- **好看**：12 套内置主题，其中 8 套带实时动画；还能直接让 AI 帮你设计新主题，见[动态主题](#动态主题)
-- **有温度**：自带一只会成长的桌面宠物「小可酱」，她有自己的 Hermes 大脑，见[桌面宠物养成](#桌面宠物养成)
-- **全平台**：Windows、macOS、Linux 桌面端，加上 Android / iOS 移动端
+- **性能**：冷启动 0.85 秒显示主窗口，内存占用约为官方桌面端的七分之一，详见[性能](#性能)
+- **主题**：内置 12 套主题，其中 8 套带实时动画；支持由 AI 设计新主题，详见[动态主题](#动态主题)
+- **桌面宠物**：内置桌面宠物「小可酱」，由独立的 Hermes 会话驱动，详见[桌面宠物养成](#桌面宠物养成)
+- **跨平台**：桌面端支持 Windows、macOS、Linux，移动端支持 Android、iOS
 
-有想法或遇到问题，欢迎提 [Issue](https://github.com/hejuntt1014/hermes-desktop-lite/issues)。
+问题反馈与功能建议请提交 [Issue](https://github.com/hejuntt1014/hermes-desktop-lite/issues)。
 
 ## 下载
 
@@ -64,10 +64,10 @@ Windows 启动时若提示缺少 `VCRUNTIME140.dll`，请安装 [Microsoft Visua
   </tr>
 </table>
 
-- **实时动画**：飘雪、落樱、落叶、泡泡、水母和鱼群都是实时绘制的。春樱和金秋里鼠标能吹散花瓣和落叶，夏日里能戳破泡泡，甜梦里鼠标会拖出一串小星星
-- **背景图**：每套主题都可以换成自己的图片，单独调透明度和窗口透明度；改乱了点主题右上角的 ↺ 一键恢复
-- **用 AI 做主题**：在「设置 → 外观」点「✨ 用 AI 做主题」，Hermes 会问你想要什么风格，然后配好颜色、选好粒子效果，有画图服务时还会画一张专属背景图。聊天里会出现主题卡片，点「预览」直接在 Lite 里看效果，满意了点「安装并应用」
-- **主题包**：主题可以导出成 `.hermes-theme` 文件分享给别人，格式见[主题格式说明](docs/theme-format.md)
+- **实时动画**：冬夜、晴雪、春樱、夏日、金秋、甜梦、小克、深海 8 套主题带实时渲染的场景动画（飘雪、落樱、落叶、气泡、星空、水母与鱼群）。春樱、金秋、夏日、甜梦的粒子会响应鼠标
+- **背景图**：每套主题可单独设置背景图、图片透明度和窗口透明度；修改过的主题可通过卡片右上角的 ↺ 恢复默认
+- **AI 主题设计**：在「设置 → 外观」点击「✨ 用 AI 做主题」，Hermes 会根据描述生成配色、粒子效果和背景图（需网关配置图像生成服务），并在对话中给出主题卡片，可先预览再安装
+- **主题包**：主题可导出为 `.hermes-theme` 文件分享，格式说明见[主题格式](docs/theme-format.md)
 
 ## 性能
 

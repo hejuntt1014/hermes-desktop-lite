@@ -4,7 +4,7 @@
 
 # Hermes Lite
 
-**A native client for [Hermes Agent](https://github.com/NousResearch/hermes-agent): fast to start, light on memory, and it snows**
+**A third-party client for [Hermes Agent](https://github.com/NousResearch/hermes-agent): a native Rust + GPUI desktop app and a Flutter mobile app**
 
 [简体中文](README.md) · English
 
@@ -17,17 +17,17 @@
 
 <p align="center">
   <img src="docs/screenshots/themes-hero.webp" alt="The Winter Night, Sweet Dream, Deep Sea and Summer Day live themes" width="100%">
-  <br><sub>Winter Night · Sweet Dream · Deep Sea · Summer Day: the snow, hearts, jellyfish and bubbles are drawn live, not a video</sub>
+  <br><sub>Live themes: Winter Night · Sweet Dream · Deep Sea · Summer Day (rendered in real time)</sub>
 </p>
 
-Hermes Lite is a third-party client for Hermes Agent, with a desktop app (Rust + GPUI) and a mobile app (Flutter). Connect it to your own Hermes gateway to browse conversations, send messages, share attachments, talk by voice and let Hermes operate your computer.
+Hermes Lite is a third-party client for Hermes Agent, with a desktop app (Rust + GPUI) and a mobile app (Flutter). Connect it to your own Hermes gateway to browse conversations, send messages, share attachments and talk by voice, and to let Hermes operate your computer remotely.
 
-- **Fast**: the main window is up 0.85 s after a cold start, using about a seventh of the official desktop client's memory. See [Performance](#performance)
-- **Beautiful**: 12 built-in themes, 8 of them animated, and an AI theme designer that makes new ones for you. See [Live themes](#live-themes)
-- **Alive**: a desktop pet, Xiaoke, who grows up with you and thinks with her own Hermes brain. See [Desktop pet](#desktop-pet)
-- **Everywhere**: desktop apps for Windows, macOS and Linux, plus Android and iOS
+- **Performance**: the main window appears 0.85 s after a cold start, with about a seventh of the official desktop client's memory use. See [Performance](#performance)
+- **Themes**: 12 built-in themes, 8 of them animated, plus AI-assisted theme design. See [Live themes](#live-themes)
+- **Desktop pet**: a built-in pet, Xiaoke, driven by her own Hermes conversation. See [Desktop pet](#desktop-pet)
+- **Cross-platform**: desktop apps for Windows, macOS and Linux; mobile apps for Android and iOS
 
-Ideas and bug reports are welcome in [Issues](https://github.com/hejuntt1014/hermes-desktop-lite/issues).
+Bug reports and feature requests go to [Issues](https://github.com/hejuntt1014/hermes-desktop-lite/issues).
 
 ## Download
 
@@ -64,10 +64,10 @@ If Windows reports that `VCRUNTIME140.dll` is missing at startup, install the [M
   </tr>
 </table>
 
-- **Live scenes**: snow, petals, leaves, bubbles, jellyfish and fish are drawn in real time. In Sakura Spring and Golden Autumn the pointer blows petals and leaves away, in Summer Day it pops bubbles, and in Sweet Dream it trails little stars
-- **Wallpapers**: give any theme your own picture and set its opacity and the window transparency; the ↺ badge on a theme restores its own look
-- **Design a theme with AI**: in Settings → Appearance, click "✨ Design with AI". Hermes asks what you'd like, picks the colours and the particle effect, and paints a wallpaper when an image backend is available. A theme card appears in the chat: click Preview to try it in Lite, then Install and apply
-- **Theme packages**: export a theme as a `.hermes-theme` file to share it; see the [theme format](docs/theme-format.md)
+- **Live scenes**: eight themes (Winter Night, Clear Snow, Sakura Spring, Summer Day, Golden Autumn, Sweet Dream, Little Claude, Deep Sea) render animated scenes in real time: snow, petals, leaves, bubbles, a night sky, jellyfish and fish. Particles in Sakura Spring, Golden Autumn, Summer Day and Sweet Dream respond to the pointer
+- **Wallpapers**: each theme keeps its own wallpaper, image opacity and window transparency; the ↺ badge on a theme card restores its defaults
+- **AI theme design**: in Settings → Appearance, click "✨ Design with AI". Hermes turns a description into a palette, a particle effect and a wallpaper (when the gateway has an image backend), and returns a theme card in the chat to preview before installing
+- **Theme packages**: themes export as `.hermes-theme` files; see the [theme format](docs/theme-format.md)
 
 ## Performance
 
