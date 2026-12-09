@@ -12,11 +12,23 @@ const INLINE_BUDGET: usize = 768 * 1024;
 
 pub(crate) fn forward(request: &str) -> Result<()> {
     let mut bytes = Vec::new();
-    io::stdin().read_to_end(&mut bytes)?;
+    let mut input = io::stdin().lock();
+    let mut block = [0u8; 32 * 1024];
     let mut out = io::stdout().lock();
-    let Ok(mut result) = serde_json::from_slice::<Value>(&bytes) else {
-        out.write_all(&bytes)?;
-        return Ok(());
+    // A call returns one JSON object. Descendants of the driver can inherit
+    // stdout and keep it open after the complete response has arrived.
+    let mut result = loop {
+        let n = input.read(&mut block)?;
+        if n == 0 {
+            out.write_all(&bytes)?;
+            return Ok(());
+        }
+        bytes.extend_from_slice(&block[..n]);
+        if block[..n].iter().rev().find(|b| !b.is_ascii_whitespace()) == Some(&b'}')
+            && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+        {
+            break value;
+        }
     };
     let Some(returned) = result["screenshot_file_path"].as_str() else {
         out.write_all(&bytes)?;

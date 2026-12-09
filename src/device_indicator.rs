@@ -1,15 +1,233 @@
 //! Non-activating Windows screen-control signal. Keep the middle of every display
 //! completely window-free so the driver's window picker still finds the target.
-use std::{mem, ptr};
+use std::{cell::RefCell, collections::HashMap, mem, ptr};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+
+#[derive(Clone, Copy)]
+struct Colors {
+    accent: [f32; 3],
+    primary: [f32; 3],
+    surface: [f32; 3],
+    text: [f32; 3],
+    line: [f32; 3],
+}
+
+fn channels(color: u32) -> [f32; 3] {
+    [
+        ((color >> 16) & 255) as f32,
+        ((color >> 8) & 255) as f32,
+        (color & 255) as f32,
+    ]
+}
+
+impl From<crate::theme::Palette> for Colors {
+    fn from(p: crate::theme::Palette) -> Self {
+        Self {
+            accent: channels(p.accent),
+            primary: channels(p.primary),
+            surface: channels(p.surface),
+            text: channels(p.foreground),
+            line: channels(p.line),
+        }
+    }
+}
+
+fn blend(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t)
+}
 
 #[derive(Default)]
 pub(crate) struct Indicator(Vec<usize>);
+
+struct Pointer {
+    colors: Colors,
+    pos: Option<(i32, i32)>,
+    monitor: usize,
+    cursor: usize,
+    half: i32,
+}
+
+thread_local! {
+    static POINTERS: RefCell<HashMap<usize, Pointer>> = RefCell::new(HashMap::new());
+}
+
+fn pointer_start(hwnd: HWND, colors: Colors) {
+    POINTERS.with(|s| {
+        s.borrow_mut().insert(
+            hwnd as usize,
+            Pointer {
+                colors,
+                pos: None,
+                monitor: 0,
+                cursor: 0,
+                half: 0,
+            },
+        )
+    });
+    unsafe {
+        SetTimer(hwnd, 1, 16, Some(pointer_tick));
+        pointer_tick(hwnd, WM_TIMER, 1, 0);
+    }
+}
+
+unsafe extern "system" fn pointer_tick(hwnd: HWND, _: u32, _: usize, _: u32) {
+    POINTERS.with(|store| {
+        let Ok(mut pointers) = store.try_borrow_mut() else {
+            return;
+        };
+        let Some(p) = pointers.get_mut(&(hwnd as usize)) else {
+            return;
+        };
+        unsafe {
+            let mut ci: CURSORINFO = mem::zeroed();
+            ci.cbSize = mem::size_of_val(&ci) as u32;
+            if GetCursorInfo(&mut ci) == 0 || ci.flags != CURSOR_SHOWING {
+                if p.pos.take().is_some() {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                return;
+            }
+            let POINT { x, y } = ci.ptScreenPos;
+            if p.pos == Some((x, y)) && p.cursor == ci.hCursor as usize {
+                return;
+            }
+            let m = MonitorFromPoint(ci.ptScreenPos, MONITOR_DEFAULTTONEAREST) as usize;
+            if p.pos.is_none() || p.monitor != m || p.cursor != ci.hCursor as usize {
+                let scale = display_scale(x, y);
+                p.half = (52. * scale).ceil() as i32;
+                let half = p.half;
+                paint(
+                    hwnd,
+                    x - half,
+                    y - half,
+                    half * 2,
+                    half * 2,
+                    |dc, pixels| {
+                        render_pointer(dc, pixels, half, scale, p.colors, ci.hCursor);
+                    },
+                );
+                p.monitor = m;
+                p.cursor = ci.hCursor as usize;
+            } else {
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    x - p.half,
+                    y - p.half,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+                );
+            }
+            p.pos = Some((x, y));
+        }
+    });
+}
+
+unsafe fn render_pointer(
+    dc: HDC,
+    out: &mut [u32],
+    half: i32,
+    scale: f32,
+    colors: Colors,
+    cursor: HCURSOR,
+) {
+    let side = half * 2;
+    for (i, pixel) in out.iter_mut().enumerate() {
+        let dx = (i as i32 % side - half) as f32 / scale;
+        let dy = (i as i32 / side - half) as f32 / scale;
+        let falloff = (-(dx * dx + dy * dy) / (2. * 16. * 16.)).exp();
+        *pixel = rgba(colors.accent, 0.48 * falloff);
+    }
+    // Enlarge the same system arrow around its real hotspot. Leave custom brush,
+    // crosshair and text shapes intact, with just the halo marking their position.
+    unsafe {
+        if cursor != LoadCursorW(ptr::null_mut(), IDC_ARROW) {
+            return;
+        }
+        let mut icon: ICONINFO = mem::zeroed();
+        if GetIconInfo(cursor, &mut icon) == 0 {
+            return;
+        }
+        let mask_only = icon.hbmColor.is_null();
+        let bitmap = if mask_only {
+            icon.hbmMask
+        } else {
+            icon.hbmColor
+        };
+        let mut bm: BITMAP = mem::zeroed();
+        let ok = GetObjectW(
+            bitmap,
+            mem::size_of_val(&bm) as i32,
+            (&mut bm as *mut BITMAP).cast(),
+        ) != 0;
+        if !icon.hbmColor.is_null() {
+            DeleteObject(icon.hbmColor);
+        }
+        if !icon.hbmMask.is_null() {
+            DeleteObject(icon.hbmMask);
+        }
+        if !ok || bm.bmWidth <= 0 {
+            return;
+        }
+        let factor = 1.45_f32;
+        let width = (bm.bmWidth as f32 * factor).round() as i32;
+        let height = ((if mask_only {
+            bm.bmHeight / 2
+        } else {
+            bm.bmHeight
+        }) as f32
+            * factor)
+            .round() as i32;
+        let left = half - (icon.xHotspot as f32 * factor).round() as i32;
+        let top = half - (icon.yHotspot as f32 * factor).round() as i32;
+        let glow = out.to_vec();
+        out.fill(0);
+        DrawIconEx(
+            dc,
+            left,
+            top,
+            cursor,
+            width,
+            height,
+            0,
+            ptr::null_mut(),
+            DI_NORMAL,
+        );
+        GdiFlush();
+        let black = out.to_vec();
+        out.fill(0xffffff);
+        DrawIconEx(
+            dc,
+            left,
+            top,
+            cursor,
+            width,
+            height,
+            0,
+            ptr::null_mut(),
+            DI_NORMAL,
+        );
+        GdiFlush();
+        for ((p, b), g) in out.iter_mut().zip(black).zip(glow) {
+            let transmission = (*p & 255).saturating_sub(b & 255);
+            let mut composite = (255 - transmission + ((g >> 24) * transmission) / 255) << 24;
+            for shift in [0, 8, 16] {
+                let c = ((b >> shift) & 255) + (((g >> shift) & 255) * transmission) / 255;
+                composite |= c.min(255) << shift;
+            }
+            *p = composite;
+        }
+    }
+}
 
 impl Drop for Indicator {
     fn drop(&mut self) {
         for hwnd in self.0.drain(..) {
             unsafe {
+                if POINTERS.with(|s| s.borrow_mut().remove(&hwnd)).is_some() {
+                    KillTimer(hwnd as HWND, 1);
+                }
                 DestroyWindow(hwnd as HWND);
             }
         }
@@ -24,7 +242,7 @@ unsafe extern "system" fn monitor(_: HMONITOR, _: HDC, rect: *mut RECT, data: LP
 }
 
 impl Indicator {
-    pub fn show() -> Self {
+    pub fn show(shared_pointer: bool) -> Self {
         let mut monitors: Vec<RECT> = Vec::new();
         unsafe {
             EnumDisplayMonitors(
@@ -34,6 +252,7 @@ impl Indicator {
                 &mut monitors as *mut _ as isize,
             );
         }
+        let colors = Colors::from(crate::theme::control_palette());
         let mut result = Self::default();
         for r in monitors {
             let w = r.right - r.left;
@@ -52,7 +271,17 @@ impl Indicator {
                 if let Some(hwnd) = result.window(x, y, width, height, "", 0) {
                     unsafe {
                         paint(hwnd, x, y, width, height, |_, pixels| {
-                            edge_pixels(pixels, width, height, x - r.left, y - r.top, w, h, depth)
+                            edge_pixels(
+                                pixels,
+                                width,
+                                height,
+                                x - r.left,
+                                y - r.top,
+                                w,
+                                h,
+                                depth,
+                                colors,
+                            )
                         });
                     }
                 }
@@ -70,10 +299,13 @@ impl Indicator {
             if let Some(hwnd) = result.window(x, y, bw, bh, label, 0) {
                 unsafe {
                     paint(hwnd, x, y, bw, bh, |dc, pixels| {
-                        badge(dc, pixels, bw, bh, scale, english)
+                        badge(dc, pixels, bw, bh, scale, english, colors)
                     });
                 }
             }
+        }
+        if shared_pointer && let Some(hwnd) = result.window(0, 0, 1, 1, "", 0) {
+            pointer_start(hwnd, colors);
         }
         result
     }
@@ -187,6 +419,7 @@ fn edge_pixels(
     screen_w: i32,
     screen_h: i32,
     depth: i32,
+    colors: Colors,
 ) {
     for (i, p) in out.iter_mut().enumerate() {
         let x = left + i as i32 % w;
@@ -197,13 +430,13 @@ fn edge_pixels(
         let ay = (1. - dy).max(0.).powi(3);
         let t = (x as f32 / screen_w as f32 + y as f32 / screen_h as f32) * 0.5;
         *p = rgba(
-            [53. + 55. * t, 185. - 66. * t, 255.],
+            blend(colors.accent, colors.primary, t),
             0.80 * (ax + ay - ax * ay),
         );
     }
 }
 
-unsafe fn badge(dc: HDC, out: &mut [u32], w: i32, h: i32, s: f32, en: bool) {
+unsafe fn badge(dc: HDC, out: &mut [u32], w: i32, h: i32, s: f32, en: bool, colors: Colors) {
     // Draw glyph coverage into the DIB, then composite it onto the translucent surface.
     unsafe {
         SetBkMode(dc, TRANSPARENT as i32);
@@ -265,9 +498,10 @@ unsafe fn badge(dc: HDC, out: &mut [u32], w: i32, h: i32, s: f32, en: bool) {
         let glyph = (*p & 255) as f32 / 255.;
         let x = (i as i32 % w) as f32 / s + 0.5 / s;
         let y = (i as i32 / w) as f32 / s + 0.5 / s;
-        let radius = 18.;
+        let radius = 7.;
         let cx = x.clamp(8. + radius, width - 8. - radius);
-        let d = ((x - cx).powi(2) + (y - 23.).powi(2)).sqrt() - radius;
+        let d =
+            ((x - cx).powi(2) + (y - y.clamp(5. + radius, 41. - radius)).powi(2)).sqrt() - radius;
         let cover = (0.5 - d * s).clamp(0., 1.);
         let shadow = 0.20 * (-(d.max(0.) / 3.8).powi(2)).exp();
         let alpha = 0.97 * cover + shadow * (1. - cover);
@@ -278,16 +512,13 @@ unsafe fn badge(dc: HDC, out: &mut [u32], w: i32, h: i32, s: f32, en: bool) {
         let signal = (0.5 - dot).clamp(0., 1.);
         let divider =
             (1. - (x - 117.).abs() * s).clamp(0., 1.) * (9. - (y - 23.).abs()).clamp(0., 1.);
-        let mut color = [
-            19. + 18. * sheen + 12. * rim,
-            31. + 19. * sheen + 36. * glow + 22. * rim,
-            57. + 22. * sheen + 42. * glow + 37. * rim,
-        ];
-        for (k, v) in color.iter_mut().enumerate() {
-            *v = (*v * (1. - signal) + [103., 227., 243.][k] * signal + divider * 39.)
-                * (1. - glyph)
-                + [238., 247., 255.][k] * glyph;
-            *v = (*v * cover * 0.97 + 13. * shadow * (1. - cover)) / alpha.max(0.0001);
+        let face = blend(colors.surface, colors.primary, 0.10 + 0.05 * sheen);
+        let mut color = blend(face, colors.line, rim * 0.9);
+        color = blend(color, colors.accent, (0.25 * glow + signal).min(1.));
+        color = blend(color, colors.line, divider);
+        color = blend(color, colors.text, glyph);
+        for v in &mut color {
+            *v *= cover * 0.97 / alpha.max(0.0001);
         }
         *p = rgba(color, alpha);
     }

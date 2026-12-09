@@ -256,6 +256,7 @@ fn tool_icon(group: Option<ToolGroup>) -> &'static str {
         Some(ToolGroup::Reading) => icons::FILE_TEXT,
         Some(ToolGroup::Search) => icons::SIDEBAR_SEARCH,
         Some(ToolGroup::Images) => icons::EYE,
+        Some(ToolGroup::Computer) => icons::DESKTOP,
         Some(ToolGroup::Skills) | None => icons::LIST_DETAILS,
     }
 }

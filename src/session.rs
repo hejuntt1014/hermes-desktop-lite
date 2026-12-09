@@ -646,6 +646,9 @@ impl Session {
                 .as_u64()
                 .unwrap_or_default();
             self.update_pending(&response["pending"]);
+            if !keep_stream && self.running {
+                self.restore_started_prompt();
+            }
             for prompt in response["prompts"].as_array().into_iter().flatten() {
                 self.canonical_prompt(string(prompt, "kind"), prompt);
             }
@@ -904,6 +907,27 @@ impl Session {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// A snapshot taken mid-turn cleared the live rows. Show the running input
+    /// now rather than from the replay of its `message.start`: a long turn's
+    /// replay comes back truncated and is skipped, and that start has no text.
+    fn restore_started_prompt(&mut self) {
+        let Some((_, row)) = &self.started_input else { return };
+        let text = string(row, "text");
+        if text.is_empty() || row["display_kind"] == "hidden" {
+            return;
+        }
+        let saved = self
+            .rows
+            .iter()
+            .rev()
+            .take_while(|row| !matches!(row, Row::Answer(_)))
+            .any(|row| row.prompt_text() == Some(text));
+        if !saved {
+            let prompt = Row::wire_prompt(text, row);
+            self.live.push(prompt);
         }
     }
 

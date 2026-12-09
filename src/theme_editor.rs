@@ -322,7 +322,11 @@ impl Desktop {
                     opacity: prefs.image_opacity(),
                 });
                 draft.window_transparency = prefs.window_transparency();
-                InstalledTheme::create(&draft, image.as_deref())
+                let sprites = match source.as_ref() {
+                    Some(source) if !draft.sprite_names().is_empty() => source.sprites()?,
+                    _ => Vec::new(),
+                };
+                InstalledTheme::create(&draft, image.as_deref(), &sprites)
             });
         let task = cx.spawn_in(window, async move |view, cx| {
             let result = pending

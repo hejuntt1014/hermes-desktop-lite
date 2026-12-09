@@ -7,10 +7,11 @@ use std::{f32::consts::TAU, sync::LazyLock};
 use gpui::SharedString;
 
 /// The side of the square every shape is drawn on.
-pub(super) const BOX: f32 = 48.;
+pub(crate) const BOX: f32 = 48.;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Shape {
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Shape {
     Petal,
     PetalShade,
     PetalShine,
@@ -32,9 +33,15 @@ pub(super) enum Shape {
     Sparkle,
     Confetti,
     Ring,
+    Circle,
+    Drop,
+    Snowflake,
+    Leaf,
+    LeafVein,
+    Moon,
 }
 
-const COUNT: usize = 21;
+const COUNT: usize = 27;
 
 const ALL: [Shape; COUNT] = [
     Shape::Petal,
@@ -58,6 +65,12 @@ const ALL: [Shape; COUNT] = [
     Shape::Sparkle,
     Shape::Confetti,
     Shape::Ring,
+    Shape::Circle,
+    Shape::Drop,
+    Shape::Snowflake,
+    Shape::Leaf,
+    Shape::LeafVein,
+    Shape::Moon,
 ];
 
 struct Drawn {
@@ -167,7 +180,66 @@ fn body(shape: Shape) -> String {
         Shape::Sparkle => r#"<path d="M24 3 C25.2 18 30 22.8 45 24 C30 25.2 25.2 30 24 45 C22.8 30 18 25.2 3 24 C18 22.8 22.8 18 24 3 Z"/>"#.into(),
         Shape::Confetti => r#"<rect x="13" y="19" width="22" height="10" rx="3"/>"#.into(),
         Shape::Ring => r#"<circle cx="24" cy="24" r="20" fill="none" stroke="black" stroke-width="2.2"/>"#.into(),
+        Shape::Circle => r#"<circle cx="24" cy="24" r="20"/>"#.into(),
+        Shape::Drop => r#"<path d="M24 4 C30 15 38 23 38 31 C38 39 31.5 44 24 44 C16.5 44 10 39 10 31 C10 23 18 15 24 4 Z"/>"#.into(),
+        Shape::Snowflake => (0..6)
+            .map(|arm| {
+                format!(
+                    concat!(
+                        r#"<g transform="rotate({} 24 24)" stroke="black" stroke-width="2.4" stroke-linecap="round" fill="none">"#,
+                        r#"<path d="M24 24 L24 4"/><path d="M24 11 L19 6.5 M24 11 L29 6.5"/><path d="M24 17.5 L20.5 14 M24 17.5 L27.5 14"/></g>"#
+                    ),
+                    arm * 60
+                )
+            })
+            .collect(),
+        Shape::Leaf => concat!(
+            r#"<path d="M24 4 C35 12 38 26 24 40 C10 26 13 12 24 4 Z"/>"#,
+            r#"<path d="M23.2 38 L23.2 46 L24.8 46 L24.8 38 Z"/>"#
+        )
+        .into(),
+        Shape::LeafVein => concat!(
+            r#"<g stroke="black" stroke-width="1.1" stroke-linecap="round" fill="none">"#,
+            r#"<path d="M24 8 L24 38"/><path d="M24 16 L18.5 12 M24 16 L29.5 12 M24 23 L17 18.5 M24 23 L31 18.5 M24 30 L18.5 26.5 M24 30 L29.5 26.5"/></g>"#
+        )
+        .into(),
+        Shape::Moon => r#"<path d="M31 5 C20 6 12 14 12 24 C12 34.5 20 43 31 43 C35 43 38.5 42 41.5 40 C30.5 39 22.5 32 22.5 24 C22.5 16 30.5 9 41.5 8 C38.5 6 35 5 31 5 Z"/>"#.into(),
     }
+}
+
+impl Shape {
+    /// Every shape's name as a theme writes it.
+    pub(crate) fn names() -> impl Iterator<Item = String> {
+        ALL.iter().map(|shape| {
+            serde_json::to_value(shape)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_default()
+        })
+    }
+}
+
+/// The SVG source for a theme's own outline: path data on the same 48px
+/// square, filled.
+pub(crate) fn custom(path: &str) -> (SharedString, Vec<u8>) {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    (
+        format!("lite-scene:{:016x}", hasher.finish()).into(),
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48"><path fill-rule="evenodd" d="{path}"/></svg>"#
+        )
+        .into_bytes(),
+    )
+}
+
+/// Whether `path` is plain SVG path data: commands, numbers and separators
+/// only, so it can go straight into the markup.
+pub(crate) fn valid_path(path: &str) -> bool {
+    !path.trim().is_empty()
+        && path.len() <= 8000
+        && path.chars().all(|ch| ch.is_ascii_digit() || " ,.-+eE\n\t".contains(ch) || "MmLlHhVvCcSsQqTtAaZz".contains(ch))
 }
 
 /// A maple leaf: five pointed lobes with toothed edges, the stem notch at

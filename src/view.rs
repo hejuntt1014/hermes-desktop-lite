@@ -522,10 +522,11 @@ impl Render for Desktop {
         let asking = question_overlay.is_some();
         let rewriting = self.rewrite_editor.is_some();
         let connecting = self.gateway.is_none() || self.login_url.is_some();
-        if self.sidebar_open && !connecting {
+        let show_sidebar = self.sidebar_open && !self.control_panel_open() && !connecting;
+        if show_sidebar {
             self.refresh_sidebar_layout();
         }
-        let sidebar = (self.sidebar_open && !connecting).then(|| self.sidebar(window, cx));
+        let sidebar = show_sidebar.then(|| self.sidebar(window, cx));
         let divider = sidebar.is_some().then(|| {
             self.pane_divider(Pane::Sessions, cx)
                 .bg(self.workspace_tint(CANVAS, 0.18))
@@ -536,7 +537,7 @@ impl Render for Desktop {
             gpui::StyleRefinement::default().flex_1().min_h_0().min_w_0()
         ));
         let composer = showing_chat.then(|| self.composer_panel(window, cx));
-        let pet_layer = showing_chat.then(|| self.pane_pet.clone());
+        let pet_layer = (showing_chat && !self.control_panel_open()).then(|| self.pane_pet.clone());
         let snow_on = |surface| winter.then(|| crate::ambience::anchor(surface));
         let page = div()
             .id("desktop")
@@ -777,11 +778,11 @@ impl Render for Desktop {
                             .children(pet_layer),
                     ),
             )
-            .child(
+            .when(!self.control_panel_open(), |page| page.child(
                 self.status_bar(cx)
                     .relative()
                     .children(snow_on(crate::ambience::Surface::StatusBar)),
-            );
+            ));
         let lower = [
             (!connecting)
                 .then(|| self.workspace_popup(window, cx))
@@ -1032,6 +1033,15 @@ impl Desktop {
                 }),
             )
         };
+        if self.control_panel_open() {
+            return div()
+                .h(px(34.)).w_full().flex_none().flex().items_center()
+                .px_2().gap_2().bg(self.workspace_tint(SURFACE, 0.72))
+                .border_b_1().border_color(rgb(LINE))
+                .child(svg_symbol(icons::DESKTOP, 16., MUTED))
+                .child(self.chat_tabs((window.viewport_size().width - px(66.)).max(px(0.)), window, cx))
+                .child(drag_area("control-panel-drag", cx).min_w(px(24.)));
+        }
         let mut strip = div()
             .h(px(34.))
             .flex_none()
@@ -2358,7 +2368,7 @@ impl Desktop {
                 }
             }));
         let pane_width = f32::from(window.viewport_size().width)
-            - if self.sidebar_open {
+            - if self.sidebar_open && !self.control_panel_open() {
                 self.sidebar_width(window) + DIVIDER
             } else {
                 0.
@@ -3251,8 +3261,10 @@ fn reply_body(
     window: &mut Window,
     app: &mut gpui::App,
 ) -> AnyElement {
+    let (without_themes, themes) = super::theme_designer::theme_fences(text);
+    let text = if themes.is_empty() { text } else { without_themes.as_str() };
     let mut parts = reply_files(text, false);
-    if parts.is_empty() {
+    if parts.is_empty() && themes.is_empty() {
         parts.push(ReplyPart::Text(text));
     }
     let app_state = desktop.read(app);
@@ -3317,6 +3329,9 @@ fn reply_body(
             _ => {}
         }
     }
+    for (index, folder) in themes.into_iter().enumerate() {
+        body = body.child(super::theme_designer::theme_card(&id, index, folder, desktop, app));
+    }
     body.into_any_element()
 }
 
@@ -3339,7 +3354,7 @@ impl ReplyText {
 }
 
 fn transcript_image_width(desktop: &Desktop, window: &Window) -> f32 {
-    let sidebar = if desktop.sidebar_open {
+    let sidebar = if desktop.sidebar_open && !desktop.control_panel_open() {
         desktop.sidebar_width(window)
     } else {
         0.

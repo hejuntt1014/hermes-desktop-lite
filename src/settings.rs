@@ -15,6 +15,8 @@ pub struct Settings {
     pub address: String,
     pub gateway_mode: GatewayMode,
     pub device_id: String,
+    pub independent_device_pointer: bool,
+    pub control_panel: ControlPanelPreferences,
     #[serde(skip_serializing)]
     device_gateways: BTreeSet<String>,
     pub device_modes: BTreeMap<String, DeviceMode>,
@@ -35,6 +37,36 @@ pub struct Settings {
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceMode { Off, Ask, Always }
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ControlPanelPreferences {
+    pub enabled: bool,
+    transparency: u8,
+}
+
+impl Default for ControlPanelPreferences {
+    fn default() -> Self {
+        Self { enabled: true, transparency: 20 }
+    }
+}
+
+impl ControlPanelPreferences {
+    pub const MAX_TRANSPARENCY: u8 = 80;
+
+    pub fn transparency(self) -> u8 {
+        self.transparency.min(Self::MAX_TRANSPARENCY)
+    }
+
+    pub fn set_transparency(&mut self, value: u8) {
+        self.transparency = value.min(Self::MAX_TRANSPARENCY);
+    }
+
+    #[cfg(windows)]
+    pub fn alpha(self) -> u8 {
+        ((255 * u16::from(100 - self.transparency()) + 50) / 100) as u8
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SavedGateway {
@@ -277,7 +309,14 @@ impl DisplayPreferences {
     }
 
     pub fn background_mut(&mut self) -> &mut BackgroundPreferences {
-        match self.theme.as_str() {
+        let theme = self.theme.clone();
+        self.background_mut_for(&theme)
+    }
+
+    /// The background a theme shows, for changing, whether or not it is the
+    /// active one.
+    pub fn background_mut_for(&mut self, theme: &str) -> &mut BackgroundPreferences {
+        match theme {
             "terminal" => self
                 .terminal_background
                 .get_or_insert(BackgroundPreferences::TERMINAL),
@@ -300,7 +339,7 @@ impl DisplayPreferences {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BackgroundPreferences {
     pub image: Option<PathBuf>,

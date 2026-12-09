@@ -1,28 +1,41 @@
-//! Weather for the seasonal themes. One simulation runs them all from a
-//! [`Recipe`] each: 春樱 drops cherry petals that rest on the panels and
-//! scatter from the pointer, 夏日 floats soap bubbles the pointer pops under
-//! summer light, 金秋 tumbles maple and ginkgo leaves through golden beams,
-//! 甜梦 drifts hearts, stars and sparkles up a pastel sky with a sparkle
-//! trail behind the pointer. A running turn freshens the wind, a tool call
+//! Weather built from a [`Scene`]: motes that fall, rise or wander, rest on
+//! the panels and answer the pointer, soft lights, beams and a sun behind
+//! them, and tinted glass on the panels. The four seasonal presets run
+//! built-in scenes (春樱's petals, 夏日's bubbles, 金秋's leaves, 甜梦's
+//! hearts and stars); a theme package can bring its own, with its own
+//! outlines and pictures. A running turn freshens the wind, a tool call
 //! puffs a few motes out of the composer, a finished turn throws a shower,
 //! a failed one brings a short rain. Motes far away are drawn behind the
 //! interface, near ones in front of it.
 //!
+//! - `spec`: the scene format and the built-in scenes.
 //! - `shapes`: the SVG outlines motes are drawn from.
+//! - `sprite`: pictures as motes.
 //! - `paint`: drawing a frame.
 
 mod paint;
 mod shapes;
+pub(crate) mod spec;
+mod sprite;
 
-use std::time::Instant;
+use std::{
+    collections::HashMap,
+    hash::{Hash, Hasher},
+    sync::{Arc, LazyLock, RwLock},
+    time::Instant,
+};
 
-use gpui::{App, Hsla, Styled, Window};
+use anyhow::{Context as _, Result};
+use gpui::{App, Hsla, SharedString, Styled, Window};
 
 use crate::{
     ambience::{Ground, Rng, Surface, View},
-    theme::Effect,
+    theme::{Effect, SceneId},
 };
-use shapes::Shape;
+pub(crate) use shapes::Shape;
+pub(crate) use spec::Scene;
+use spec::{Motion, Pointer};
+use sprite::Sprite;
 
 const fn tint(h: f32, s: f32, l: f32, a: f32) -> Hsla {
     Hsla { h, s, l, a }
@@ -30,58 +43,40 @@ const fn tint(h: f32, s: f32, l: f32, a: f32) -> Hsla {
 
 const WHITE: Hsla = tint(0., 0., 1., 1.);
 
+/// What a layer is drawn from.
+enum Ink {
+    Shape(Shape),
+    /// A theme's own outline: its atlas key and SVG source.
+    Path(SharedString, Arc<[u8]>),
+    Image(Arc<Sprite>),
+}
+
 /// One coloured pass of a mote's drawing, `grow` times the mote's size.
-#[derive(Clone, Copy)]
 struct Layer {
-    shape: Shape,
+    ink: Ink,
     color: Hsla,
     grow: f32,
 }
 
-const fn layer(shape: Shape, color: Hsla) -> Layer {
-    Layer { shape, color, grow: 1. }
-}
-
-/// A white border behind a shape, as on a sticker.
-const fn sticker(shape: Shape) -> Layer {
-    Layer { shape, color: tint(0., 0., 1., 0.92), grow: 1.28 }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Motion {
-    /// Falls, swaying, pushed by the wind.
-    Fall,
-    /// Rises slowly, wobbling.
-    Rise,
-}
-
 /// A kind of mote: how it looks and moves.
 struct Mote {
-    layers: &'static [Layer],
+    layers: Vec<Layer>,
     /// Smallest and largest size in pixels.
     size: (f32, f32),
     weight: f32,
     motion: Motion,
     /// Flips over as it goes (a leaf, a petal) rather than only turning.
     tumble: bool,
+    upright: bool,
     /// Largest turn per frame, in radians.
     spin: f32,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Pointer {
-    /// Blows motes away and lifts resting ones.
-    Blow,
-    /// Pops the bubbles it touches.
-    Pop,
-    /// Leaves a trail of sparkles.
-    Trail,
+    halo: Option<Hsla>,
 }
 
 /// Small lights in the far layer.
 struct Glow {
     count: f32,
-    colors: &'static [Hsla],
+    colors: Vec<Hsla>,
     size: (f32, f32),
     /// Drawn as a four-pointed sparkle rather than a soft dot.
     sparkle: bool,
@@ -89,9 +84,11 @@ struct Glow {
     rise: f32,
 }
 
-/// Everything that makes one theme's weather.
+/// A scene ready to run: its outlines keyed and its pictures decoded.
 pub(crate) struct Recipe {
-    motes: &'static [Mote],
+    motes: Vec<Mote>,
+    /// What a finished turn throws.
+    shower: Vec<Mote>,
     /// Motes per million square pixels of window.
     density: f32,
     speed: f32,
@@ -102,11 +99,9 @@ pub(crate) struct Recipe {
     beams: Option<Hsla>,
     /// A sun in the upper left corner.
     sun: bool,
-    /// What a finished turn throws.
-    shower: &'static [Mote],
     rain: Hsla,
     /// Decoration in a framed panel's upper right corner.
-    corner: &'static [Layer],
+    corner: Vec<Layer>,
     look: Look,
 }
 
@@ -119,223 +114,146 @@ struct Look {
     shade: Hsla,
     rim: Hsla,
     focus: Hsla,
+    highlight: Hsla,
 }
 
-const PETAL_PINK: &[Layer] = &[
-    layer(Shape::Petal, tint(0.96, 0.82, 0.88, 0.95)),
-    layer(Shape::PetalShade, tint(0.95, 0.75, 0.76, 0.55)),
-    layer(Shape::PetalShine, tint(0., 0., 1., 0.6)),
-];
-const PETAL_PALE: &[Layer] = &[
-    layer(Shape::Petal, tint(0.97, 0.7, 0.94, 0.95)),
-    layer(Shape::PetalShade, tint(0.96, 0.75, 0.82, 0.5)),
-    layer(Shape::PetalShine, tint(0., 0., 1., 0.7)),
-];
-// The corner mark: a deeper pink, to stand out on the pink glass.
-const BLOSSOM_DEEP: &[Layer] = &[
-    layer(Shape::Blossom, tint(0.95, 0.72, 0.8, 0.95)),
-    layer(Shape::BlossomHeart, tint(0.93, 0.75, 0.55, 0.95)),
-];
-const BLOSSOM: &[Layer] = &[
-    layer(Shape::Blossom, tint(0.96, 0.75, 0.9, 0.96)),
-    layer(Shape::BlossomHeart, tint(0.94, 0.7, 0.62, 0.9)),
-];
+fn hex(color: Hsla) -> u32 {
+    let rgba = gpui::Rgba::from(color);
+    let byte = |value: f32| (value.clamp(0., 1.) * 255.).round() as u32;
+    (byte(rgba.r) << 16) | (byte(rgba.g) << 8) | byte(rgba.b)
+}
 
-const SPRING_MOTES: &[Mote] = &[
-    Mote { layers: PETAL_PINK, size: (12., 19.), weight: 6., motion: Motion::Fall, tumble: true, spin: 0.03 },
-    Mote { layers: PETAL_PALE, size: (11., 17.), weight: 4., motion: Motion::Fall, tumble: true, spin: 0.03 },
-    Mote { layers: BLOSSOM, size: (17., 24.), weight: 0.7, motion: Motion::Fall, tumble: false, spin: 0.012 },
-];
+impl Recipe {
+    /// `sprites` holds the package's pictures by their `sprites/…` path.
+    fn compile(scene: &Scene, sprites: &HashMap<String, Arc<Sprite>>) -> Result<Self> {
+        let layer = |layer: &spec::Layer| -> Result<Layer> {
+            let ink = match (&layer.shape, &layer.path, &layer.image) {
+                (Some(shape), _, _) => Ink::Shape(*shape),
+                (None, Some(path), _) => {
+                    let (key, svg) = shapes::custom(path);
+                    Ink::Path(key, svg.into())
+                }
+                (None, None, Some(image)) => {
+                    Ink::Image(sprites.get(image).cloned().with_context(|| format!("{image} is not in the package"))?)
+                }
+                (None, None, None) => anyhow::bail!("a layer needs a shape, path or image"),
+            };
+            Ok(Layer { ink, color: layer.color.map_or(WHITE, |color| color.0), grow: layer.grow })
+        };
+        let layers = |layers: &[spec::Layer]| layers.iter().map(layer).collect::<Result<Vec<_>>>();
+        let mote = |particle: &spec::Particle| -> Result<Mote> {
+            Ok(Mote {
+                layers: layers(&particle.layers)?,
+                size: (particle.size[0], particle.size[1]),
+                weight: particle.weight,
+                motion: particle.motion,
+                tumble: particle.tumble,
+                upright: particle.upright,
+                spin: particle.spin,
+                halo: particle.halo.map(|color| color.0),
+            })
+        };
+        let motes = scene.particles.iter().map(mote).collect::<Result<Vec<_>>>()?;
+        let shower = if scene.shower.is_empty() { &scene.particles } else { &scene.shower };
+        let glass = &scene.glass;
+        Ok(Self {
+            motes,
+            shower: shower.iter().map(mote).collect::<Result<Vec<_>>>()?,
+            density: scene.density,
+            speed: scene.speed,
+            settle: scene.settle,
+            pointer: scene.pointer,
+            glow: scene.lights.as_ref().map_or(
+                Glow { count: 0., colors: vec![WHITE], size: (1., 2.), sparkle: false, rise: 0. },
+                |lights| Glow {
+                    count: lights.count,
+                    colors: lights.colors.iter().map(|color| color.0).collect(),
+                    size: (lights.size[0], lights.size[1]),
+                    sparkle: lights.sparkle,
+                    rise: lights.rise,
+                },
+            ),
+            beams: scene.beams.map(|color| color.0),
+            sun: scene.sun,
+            rain: scene.rain.0,
+            corner: layers(&scene.corner)?,
+            look: Look {
+                veil: (hex(glass.veil[0].0), hex(glass.veil[1].0)),
+                glass: (glass.top.0, glass.bottom.0),
+                shade: glass.shade.0,
+                rim: glass.rim.0,
+                focus: glass.focus.0,
+                highlight: glass.highlight.map_or(tint(0., 0., 1., 0.95), |color| color.0),
+            },
+        })
+    }
 
-const BUBBLE: &[Layer] = &[
-    layer(Shape::BubbleFilm, tint(0.55, 0.9, 0.92, 0.12)),
-    layer(Shape::BubbleIrisWarm, tint(0.9, 0.9, 0.78, 0.55)),
-    layer(Shape::BubbleIrisCool, tint(0.47, 0.9, 0.62, 0.5)),
-    layer(Shape::Bubble, tint(0.56, 0.5, 0.98, 0.85)),
-    layer(Shape::BubbleShine, tint(0., 0., 1., 0.95)),
-];
+    fn mote(&self, kind: Kind) -> &Mote {
+        match kind {
+            Kind::Steady(index) => &self.motes[index],
+            Kind::Shower(index) => &self.shower[index],
+        }
+    }
+}
 
-const SUMMER_MOTES: &[Mote] = &[Mote {
-    layers: BUBBLE,
-    size: (12., 34.),
-    weight: 1.,
-    motion: Motion::Rise,
-    tumble: false,
-    spin: 0.006,
-}];
+static BUILTIN: LazyLock<[Arc<Recipe>; 4]> = LazyLock::new(|| {
+    [Effect::Spring, Effect::Summer, Effect::Autumn, Effect::Kawaii].map(|effect| {
+        let scene = Scene::builtin(effect).expect("a seasonal effect has a scene");
+        Arc::new(Recipe::compile(&scene, &HashMap::new()).expect("the built-in scenes compile"))
+    })
+});
 
-const MAPLE_RED: &[Layer] = &[
-    layer(Shape::Maple, tint(0.005, 0.78, 0.5, 0.96)),
-    layer(Shape::MapleVeins, tint(0.99, 0.8, 0.3, 0.5)),
-];
-const MAPLE_ORANGE: &[Layer] = &[
-    layer(Shape::Maple, tint(0.065, 0.9, 0.55, 0.96)),
-    layer(Shape::MapleVeins, tint(0.04, 0.85, 0.34, 0.45)),
-];
-const GINKGO: &[Layer] = &[
-    layer(Shape::Ginkgo, tint(0.13, 0.95, 0.57, 0.96)),
-    layer(Shape::GinkgoVeins, tint(0.11, 0.9, 0.38, 0.4)),
-];
+/// Scenes that theme packages brought, by id, and the id each package file
+/// holds.
+#[derive(Default)]
+struct Registry {
+    scenes: HashMap<u64, Arc<Recipe>>,
+    owners: HashMap<String, u64>,
+}
 
-const AUTUMN_MOTES: &[Mote] = &[
-    Mote { layers: MAPLE_RED, size: (15., 24.), weight: 4., motion: Motion::Fall, tumble: true, spin: 0.035 },
-    Mote { layers: MAPLE_ORANGE, size: (14., 22.), weight: 3., motion: Motion::Fall, tumble: true, spin: 0.035 },
-    Mote { layers: GINKGO, size: (13., 20.), weight: 3., motion: Motion::Fall, tumble: true, spin: 0.03 },
-];
+static REGISTRY: LazyLock<RwLock<Registry>> = LazyLock::new(RwLock::default);
 
-const HEART_PINK: &[Layer] = &[
-    sticker(Shape::Heart),
-    layer(Shape::Heart, tint(0.94, 0.88, 0.74, 0.95)),
-    layer(Shape::HeartShine, tint(0., 0., 1., 0.75)),
-];
-const HEART_LILAC: &[Layer] = &[
-    sticker(Shape::Heart),
-    layer(Shape::Heart, tint(0.78, 0.72, 0.76, 0.95)),
-    layer(Shape::HeartShine, tint(0., 0., 1., 0.75)),
-];
-const STAR_BUTTER: &[Layer] = &[
-    sticker(Shape::Star),
-    layer(Shape::Star, tint(0.12, 0.95, 0.68, 0.97)),
-    layer(Shape::StarShine, tint(0., 0., 1., 0.8)),
-];
-const STAR_MINT: &[Layer] = &[
-    sticker(Shape::Star),
-    layer(Shape::Star, tint(0.45, 0.6, 0.66, 0.97)),
-    layer(Shape::StarShine, tint(0., 0., 1., 0.8)),
-];
-const SPARKLE: &[Layer] = &[layer(Shape::Sparkle, tint(0., 0., 1., 0.95))];
+/// Makes a package's scene runnable and returns the effect that runs it.
+/// `owner` is the package file: a new version of it gets a new id (so the
+/// weather starts over) and replaces the old one, while other packages of
+/// the same theme (a draft beside the installed copy) keep theirs.
+pub(crate) fn register(owner: &str, scene: &Scene, sprites: &[(String, Vec<u8>)]) -> Result<SceneId> {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    owner.hash(&mut hasher);
+    serde_json::to_string(scene)?.hash(&mut hasher);
+    for (name, bytes) in sprites {
+        name.hash(&mut hasher);
+        bytes.hash(&mut hasher);
+    }
+    let id = hasher.finish();
+    if REGISTRY.read().is_ok_and(|registry| registry.scenes.contains_key(&id)) {
+        return Ok(SceneId(id));
+    }
+    let decoded = sprites
+        .iter()
+        .map(|(name, bytes)| Ok((name.clone(), Arc::new(Sprite::decode(bytes).with_context(|| name.clone())?))))
+        .collect::<Result<HashMap<_, _>>>()?;
+    let recipe = Arc::new(Recipe::compile(scene, &decoded)?);
+    let mut registry = REGISTRY.write().map_err(|_| anyhow::anyhow!("scene registry poisoned"))?;
+    if let Some(previous) = registry.owners.insert(owner.to_owned(), id) {
+        registry.scenes.remove(&previous);
+    }
+    registry.scenes.insert(id, recipe);
+    Ok(SceneId(id))
+}
 
-const KAWAII_MOTES: &[Mote] = &[
-    Mote { layers: HEART_PINK, size: (15., 25.), weight: 3., motion: Motion::Rise, tumble: false, spin: 0.01 },
-    Mote { layers: HEART_LILAC, size: (13., 21.), weight: 2., motion: Motion::Rise, tumble: false, spin: 0.01 },
-    Mote { layers: STAR_BUTTER, size: (14., 22.), weight: 2.5, motion: Motion::Rise, tumble: false, spin: 0.02 },
-    Mote { layers: STAR_MINT, size: (12., 18.), weight: 1., motion: Motion::Rise, tumble: false, spin: 0.02 },
-    Mote { layers: SPARKLE, size: (11., 17.), weight: 1.5, motion: Motion::Rise, tumble: false, spin: 0.004 },
-];
-
-const CONFETTI: &[Mote] = &[
-    Mote { layers: &[layer(Shape::Confetti, tint(0.93, 0.85, 0.78, 0.95))], size: (8., 11.), weight: 1., motion: Motion::Fall, tumble: true, spin: 0.08 },
-    Mote { layers: &[layer(Shape::Confetti, tint(0.78, 0.7, 0.8, 0.95))], size: (8., 11.), weight: 1., motion: Motion::Fall, tumble: true, spin: 0.08 },
-    Mote { layers: &[layer(Shape::Confetti, tint(0.13, 0.95, 0.74, 0.95))], size: (8., 11.), weight: 1., motion: Motion::Fall, tumble: true, spin: 0.08 },
-    Mote { layers: &[layer(Shape::Confetti, tint(0.45, 0.6, 0.72, 0.95))], size: (8., 11.), weight: 1., motion: Motion::Fall, tumble: true, spin: 0.08 },
-    Mote { layers: HEART_PINK, size: (10., 15.), weight: 1., motion: Motion::Fall, tumble: true, spin: 0.04 },
-];
-
-const SPRING: Recipe = Recipe {
-    motes: SPRING_MOTES,
-    density: 48.,
-    speed: 0.75,
-    settle: true,
-    pointer: Pointer::Blow,
-    glow: Glow {
-        count: 9.,
-        colors: &[tint(0.13, 0.9, 0.86, 0.55), tint(0.95, 0.8, 0.9, 0.5)],
-        size: (1.4, 3.),
-        sparkle: false,
-        rise: 0.12,
-    },
-    beams: Some(tint(0.11, 0.9, 0.94, 0.11)),
-    sun: false,
-    shower: SPRING_MOTES,
-    rain: tint(0.58, 0.35, 0.72, 0.5),
-    corner: BLOSSOM_DEEP,
-    look: Look {
-        veil: (0xfff5f8, 0xfbe1ea),
-        glass: (tint(0., 0., 1., 0.7), tint(0.95, 0.85, 0.96, 0.56)),
-        shade: tint(0.95, 0.45, 0.45, 0.16),
-        rim: tint(0., 0., 1., 0.8),
-        focus: tint(0.95, 0.65, 0.68, 0.9),
-    },
-};
-
-const SUMMER: Recipe = Recipe {
-    motes: SUMMER_MOTES,
-    density: 9.,
-    speed: 0.55,
-    settle: false,
-    pointer: Pointer::Pop,
-    glow: Glow {
-        count: 16.,
-        colors: &[tint(0.15, 1., 0.92, 0.9), tint(0., 0., 1., 0.95), tint(0.52, 0.9, 0.9, 0.8)],
-        size: (3., 6.),
-        sparkle: true,
-        rise: 0.,
-    },
-    beams: Some(tint(0.14, 1., 0.95, 0.13)),
-    sun: true,
-    shower: SUMMER_MOTES,
-    rain: tint(0.57, 0.55, 0.62, 0.55),
-    corner: &[layer(Shape::Sparkle, tint(0.13, 1., 0.62, 0.85))],
-    look: Look {
-        veil: (0xf3fbff, 0xdbeffd),
-        glass: (tint(0., 0., 1., 0.72), tint(0.55, 0.85, 0.95, 0.56)),
-        shade: tint(0.58, 0.6, 0.35, 0.16),
-        rim: tint(0., 0., 1., 0.85),
-        focus: tint(0.56, 0.75, 0.52, 0.9),
-    },
-};
-
-const AUTUMN: Recipe = Recipe {
-    motes: AUTUMN_MOTES,
-    density: 24.,
-    speed: 0.9,
-    settle: true,
-    pointer: Pointer::Blow,
-    glow: Glow {
-        count: 14.,
-        colors: &[tint(0.11, 0.95, 0.78, 0.6), tint(0.08, 0.9, 0.85, 0.45)],
-        size: (1.3, 2.8),
-        sparkle: false,
-        rise: 0.05,
-    },
-    beams: Some(tint(0.1, 1., 0.78, 0.13)),
-    sun: false,
-    shower: AUTUMN_MOTES,
-    rain: tint(0.07, 0.25, 0.45, 0.45),
-    corner: MAPLE_ORANGE,
-    look: Look {
-        veil: (0xfff5e8, 0xf5dcc0),
-        glass: (tint(0.11, 0.9, 0.98, 0.72), tint(0.08, 0.75, 0.9, 0.58)),
-        shade: tint(0.05, 0.6, 0.3, 0.18),
-        rim: tint(0.1, 0.9, 0.97, 0.85),
-        focus: tint(0.06, 0.75, 0.52, 0.9),
-    },
-};
-
-const KAWAII: Recipe = Recipe {
-    motes: KAWAII_MOTES,
-    density: 15.,
-    speed: 0.45,
-    settle: false,
-    pointer: Pointer::Trail,
-    glow: Glow {
-        count: 14.,
-        colors: &[tint(0.93, 0.9, 0.86, 0.9), tint(0.13, 0.95, 0.82, 0.9), tint(0.78, 0.8, 0.88, 0.9), tint(0., 0., 1., 0.95)],
-        size: (3., 6.),
-        sparkle: true,
-        rise: 0.,
-    },
-    beams: None,
-    sun: false,
-    shower: CONFETTI,
-    rain: tint(0.6, 0.7, 0.78, 0.6),
-    corner: HEART_PINK,
-    look: Look {
-        veil: (0xfdf6ff, 0xf6e1fb),
-        glass: (tint(0., 0., 1., 0.72), tint(0.85, 0.8, 0.96, 0.58)),
-        shade: tint(0.8, 0.5, 0.45, 0.16),
-        rim: tint(0., 0., 1., 0.85),
-        focus: tint(0.92, 0.8, 0.7, 0.95),
-    },
-};
-
-fn recipe(effect: Effect) -> &'static Recipe {
+fn recipe(effect: Effect) -> Arc<Recipe> {
     match effect {
         // The other effects have weather of their own and never ask.
-        Effect::Spring | Effect::Winter | Effect::Xiaoke | Effect::Abyss => &SPRING,
-        Effect::Summer => &SUMMER,
-        Effect::Autumn => &AUTUMN,
-        Effect::Kawaii => &KAWAII,
+        Effect::Spring | Effect::Winter | Effect::Xiaoke | Effect::Abyss => BUILTIN[0].clone(),
+        Effect::Summer => BUILTIN[1].clone(),
+        Effect::Autumn => BUILTIN[2].clone(),
+        Effect::Kawaii => BUILTIN[3].clone(),
+        Effect::Scene(SceneId(id)) => REGISTRY
+            .read()
+            .ok()
+            .and_then(|registry| registry.scenes.get(&id).cloned())
+            .unwrap_or_else(|| BUILTIN[0].clone()),
     }
 }
 
@@ -344,10 +262,11 @@ pub(crate) fn veil(effect: Effect) -> (u32, u32) {
     recipe(effect).look.veil
 }
 
-/// A pane of tinted glass: bright at the top left, the season's colour
-/// lower down, a white rim of light along the top and a soft shadow.
+/// A pane of tinted glass: bright at the top left, the scene's colour
+/// lower down, a rim of light along the top and a soft shadow.
 pub(crate) fn glass<E: Styled>(effect: Effect, element: E, corners: [f32; 4], strong: bool) -> E {
-    let look = &recipe(effect).look;
+    let recipe = recipe(effect);
+    let look = &recipe.look;
     let fade = if strong { 1. } else { 0.74 };
     let shadow = |color: Hsla, y: f32, blur: f32, inset: bool| gpui::BoxShadow {
         color,
@@ -370,14 +289,21 @@ pub(crate) fn glass<E: Styled>(effect: Effect, element: E, corners: [f32; 4], st
         .shadow(vec![
             shadow(look.shade, 14., 30., false),
             shadow(look.shade.opacity(0.6), 2., 6., false),
-            shadow(tint(0., 0., 1., 0.95), 1.5, 0., true),
+            shadow(look.highlight, 1.5, 0., true),
             shadow(look.shade.opacity(0.7), -10., 20., true),
         ])
 }
 
 pub(crate) fn edge(effect: Effect, focused: bool) -> Hsla {
-    let look = &recipe(effect).look;
-    if focused { look.focus } else { look.rim }
+    let recipe = recipe(effect);
+    if focused { recipe.look.focus } else { recipe.look.rim }
+}
+
+/// Which list a mote's kind comes from.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Steady(usize),
+    Shower(usize),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -388,7 +314,7 @@ enum Rest {
 }
 
 struct Body {
-    mote: &'static Mote,
+    kind: Kind,
     x: f32,
     y: f32,
     vx: f32,
@@ -444,7 +370,7 @@ struct Drop {
 }
 
 pub(crate) struct Sim {
-    recipe: &'static Recipe,
+    recipe: Arc<Recipe>,
     rng: Rng,
     last: Instant,
     dt: f32,
@@ -514,57 +440,64 @@ impl Sim {
         }
     }
 
-    fn pick(&mut self, motes: &'static [Mote]) -> &'static Mote {
+    /// A kind from the steady weather (`shower` false) or a shower, by weight.
+    fn pick(&mut self, shower: bool) -> Kind {
+        let motes = if shower { &self.recipe.shower } else { &self.recipe.motes };
         let total: f32 = motes.iter().map(|mote| mote.weight).sum();
         let mut roll = self.rng.next() * total;
-        for mote in motes {
+        let mut chosen = 0;
+        for (index, mote) in motes.iter().enumerate() {
+            chosen = index;
             if roll < mote.weight {
-                return mote;
+                break;
             }
             roll -= mote.weight;
         }
-        &motes[0]
+        if shower { Kind::Shower(chosen) } else { Kind::Steady(chosen) }
     }
 
-    /// A mote of the steady weather; `entering` ones start just off screen,
-    /// the first ones anywhere.
+    /// A mote of the steady weather; `entering` ones start just off screen
+    /// (wandering ones fade in where they are), the first ones anywhere.
     fn body(&mut self, entering: bool) -> Body {
-        let mote = self.pick(self.recipe.motes);
+        let kind = self.pick(false);
+        let motion = self.recipe.mote(kind).motion;
         let (width, height) = self.size;
         let rng = &mut self.rng;
-        let y = if !entering {
+        let y = if !entering || motion == Motion::Wander {
             rng.next() * height
-        } else if mote.motion == Motion::Fall {
+        } else if motion == Motion::Fall {
             -30. - rng.next() * 60.
         } else {
             height + 30. + rng.next() * 60.
         };
         let x = rng.next() * (width + 120.) - 60.;
-        let mut body = self.spawn(mote, x, y, false);
-        body.fade = if entering { 1. } else { 0. };
+        let mut body = self.spawn(kind, x, y, false);
+        body.fade = if entering && motion != Motion::Wander { 1. } else { 0. };
         body
     }
 
-    fn spawn(&mut self, mote: &'static Mote, x: f32, y: f32, extra: bool) -> Body {
+    fn spawn(&mut self, kind: Kind, x: f32, y: f32, extra: bool) -> Body {
+        let recipe = self.recipe.clone();
+        let mote = recipe.mote(kind);
         let rng = &mut self.rng;
         let z = 0.35 + rng.next() * 0.65;
         let size = mote.size.0 + (mote.size.1 - mote.size.0) * rng.next();
         Body {
-            mote,
+            kind,
             x,
             y,
             vx: 0.,
             vy: 0.,
             z,
             size: size * (0.65 + z * 0.35),
-            angle: rng.next() * std::f32::consts::TAU,
-            spin: rng.spread(2.) * mote.spin,
+            angle: if mote.upright { 0. } else { rng.next() * std::f32::consts::TAU },
+            spin: if mote.upright { 0. } else { rng.spread(2.) * mote.spin },
             flip: rng.next() * std::f32::consts::TAU,
             flip_rate: 0.02 + rng.next() * 0.05,
             phase: rng.next() * std::f32::consts::TAU,
             sway_rate: 0.4 + rng.next() * 1.1,
             fade: 0.,
-            life: 4. + rng.next() * 12.,
+            life: if mote.motion == Motion::Wander { 6. + rng.next() * 12. } else { 4. + rng.next() * 12. },
             extra,
             rest: Rest::Air,
         }
@@ -639,9 +572,9 @@ impl Sim {
     pub(crate) fn tool_call(&mut self) {
         let (x, y, width) = self.source();
         for _ in 0..5 {
-            let mote = self.pick(self.recipe.motes);
+            let kind = self.pick(false);
             let at = x + self.rng.spread(width * 0.6);
-            let mut body = self.spawn(mote, at, y, true);
+            let mut body = self.spawn(kind, at, y, true);
             body.z = 0.75 + self.rng.next() * 0.25;
             body.vx = self.rng.spread(3.);
             body.vy = -2.2 - self.rng.next() * 2.;
@@ -656,16 +589,17 @@ impl Sim {
     pub(crate) fn complete(&mut self) {
         let (width, height) = self.size;
         for _ in 0..36 {
-            let mote = self.pick(self.recipe.shower);
+            let kind = self.pick(true);
+            let motion = self.recipe.mote(kind).motion;
             let x = self.rng.next() * width;
-            let y = if mote.motion == Motion::Fall {
-                -20. - self.rng.next() * height * 0.5
-            } else {
-                height + 20. + self.rng.next() * height * 0.4
+            let y = match motion {
+                Motion::Fall => -20. - self.rng.next() * height * 0.5,
+                Motion::Rise => height + 20. + self.rng.next() * height * 0.4,
+                Motion::Wander => self.rng.next() * height,
             };
-            let mut body = self.spawn(mote, x, y, true);
+            let mut body = self.spawn(kind, x, y, true);
             body.z = FAR + self.rng.next() * (1. - FAR);
-            body.fade = 1.;
+            body.fade = if motion == Motion::Wander { 0. } else { 1. };
             body.life = 8. + self.rng.next() * 4.;
             self.bodies.push(body);
         }
@@ -741,7 +675,7 @@ impl Sim {
             }
             Pointer::Trail => {
                 if moved > 2. {
-                    let colors = self.recipe.glow.colors;
+                    let colors = self.recipe.glow.colors.clone();
                     let count = ((moved / 9.) as usize).clamp(1, 4);
                     for _ in 0..count {
                         let color = colors[(self.rng.next() * colors.len() as f32) as usize % colors.len()];
@@ -757,6 +691,7 @@ impl Sim {
                     }
                 }
             }
+            Pointer::None => {}
         }
     }
 
@@ -778,6 +713,7 @@ impl Sim {
 
     fn step_bodies(&mut self, k: f32) {
         let wind = self.wind();
+        let recipe = self.recipe.clone();
         let (width, height) = self.size;
         let speed = self.recipe.speed * (1. + self.think * 0.35);
         let t = self.t;
@@ -794,9 +730,10 @@ impl Sim {
         }
         for index in 0..self.bodies.len() {
             let body = &mut self.bodies[index];
+            let mote = recipe.mote(body.kind);
             body.fade = (body.fade + 0.03 * k).min(1.);
             body.angle += body.spin * k;
-            if body.mote.tumble {
+            if mote.tumble {
                 body.flip += body.flip_rate * k;
             }
             if let Rest::On { surface, x, left } = body.rest {
@@ -814,13 +751,16 @@ impl Sim {
                         body.rest = Rest::Air;
                         body.vy = 0.4;
                         body.vx = wind;
-                        body.spin = (self.rng.next() - 0.5) * 2. * body.mote.spin;
+                        body.spin = (self.rng.next() - 0.5) * 2. * mote.spin;
                     }
                 }
                 continue;
             }
             let sway = (t * body.sway_rate + body.phase).sin();
-            let (target_vx, target_vy) = match body.mote.motion {
+            if mote.upright {
+                body.angle = sway * 0.18;
+            }
+            let (target_vx, target_vy) = match mote.motion {
                 Motion::Fall => (
                     wind * (0.4 + body.z) + sway * 0.7,
                     speed * (0.55 + body.z * 0.75) * (0.75 + 0.25 * body.flip.cos().abs()),
@@ -828,6 +768,10 @@ impl Sim {
                 Motion::Rise => (
                     wind * 0.35 * body.z + sway * 0.45,
                     -speed * (0.45 + body.z * 0.6),
+                ),
+                Motion::Wander => (
+                    wind * 0.2 * body.z + sway * 0.6,
+                    speed * 0.55 * (t * body.sway_rate * 0.7 + body.phase * 1.3).cos(),
                 ),
             };
             body.vx += (target_vx - body.vx) * (0.04 * k).min(1.);
@@ -858,7 +802,8 @@ impl Sim {
                     }
                 }
             }
-            if body.extra || self.recipe.pointer == Pointer::Pop {
+            let wanders = mote.motion == Motion::Wander;
+            if body.extra || wanders || self.recipe.pointer == Pointer::Pop {
                 body.life -= dt;
             }
             let gone = body.y > height + 60. || body.y < -90. || body.x < -80. || body.x > width + 80.;
@@ -866,7 +811,7 @@ impl Sim {
                 popped.push((index, body.x, body.y, body.size));
                 continue;
             }
-            if gone || (body.extra && body.life <= 0.) {
+            if gone || ((body.extra || wanders) && body.life <= 0.) {
                 popped.push((index, f32::NAN, 0., 0.));
             }
         }

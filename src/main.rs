@@ -12,6 +12,8 @@ mod device_host;
 #[cfg(windows)]
 mod device_indicator;
 #[cfg(windows)]
+mod device_panel;
+#[cfg(windows)]
 mod device_screenshot;
 mod i18n;
 mod icons;

@@ -62,6 +62,8 @@ use workspace_files::{FileDownload, WorkspaceFiles};
 mod background_view;
 #[path = "theme_editor.rs"]
 mod theme_editor;
+#[path = "theme_designer.rs"]
+mod theme_designer;
 use background_view::BackgroundView;
 #[path = "settings_view.rs"]
 mod settings_view;
@@ -308,6 +310,7 @@ pub struct Desktop {
     settings_view: SettingsView,
     background_view: BackgroundView,
     theme_editor: Option<theme_editor::ThemeEditor>,
+    theme_designer: theme_designer::ThemeDesigner,
     files: WorkspaceFiles,
     review: Review,
     attachment_cache: attachment_cache::AttachmentCache,
@@ -464,7 +467,8 @@ impl Desktop {
             settings_open: false,
             background_view,
             theme_editor: None,
-            settings_view: SettingsView::new(settings.display.sidebar_transparency(), cx),
+            theme_designer: Default::default(),
+            settings_view: SettingsView::new(&settings, cx),
             files: WorkspaceFiles::new(cx.focus_handle()),
             review: Review::new(cx.focus_handle()),
             attachment_cache: Default::default(),
@@ -750,7 +754,17 @@ impl Desktop {
     }
 
     fn persist(&mut self, cx: &mut Context<Self>) {
-        if let Err(error) = self.settings.save() {
+        // A theme on preview is never recorded: the file keeps the one before it.
+        let previewing = self
+            .theme_designer
+            .preview
+            .as_ref()
+            .map(|preview| std::mem::replace(&mut self.settings.display.theme, preview.previous.clone()));
+        let saved = self.settings.save();
+        if let Some(theme) = previewing {
+            self.settings.display.theme = theme;
+        }
+        if let Err(error) = saved {
             self.banner = Some(
                 crate::i18n::format_text!(
                     "无法保存草稿及偏好 · {error}",
@@ -1749,6 +1763,10 @@ impl Desktop {
                 .cloned()
                 .unwrap_or_else(|| sid.to_owned());
             let Some(session) = self.sessions.get_mut(&key) else {
+                #[cfg(windows)]
+                if matches!(kind, "message.complete" | "session.reclaimed") {
+                    self.device.finish_screen_turn(sid, &key);
+                }
                 if self.pending.values().any(|call| {
                     matches!(
                         call,
@@ -1762,6 +1780,10 @@ impl Desktop {
                 }
                 return;
             };
+            #[cfg(windows)]
+            if kind == "session.reclaimed" {
+                self.device.finish_screen_turn(sid, &key);
+            }
             if matches!(kind, "session.replay_gap" | "session.reclaimed") {
                 session.attached = false;
                 session.seq = 0;
@@ -1792,13 +1814,23 @@ impl Desktop {
                 text.is_some_and(crate::pet_mind::is_desktop_question)
             };
             session.apply_received(event, Some(received));
-            let incoming = (self.settings.attachment_download == crate::settings::AttachmentDownload::Auto
-                && (old_seq != session.seq || event["seq"].as_u64().unwrap_or(0) == 0))
+            let received_files = (old_seq != session.seq || event["seq"].as_u64().unwrap_or(0) == 0)
                 .then(|| attachment_cache::received_sources(kind, &event["payload"], session.live.get(prior_rows..).unwrap_or(&[])))
                 .unwrap_or_default();
+            // The agent's own output may have rewritten a file at a path it named before.
+            let rewritten = if kind == "message.start" { Vec::new() } else { received_files.clone() };
+            let incoming = if self.settings.attachment_download == crate::settings::AttachmentDownload::Auto {
+                received_files
+            } else {
+                Vec::new()
+            };
             let peer_prompt = (!self.canonical && kind == "message.start" && session.seq > old_seq)
                 .then(|| session.missing_prompt_sequence().map(|seq| (session.runtime.clone(), session.profile.clone(), seq)))
                 .flatten();
+            #[cfg(windows)]
+            if kind == "message.complete" && !session.running {
+                self.device.finish_screen_turn(sid, &key);
+            }
             let completed = was_running && !session.running && kind == "message.complete";
             if self.selected.as_deref() == Some(key.as_str()) {
                 match kind {
@@ -1815,6 +1847,7 @@ impl Desktop {
             }
             if starting_pet_question { self.pet_question_started(&key); }
             self.save_transcript_timings(&key, cx);
+            self.refresh_received_attachments(&key, &rewritten);
             self.cache_received_attachments(&key, incoming, cx);
             if let Some((runtime, profile, sequence)) = peer_prompt {
                 self.call("session.activate", json!({"session_id": runtime, "profile": profile, "omit_messages": true}),
@@ -2194,6 +2227,8 @@ impl Desktop {
         let old_runtime = session.runtime.clone();
         session.replace_snapshot(response, self.canonical, keep);
         if old_runtime != session.runtime && !old_runtime.is_empty() {
+            #[cfg(windows)]
+            self.device.finish_screen_turn(&old_runtime, "");
             self.aliases.remove(&old_runtime);
         }
         if response["messages_omitted"] != true && response["hydrating"] != true {
@@ -2262,6 +2297,10 @@ impl Desktop {
             {
                 session.apply(&frame);
             }
+        }
+        #[cfg(windows)]
+        if !session.running {
+            self.device.finish_screen_turn(&session.runtime, key);
         }
         let refresh = std::mem::take(&mut session.refresh);
         self.save_transcript_timings(key, cx);

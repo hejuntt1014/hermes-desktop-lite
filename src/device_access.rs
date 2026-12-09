@@ -23,6 +23,10 @@ struct Grant {
 struct Running {
     session: String,
     cancel: Option<oneshot::Sender<()>>,
+    #[cfg(windows)]
+    screen: bool,
+    #[cfg(windows)]
+    input: bool,
 }
 
 #[derive(Default)]
@@ -36,9 +40,9 @@ pub(super) struct DeviceAccess {
     #[cfg(windows)]
     indicator: Option<crate::device_indicator::Indicator>,
     #[cfg(windows)]
-    indicator_hide: Option<gpui::Task<()>>,
+    panel: Option<crate::device_panel::ControlPanel>,
     #[cfg(windows)]
-    screen_calls: usize,
+    screen_turns: std::collections::HashSet<String>,
 }
 
 fn answer(out: &Sender, id: Value, result: Value) {
@@ -111,7 +115,60 @@ fn device_dialog(
     receive
 }
 
+#[cfg(windows)]
+impl DeviceAccess {
+    pub(super) fn finish_screen_turn(&mut self, runtime: &str, stored: &str) {
+        self.screen_turns.remove(runtime);
+        self.screen_turns.remove(stored);
+        self.hide_if_idle();
+    }
+
+    fn hide_if_idle(&mut self) {
+        if self.screen_turns.is_empty() && !self.running.values().any(|call| call.screen) {
+            self.indicator = None;
+            self.panel = None;
+        }
+    }
+}
+
 impl Desktop {
+    #[cfg(windows)]
+    fn open_control_panel(&mut self, window: &Window) {
+        let prefs = self.settings.control_panel;
+        if prefs.enabled && self.device.panel.is_none()
+            && let Some(mut panel) = crate::device_panel::ControlPanel::open(window, prefs.alpha()) {
+            for _ in self.device.running.values().filter(|call| call.input) {
+                panel.begin_call();
+            }
+            self.device.panel = Some(panel);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn enable_control_panel(&mut self, enabled: bool, window: &Window) {
+        self.settings.control_panel.enabled = enabled;
+        if !enabled {
+            self.device.panel = None;
+        } else if self.device.indicator.is_some() {
+            self.open_control_panel(window);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn set_control_transparency(&mut self, value: u8) {
+        self.settings.control_panel.set_transparency(value);
+        if let Some(panel) = &self.device.panel {
+            panel.set_alpha(self.settings.control_panel.alpha());
+        }
+    }
+
+    pub(super) fn control_panel_open(&self) -> bool {
+        #[cfg(windows)]
+        { self.device.panel.is_some() }
+        #[cfg(not(windows))]
+        { false }
+    }
+
     pub(super) fn device_dependency_note(&self) -> Option<&'static str> {
         if !self.device_enabled() {
             return None;
@@ -218,7 +275,7 @@ impl Desktop {
         let id = &self.settings.device_id;
         let mut descriptor = json!({"device_id":id,"mode":"off"});
         if self.device_enabled() {
-            if let Some(host) = Host::detect() {
+            if let Some(host) = Host::detect(self.settings.independent_device_pointer) {
                 descriptor = host.declaration(
                     id,
                     if self.device_mode() == DeviceMode::Always {
@@ -409,12 +466,23 @@ impl Desktop {
         #[cfg(windows)]
         let screen = script.command.contains("cua-driver") && script.command.contains("--socket");
         #[cfg(windows)]
+        let input = screen && ![" call get_window_state ", " call get_desktop_state ", " call list_apps ",
+            " call list_windows ", " call start_session ", " serve ", " mcp "]
+            .iter().any(|read| script.command.contains(read));
+        #[cfg(windows)]
         if screen {
-            self.device.indicator_hide = None;
-            self.device.screen_calls += 1;
-            self.device
-                .indicator
-                .get_or_insert_with(crate::device_indicator::Indicator::show);
+            // The model may spend several seconds inspecting a frame before its next input.
+            self.device.screen_turns.insert(session.to_owned());
+            if self.device.indicator.is_none() {
+                self.open_control_panel(window);
+                cx.notify();
+            }
+            if input && let Some(panel) = &mut self.device.panel {
+                panel.begin_call();
+            }
+            self.device.indicator.get_or_insert_with(|| {
+                crate::device_indicator::Indicator::show(!self.settings.independent_device_pointer)
+            });
         }
         let (cancel, stop) = oneshot::channel();
         self.device.running.insert(
@@ -422,6 +490,10 @@ impl Desktop {
             Running {
                 session: session.into(),
                 cancel: Some(cancel),
+                #[cfg(windows)]
+                screen,
+                #[cfg(windows)]
+                input,
             },
         );
         let epoch = self.device.epoch;
@@ -435,17 +507,11 @@ impl Desktop {
                 this.device.running.remove(&exec);
                 #[cfg(windows)]
                 if screen {
-                    this.device.screen_calls -= 1;
-                    if this.device.screen_calls == 0 {
-                        this.device.indicator_hide = Some(_cx.spawn(async move |view, cx| {
-                            cx.background_executor().timer(Duration::from_secs(2)).await;
-                            let _ = view.update(cx, |this, _| {
-                                if this.device.epoch == epoch && this.device.screen_calls == 0 {
-                                    this.device.indicator = None;
-                                }
-                            });
-                        }));
+                    if input && let Some(panel) = &mut this.device.panel {
+                        panel.end_call();
                     }
+                    this.device.hide_if_idle();
+                    _cx.notify();
                 }
                 match result {
                     Ok(Ok(value)) => answer(&out, id, value),

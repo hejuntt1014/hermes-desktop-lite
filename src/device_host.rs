@@ -142,7 +142,7 @@ fn prepare_cursor_theme(driver: &Path, dir: &Path) -> bool {
 }
 
 impl Host {
-    pub fn detect() -> Option<Self> {
+    pub fn detect(_independent_pointer: bool) -> Option<Self> {
         let home = dirs::home_dir()?;
         let driver = locate_driver(&home);
         #[cfg(windows)]
@@ -153,7 +153,16 @@ impl Host {
                 .join("device-tools");
             std::fs::create_dir_all(&dir).ok()?;
             let file = dir.join("cua-driver");
-            let script = include_str!("device_cua_windows.sh").replace("\r\n", "\n");
+            let script = include_str!("device_cua_windows.sh")
+                .replace("\r\n", "\n")
+                .replace(
+                    "# @pointer-mode@",
+                    if _independent_pointer {
+                        "shared_pointer=0"
+                    } else {
+                        "shared_pointer=1"
+                    },
+                );
             if std::fs::read(&file).ok().as_deref() != Some(script.as_bytes()) {
                 use std::io::Write;
                 let mut staged = tempfile::NamedTempFile::new_in(&dir).ok()?;

@@ -29,8 +29,12 @@ pub(super) struct BackgroundView {
     job: Option<Task<()>>,
     package_job: Option<Task<()>>,
     pub(super) installed: Vec<InstalledTheme>,
+    /// Thumbnails of installed packages' own backgrounds, by package path.
+    pub(super) package_pictures: std::collections::HashMap<std::path::PathBuf, Arc<RenderImage>>,
     gallery: Option<Vec<Tile>>,
     gallery_job: Option<Task<()>>,
+    /// The installed theme whose tile asks to confirm its deletion.
+    deleting: Option<String>,
     error: Option<SharedString>,
     image_opacity: gpui::Entity<SliderState>,
     window_transparency: gpui::Entity<SliderState>,
@@ -43,6 +47,7 @@ impl BackgroundView {
         window: &Window,
         cx: &mut Context<Desktop>,
     ) -> Self {
+        super::theme_designer::clear_drafts();
         let installed = InstalledTheme::catalog();
         apply_theme(display, &installed, cx);
         window.set_background_appearance(display.window_background());
@@ -89,8 +94,10 @@ impl BackgroundView {
             job: None,
             package_job: None,
             installed,
+            package_pictures: Default::default(),
             gallery: None,
             gallery_job: None,
+            deleting: None,
             error: None,
             image_opacity,
             window_transparency,
@@ -117,6 +124,9 @@ impl Desktop {
     pub(super) fn select_theme(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.display.theme == id {
             return;
+        }
+        if self.theme_designer.preview.as_ref().is_some_and(|preview| preview.id != id) {
+            self.discard_theme_preview();
         }
         self.background_view.job = None;
         self.background_view.image = None;
@@ -260,14 +270,26 @@ impl Desktop {
                 paths.push(path.clone());
             }
         }
-        let pending = self
-            .runtime
-            .spawn_blocking(move || wallpapers::thumbnails(paths));
+        let packages: Vec<InstalledTheme> = self
+            .background_view
+            .installed
+            .iter()
+            .filter(|entry| entry.manifest.background.is_some() && !self.background_view.package_pictures.contains_key(&entry.path))
+            .cloned()
+            .collect();
+        let pending = self.runtime.spawn_blocking(move || {
+            let pictures: Vec<_> = packages
+                .into_iter()
+                .filter_map(|entry| Some((entry.path.clone(), render_encoded_image(&entry.wallpaper().ok()?, 384, 216).ok()?)))
+                .collect();
+            (wallpapers::thumbnails(paths), pictures)
+        });
         self.background_view.gallery_job = Some(cx.spawn(async move |view, cx| {
-            let Ok(tiles) = pending.await else { return };
+            let Ok((tiles, pictures)) = pending.await else { return };
             let _ = view.update(cx, |desktop, cx| {
                 desktop.background_view.gallery_job = None;
                 desktop.background_view.gallery = Some(tiles);
+                desktop.background_view.package_pictures.extend(pictures);
                 cx.notify();
             });
         }));
@@ -281,6 +303,8 @@ impl Desktop {
                 .text_color(ink(0x68768b))
                 .child(tr("正在读取…"));
         };
+        let prefs = self.settings.display.background();
+        let idle = self.background_view.job.is_none();
         let builtin = wallpapers::Builtin::ALL.len().min(tiles.len());
         for (heading, section) in
             [(tr("内置背景"), &tiles[..builtin]), (tr("我的背景"), &tiles[builtin..])]
@@ -288,101 +312,89 @@ impl Desktop {
             if section.is_empty() {
                 continue;
             }
-            gallery =
-                gallery
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(ink(0x68768b))
-                            .child(heading),
-                    )
-                    .child(div().grid().grid_cols(5).gap_2().children(
-                        section.iter().enumerate().map(|(index, tile)| {
-                            let prefs = self.settings.display.background();
-                            let is_selected = match &tile.source {
-                                WallpaperSource::Builtin(image) => {
-                                    prefs.builtin_image == Some(*image)
-                                }
-                                WallpaperSource::File(path) => prefs.image.as_ref() == Some(path),
-                            };
-                            let source = tile.source.clone();
-                            let label: SharedString = source.label().into();
-                            let forget = match &tile.source {
-                                WallpaperSource::File(path) => Some(path.clone()),
-                                WallpaperSource::Builtin(_) => None,
-                            };
-                            div()
-                                .id((heading, index))
-                                .aria_label(label.clone())
-                                .relative()
-                                .min_w_0()
-                                .p_1()
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(rgb(if is_selected { 0x185aff } else { 0xe4e7ed }))
-                                .bg(rgb(if is_selected { 0xe2e9f7 } else { 0xffffff }))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .aspect_ratio(16. / 9.)
-                                        .rounded(px(4.))
-                                        .overflow_hidden()
-                                        .bg(rgb(0xf4f5f7))
-                                        .children(tile.thumbnail.clone().map(|image| {
-                                            img(image).size_full().object_fit(ObjectFit::Cover)
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(11.))
-                                        .text_color(ink(0x4d596d))
-                                        .pt_1()
-                                        .child(label),
-                                )
-                                .when(
-                                    tile.thumbnail.is_some() && self.background_view.job.is_none(),
-                                    |tile| {
-                                        tile.cursor_pointer()
-                                            .hover(|tile| tile.border_color(rgb(0x185aff)))
-                                            .on_click(cx.listener(move |desktop, _, _, cx| {
-                                                desktop.load_wallpaper(source.clone(), false, cx)
-                                            }))
-                                    },
-                                )
-                                .children(tile.thumbnail.is_none().then(|| {
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(ink(0x68768b))
-                                        .child(tr("原图不可用"))
+            gallery = gallery.child(gallery_heading(heading)).child(
+                div().grid().grid_cols(5).gap_2().children(section.iter().enumerate().map(|(index, tile)| {
+                    let is_selected = match &tile.source {
+                        WallpaperSource::Builtin(image) => prefs.builtin_image == Some(*image),
+                        WallpaperSource::File(path) => prefs.image.as_ref() == Some(path),
+                    };
+                    let source = tile.source.clone();
+                    let forget = match &tile.source {
+                        WallpaperSource::File(path) => Some(path.clone()),
+                        WallpaperSource::Builtin(_) => None,
+                    };
+                    gallery_tile((heading, index), source.label().into(), tile.thumbnail.clone(), is_selected)
+                        .when(tile.thumbnail.is_some() && idle, |tile| {
+                            tile.cursor_pointer()
+                                .hover(|tile| tile.border_color(rgb(0x185aff)))
+                                .on_click(cx.listener(move |desktop, _, _, cx| {
+                                    desktop.load_wallpaper(source.clone(), false, cx)
                                 }))
-                                .children(forget.map(|path| {
-                                    div()
-                                        .id(("forget-wallpaper", index))
-                                        .aria_label(tr("移除"))
-                                        .absolute()
-                                        .top(px(7.))
-                                        .right(px(7.))
-                                        .size(px(18.))
-                                        .rounded_full()
-                                        .bg(gpui::hsla(0., 0., 0., 0.55))
-                                        .hover(|button| button.bg(gpui::hsla(0., 0.7, 0.45, 0.9)))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(12.))
-                                        .text_color(gpui::white())
-                                        .cursor_pointer()
-                                        .child("×")
-                                        .on_click(cx.listener(move |desktop, _, window, cx| {
-                                            cx.stop_propagation();
-                                            desktop.forget_wallpaper(path.clone(), window, cx)
-                                        }))
-                                }))
-                        }),
-                    ));
+                        })
+                        .children(forget.map(|path| {
+                            tile_badge(("forget-wallpaper", index), crate::icons::TAB_CLOSE, 0, true).on_click(cx.listener(
+                                move |desktop, _, window, cx| {
+                                    cx.stop_propagation();
+                                    desktop.forget_wallpaper(path.clone(), window, cx)
+                                },
+                            ))
+                        }))
+                }))
+            );
         }
         gallery
+    }
+
+    /// Removes an installed theme package; a window showing it falls back
+    /// to the default theme.
+    fn delete_theme(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.background_view.deleting = None;
+        let installed = &mut self.background_view.installed;
+        let Some(index) = installed.iter().position(|entry| entry.manifest.id == id) else {
+            return;
+        };
+        if let Err(error) = std::fs::remove_file(&installed[index].path) {
+            self.background_view.error = Some(format!("{}: {error}", tr("无法删除主题")).into());
+            cx.notify();
+            return;
+        }
+        let entry = installed.remove(index);
+        self.background_view.package_pictures.remove(&entry.path);
+        self.settings.display.theme_backgrounds.remove(id);
+        if self.settings.display.theme == id {
+            self.select_theme(Preset::default().id(), window, cx);
+        } else {
+            self.persist(cx);
+        }
+        cx.notify();
+    }
+
+    /// The background a theme ships with, before the user changed it.
+    fn theme_default_background(&self, id: &str) -> BackgroundPreferences {
+        match self.background_view.installed.iter().find(|entry| entry.manifest.id == id) {
+            Some(entry) => entry.manifest.preferences(),
+            None => match id {
+                "terminal" => BackgroundPreferences::TERMINAL,
+                "default" => BackgroundPreferences::DEFAULT,
+                id => BackgroundPreferences::for_theme(id).clone(),
+            },
+        }
+    }
+
+    /// Puts a theme's picture, opacity and transparency back to what it
+    /// ships with.
+    fn reset_theme_background(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let defaults = self.theme_default_background(id);
+        *self.settings.display.background_mut_for(id) = defaults;
+        if self.settings.display.theme == id {
+            self.background_view.job = None;
+            self.background_view.image = None;
+            self.background_view.error = None;
+            window.set_background_appearance(self.settings.display.window_background());
+            self.restore_background(window, cx);
+        }
+        self.persist(cx);
+        cx.notify();
     }
 
     fn clear_background(&mut self, cx: &mut Context<Self>) {
@@ -407,7 +419,7 @@ impl Desktop {
     /// The theme's live effect, if it has one and the user allows motion.
     pub(super) fn ambient_effect(&self) -> Option<Effect> {
         let effect = match self.installed_theme() {
-            Some(entry) => entry.manifest.effect,
+            Some(entry) => entry.effect(),
             None => Preset::named(&self.settings.display.theme).and_then(Preset::effect),
         };
         effect.filter(|_| self.settings.display.motion_effects)
@@ -498,7 +510,8 @@ impl Desktop {
                     .as_ref()
                     .and_then(|path| path.file_name())
                     .map(|name| name.to_string_lossy().into_owned())
-            });
+            })
+            .or_else(|| prefs.use_theme_image.then(|| tr("主题自带").to_owned()));
         let is_loading = self.background_view.job.is_some();
         let picker = div()
             .flex()
@@ -640,19 +653,22 @@ impl Desktop {
 
     fn theme_presets(&self, cx: &mut Context<Self>) -> Div {
         let installed = &self.background_view.installed;
+        let previewing = self.theme_designer.preview.as_ref().map(|preview| preview.id.as_str());
         let choices = Preset::ALL
             .into_iter()
-            .map(|preset| (preset.id(), preset.name(), preset.palette()))
+            .map(|preset| (preset.id(), preset.name(), preset.palette(), false))
             .chain(installed.iter().map(|entry| {
                 let manifest = &entry.manifest;
                 (
                     manifest.id.as_str(),
                     manifest.name.as_str(),
                     manifest.colors,
+                    previewing != Some(manifest.id.as_str()),
                 )
             }))
             .collect::<Vec<_>>();
         let can_manage = self.background_view.package_job.is_none();
+        let deleting = self.background_view.deleting.as_deref();
         div()
             .pt_3()
             .pb_2()
@@ -670,6 +686,11 @@ impl Desktop {
                             .text_size(px(13.))
                             .text_color(ink(0x29374a))
                             .child(tr("主题")),
+                    )
+                    .child(
+                        control("design-theme", tr("✨ 用 AI 做主题"))
+                            .text_color(rgb(0x185aff))
+                            .on_click(cx.listener(|desktop, _, window, cx| desktop.design_theme(window, cx))),
                     )
                     .child(
                         control("edit-theme", tr("编辑主题")).when(can_manage, |button| {
@@ -700,14 +721,57 @@ impl Desktop {
                     .grid_cols(4)
                     .gap_2()
                     .children(choices.into_iter().enumerate().map(
-                        |(index, (id, name, palette))| {
+                        |(index, (id, name, palette, removable))| {
                             let selected = self.settings.display.theme == id;
                             let picture = self.theme_picture(id);
+                            let confirming = deleting == Some(id);
+                            let changed = self.settings.display.background_for(id) != &self.theme_default_background(id);
+                            let group: SharedString = format!("theme-tile-{id}").into();
                             let id = id.to_owned();
                             let name: SharedString = name.to_owned().into();
+                            let remove = (removable && can_manage && !confirming).then(|| {
+                                let id = id.clone();
+                                tile_badge(("delete-theme", index), crate::icons::TAB_CLOSE, 0, true).on_click(cx.listener(
+                                    move |desktop, _, _, cx| {
+                                        cx.stop_propagation();
+                                        desktop.background_view.deleting = Some(id.clone());
+                                        cx.notify();
+                                    },
+                                ))
+                            });
+                            // Always on the chosen theme; on the others
+                            // only under the pointer, so the grid stays calm.
+                            let reset = (changed && !confirming).then(|| {
+                                let id = id.clone();
+                                tile_badge(("reset-theme", index), crate::icons::UNDO, usize::from(removable), false)
+                                    .aria_label(tr("恢复主题默认背景"))
+                                    .when(!selected, |badge| {
+                                        badge.opacity(0.).group_hover(group.clone(), |style| style.opacity(1.))
+                                    })
+                                    .on_click(cx.listener(move |desktop, _, window, cx| {
+                                        cx.stop_propagation();
+                                        desktop.reset_theme_background(&id, window, cx);
+                                    }))
+                            });
+                            let confirm = (removable && confirming).then(|| {
+                                let id = id.clone();
+                                delete_prompt(index, cx.listener(move |desktop, _, window, cx| {
+                                    cx.stop_propagation();
+                                    desktop.delete_theme(&id, window, cx);
+                                }), cx.listener(|desktop, _, _, cx| {
+                                    cx.stop_propagation();
+                                    desktop.background_view.deleting = None;
+                                    cx.notify();
+                                }))
+                            });
+                            // Keyed by theme, not position: a click in
+                            // flight must not land on the theme that slides
+                            // into a deleted one's place.
                             div()
-                                .id(("theme-preset", index))
+                                .id(SharedString::from(format!("theme-preset-{id}")))
+                                .group(group)
                                 .aria_label(name.clone())
+                                .relative()
                                 .min_w_0()
                                 .p_1()
                                 .rounded(px(6.))
@@ -726,6 +790,9 @@ impl Desktop {
                                         .text_center()
                                         .child(name),
                                 )
+                                .children(reset)
+                                .children(remove)
+                                .children(confirm)
                                 .on_click(cx.listener(move |desktop, _, window, cx| {
                                     desktop.select_theme(&id, window, cx)
                                 }))
@@ -740,6 +807,14 @@ impl Desktop {
         let source = match (prefs.builtin_image, &prefs.image) {
             (Some(image), _) => WallpaperSource::Builtin(image),
             (None, Some(path)) => WallpaperSource::File(path.clone()),
+            (None, None) if prefs.use_theme_image => {
+                let entry = self.background_view.installed.iter().find(|entry| entry.manifest.id == id)?;
+                return self
+                    .background_view
+                    .package_pictures
+                    .get(&entry.path)
+                    .map(|image| (image.clone(), f32::from(prefs.image_opacity()) / 100.));
+            }
             (None, None) => return None,
         };
         self.background_view
@@ -778,7 +853,7 @@ impl Desktop {
                 };
                 Ok::<_, anyhow::Error>(Some(
                     runtime
-                        .spawn_blocking(move || InstalledTheme::install(&path))
+                        .spawn_blocking(move || InstalledTheme::install(&path, false))
                         .await??,
                 ))
             }
@@ -834,11 +909,12 @@ impl Desktop {
                 runtime
                     .spawn_blocking(move || {
                         let image = wallpaper_bytes(&prefs, installed.as_ref())?;
+                        let sprites = installed.as_ref().map(InstalledTheme::sprites).transpose()?.unwrap_or_default();
                         manifest.background = image.as_ref().map(|_| Wallpaper {
                             opacity: prefs.image_opacity(),
                         });
                         manifest.window_transparency = prefs.window_transparency();
-                        theme_package::export(&path, &manifest, image.as_deref())
+                        theme_package::export(&path, &manifest, image.as_deref(), &sprites)
                     })
                     .await?
             }
@@ -918,7 +994,7 @@ pub(super) fn apply_theme(
 
 /// A miniature of the window in a theme: its picture (if it has one) under
 /// the tab strip, sidebar, two messages and the composer in its colors.
-fn theme_thumbnail(palette: Palette, picture: Option<(Arc<RenderImage>, f32)>) -> Div {
+pub(super) fn theme_thumbnail(palette: Palette, picture: Option<(Arc<RenderImage>, f32)>) -> Div {
     let glass: f32 = if picture.is_some() { 0.72 } else { 1. };
     let tone = |color: u32, alpha: f32| gpui::rgb(color).alpha(alpha);
     let bubble = |width: f32, color: u32| {
@@ -1017,5 +1093,130 @@ fn opacity_control(
                 .text_size(px(12.))
                 .text_color(ink(if enabled { 0x41608a } else { 0x77859a }))
                 .child(format!("{value}%")),
+        )
+}
+
+fn gallery_heading(text: &'static str) -> Div {
+    div().text_size(px(11.)).text_color(ink(0x68768b)).child(text)
+}
+
+/// A picture in the background gallery; the caller makes it clickable.
+fn gallery_tile(
+    id: impl Into<gpui::ElementId>,
+    label: SharedString,
+    thumbnail: Option<Arc<RenderImage>>,
+    selected: bool,
+) -> gpui::Stateful<Div> {
+    let missing = thumbnail.is_none();
+    div()
+        .id(id)
+        .aria_label(label.clone())
+        .relative()
+        .min_w_0()
+        .p_1()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(if selected { 0x185aff } else { 0xe4e7ed }))
+        .bg(rgb(if selected { 0xe2e9f7 } else { 0xffffff }))
+        .child(
+            div()
+                .w_full()
+                .aspect_ratio(16. / 9.)
+                .rounded(px(4.))
+                .overflow_hidden()
+                .bg(rgb(0xf4f5f7))
+                .children(thumbnail.map(|image| img(image).size_full().object_fit(ObjectFit::Cover))),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_size(px(11.))
+                .text_color(ink(0x4d596d))
+                .pt_1()
+                .child(label),
+        )
+        .children(missing.then(|| {
+            div()
+                .text_size(px(10.))
+                .text_color(ink(0x68768b))
+                .child(tr("原图不可用"))
+        }))
+}
+
+/// A round button in a tile's upper right corner, `slot` buttons in from
+/// the edge: a dark disc with a light ring, readable on light and dark
+/// pictures alike. It keeps the press to itself so the tile under it never
+/// sees a click.
+fn tile_badge(
+    id: impl Into<gpui::ElementId>,
+    icon: &'static str,
+    slot: usize,
+    destructive: bool,
+) -> gpui::Stateful<Div> {
+    let hover = if destructive {
+        gpui::hsla(0., 0.7, 0.48, 1.)
+    } else {
+        gpui::hsla(218. / 360., 0.85, 0.55, 1.)
+    };
+    div()
+        .id(id)
+        .aria_label(tr("移除"))
+        .absolute()
+        .top(px(6.))
+        .right(px(6. + 24. * slot as f32))
+        .size(px(20.))
+        .rounded_full()
+        .bg(gpui::hsla(0., 0., 0.08, 0.78))
+        .border_1()
+        .border_color(gpui::hsla(0., 0., 1., 0.85))
+        .shadow_sm()
+        .hover(move |button| button.bg(hover))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(gpui::svg().path(icon).size(px(11.)).text_color(gpui::white()))
+}
+
+/// The cover a theme tile shows while it asks whether to delete the theme.
+fn delete_prompt(
+    index: usize,
+    delete: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    cancel: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<Div> {
+    let button = |id: &'static str, label: &'static str, color: gpui::Hsla| {
+        div()
+            .id((id, index))
+            .px_2()
+            .py(px(3.))
+            .rounded(px(4.))
+            .bg(color)
+            .text_size(px(11.))
+            .text_color(gpui::white())
+            .cursor_pointer()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(label)
+    };
+    div()
+        .id(("delete-theme-prompt", index))
+        .absolute()
+        .inset_0()
+        .rounded(px(6.))
+        .bg(gpui::hsla(0., 0., 0., 0.72))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(div().text_size(px(12.)).text_color(gpui::white()).child(tr("删除这个主题？")))
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(button("confirm-delete-theme", tr("删除"), gpui::hsla(0., 0.7, 0.5, 1.)).on_click(delete))
+                .child(button("cancel-delete-theme", tr("取消"), gpui::hsla(0., 0., 1., 0.2)).on_click(cancel)),
         )
 }

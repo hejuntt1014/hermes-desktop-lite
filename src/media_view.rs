@@ -252,6 +252,20 @@ impl MediaView {
         }
     }
 
+    /// Drop a session's decoded copy of an image whose file was rewritten, so the next frame reloads it.
+    pub(super) fn forget(&mut self, session: &str, image: &ImageIdentity) {
+        let stale = |key: &Key| key.session == session && key.image == *image;
+        let mut freed = 0;
+        self.thumbnails.retain(|key, entry| {
+            let keep = !stale(key);
+            if !keep { freed += entry.bytes; }
+            keep
+        });
+        self.decoded_bytes -= freed;
+        self.dimensions.retain(|key, _| !stale(key));
+        self.geometry_order.retain(|key| !stale(key));
+    }
+
     pub fn retry_failed_thumbnails(&mut self, session: &str) {
         self.thumbnails.retain(|key, entry| {
             key.session != session || !matches!(entry.state, Loading::Failed(_))

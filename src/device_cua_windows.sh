@@ -2,12 +2,17 @@
 # Hermes keeps its heartbeat and log on disk. Only the driver's IPC argument
 # needs the Win32 pipe namespace; every command for the session shares it.
 args=("$@")
-if [[ $1 == serve && $HERMES_LITE_CURSOR_THEME == io.hermeslite.cursor.aurora ]]; then
+# @pointer-mode@
+pipe_prefix='\\.\pipe\hermes-lite-hcua-'
+if [[ $shared_pointer == 1 ]]; then
+    pipe_prefix='\\.\pipe\hermes-lite-shared-hcua-'
+    [[ $1 == serve ]] && args+=(--no-overlay)
+elif [[ $1 == serve && $HERMES_LITE_CURSOR_THEME == io.hermeslite.cursor.aurora ]]; then
     args+=(--cursor-theme "$HERMES_LITE_CURSOR_THEME")
 fi
 for ((i=0; i+1<$#; i++)); do
     if [[ ${args[i]} == --socket && ${args[i+1]} =~ /hcua-([[:xdigit:]]{10})\.sock$ ]]; then
-        args[i+1]='\\.\pipe\hermes-lite-hcua-'${BASH_REMATCH[1]}
+        args[i+1]="$pipe_prefix${BASH_REMATCH[1]}"
         break
     fi
 done

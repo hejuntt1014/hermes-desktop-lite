@@ -13,6 +13,7 @@ pub const ANSWER: &str = "tabler/circle-letter-a.svg";
 pub const ARROW_DOWN: &str = "tabler/arrow-down.svg";
 pub const PENCIL: &str = "tabler/pencil.svg";
 pub const REFRESH: &str = "tabler/refresh.svg";
+pub const UNDO: &str = "tabler/arrow-back-up.svg";
 pub const BRANCH: &str = "tabler/git-branch.svg";
 pub const PLUS: &str = "tabler/plus.svg";
 pub const CHEVRON_DOWN: &str = "tabler/chevron-down.svg";
@@ -142,6 +143,7 @@ const ASSETS: &[(&str, &[u8])] = &[
     (DOWNLOAD, include_bytes!("../assets/tabler/download.svg")),
     (ZOOM_IN, include_bytes!("../assets/tabler/zoom-in.svg")),
     (ZOOM_OUT, include_bytes!("../assets/tabler/zoom-out.svg")),
+    (UNDO, include_bytes!("../assets/tabler/arrow-back-up.svg")),
     (
         QUESTION,
         include_bytes!("../assets/tabler/message-question.svg"),

@@ -31,19 +31,25 @@ pub(super) enum SettingsPage {
     Chat,
     Layout,
     Connection,
+    ComputerUse,
     Mcp,
     Shortcuts,
     Pet,
 }
 
 impl SettingsPage {
+    fn in_gateway(self) -> bool {
+        matches!(self, Self::Connection | Self::ComputerUse)
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::General => tr("常规"),
             Self::Appearance => tr("外观"),
             Self::Chat => tr("聊天显示"),
             Self::Layout => tr("窗口与布局"),
-            Self::Connection => tr("网关连接"),
+            Self::Connection => tr("连接配置"),
+            Self::ComputerUse => tr("电脑使用"),
             Self::Mcp => "MCP",
             Self::Shortcuts => tr("键盘快捷键"),
             Self::Pet => tr("桌面宠物"),
@@ -57,6 +63,7 @@ impl SettingsPage {
             Self::Chat => icons::DISCUSSION,
             Self::Layout => icons::SIDEBAR_LEFT,
             Self::Connection => icons::WORLD,
+            Self::ComputerUse => icons::DESKTOP,
             Self::Mcp => icons::SETTINGS,
             Self::Shortcuts => icons::TERMINAL,
             Self::Pet => icons::PET,
@@ -67,19 +74,24 @@ impl SettingsPage {
 pub(super) struct SettingsView {
     pub(super) mcp: super::mcp_panel::Panel,
     pub page: SettingsPage,
+    gateway_expanded: bool,
     pub connection_error: Option<gpui::SharedString>,
     focus: FocusHandle,
     previous_focus: Option<FocusHandle>,
     sidebar_transparency: Entity<SliderState>,
     _transparency_subscription: Subscription,
+    #[cfg(windows)]
+    control_transparency: Entity<SliderState>,
+    #[cfg(windows)]
+    _control_subscription: Subscription,
 }
 
 impl SettingsView {
-    pub fn new(transparency: u8, cx: &mut Context<Desktop>) -> Self {
+    pub fn new(settings: &crate::settings::Settings, cx: &mut Context<Desktop>) -> Self {
         let sidebar_transparency = cx.new(|_| {
             SliderState::new()
                 .max(f32::from(DisplayPreferences::MAX_SIDEBAR_TRANSPARENCY))
-                .default_value(f32::from(transparency))
+                .default_value(f32::from(settings.display.sidebar_transparency()))
         });
         let subscription = cx.subscribe(&sidebar_transparency, |desktop, _, event, cx| {
             if let SliderEvent::Change(value) = event {
@@ -91,14 +103,33 @@ impl SettingsView {
                 cx.notify();
             }
         });
+        #[cfg(windows)]
+        let control_transparency = cx.new(|_| {
+            SliderState::new()
+                .max(f32::from(crate::settings::ControlPanelPreferences::MAX_TRANSPARENCY))
+                .default_value(f32::from(settings.control_panel.transparency()))
+        });
+        #[cfg(windows)]
+        let control_subscription = cx.subscribe(&control_transparency, |desktop, _, event, cx| {
+            if let SliderEvent::Change(value) = event {
+                desktop.set_control_transparency(value.end().round() as u8);
+                desktop.schedule_save(cx);
+                cx.notify();
+            }
+        });
         Self {
             page: SettingsPage::General,
+            gateway_expanded: false,
             mcp: Default::default(),
             connection_error: None,
             focus: cx.focus_handle(),
             previous_focus: None,
             sidebar_transparency,
             _transparency_subscription: subscription,
+            #[cfg(windows)]
+            control_transparency,
+            #[cfg(windows)]
+            _control_subscription: control_subscription,
         }
     }
 }
@@ -139,6 +170,9 @@ impl Desktop {
             self.pet_gallery_opened(cx);
         }
         self.settings_view.page = page;
+        if page.in_gateway() {
+            self.settings_view.gateway_expanded = true;
+        }
         self.settings_view.focus.focus(window, cx);
         cx.notify();
     }
@@ -241,35 +275,46 @@ impl Desktop {
         let height = (f32::from(view.height) - 66.).clamp(318., 880.);
         let nav_width = (width * 0.20).clamp(142., 202.);
         let nav = div()
+            .id("settings-navigation")
             .w(px(nav_width))
             .h_full()
             .flex_none()
             .flex()
             .flex_col()
+            .overflow_y_scroll()
             .bg(rgb(0xf5f7fb))
             .border_r_1()
             .border_color(rgb(0xe8edf4))
             .p_2()
             .children(
                 [
-                    SettingsPage::General,
-                    SettingsPage::Appearance,
-                    SettingsPage::Chat,
-                    SettingsPage::Layout,
-                    SettingsPage::Pet,
-                    SettingsPage::Connection,
-                    SettingsPage::Mcp,
-                    SettingsPage::Shortcuts,
+                    Some(SettingsPage::General),
+                    Some(SettingsPage::Appearance),
+                    Some(SettingsPage::Chat),
+                    Some(SettingsPage::Layout),
+                    Some(SettingsPage::Pet),
+                    None,
+                    Some(SettingsPage::Connection),
+                    Some(SettingsPage::ComputerUse),
+                    Some(SettingsPage::Mcp),
+                    Some(SettingsPage::Shortcuts),
                 ]
                 .into_iter()
                 .enumerate()
-                .map(|(index, candidate)| {
-                    let selected = candidate == page;
-                    div()
+                .filter_map(|(index, candidate)| {
+                    let child = candidate.is_some_and(SettingsPage::in_gateway);
+                    let expanded = self.settings_view.gateway_expanded;
+                    if child && !expanded {
+                        return None;
+                    }
+                    let selected = candidate == Some(page) || (candidate.is_none() && page.in_gateway() && !expanded);
+                    Some(div()
                         .id(("settings-page", index))
                         .h(px(32.))
+                        .flex_none()
                         .w_full()
                         .px_2()
+                        .when(child, |row| row.pl(px(26.)))
                         .rounded(px(4.))
                         .flex()
                         .items_center()
@@ -280,14 +325,23 @@ impl Desktop {
                         .when(selected, |row| row.bg(rgb(0xe2e9f8)))
                         .hover(|row| row.bg(rgb(0xe7edf8)))
                         .child(svg_symbol(
-                            candidate.icon(),
+                            candidate.map_or(icons::WORLD, SettingsPage::icon),
                             14.,
                             if selected { 0x285684 } else { 0x6c7a8d },
                         ))
-                        .child(candidate.title())
+                        .child(div().flex_1().child(candidate.map_or(tr("网关连接"), SettingsPage::title)))
+                        .when(candidate.is_none(), |row| row.child(svg_symbol(
+                            if expanded { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT }, 12., 0x6c7a8d)))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_settings(candidate, window, cx)
-                        }))
+                            if let Some(candidate) = candidate {
+                                this.open_settings(candidate, window, cx);
+                            } else if !expanded && !page.in_gateway() {
+                                this.open_settings(SettingsPage::Connection, window, cx);
+                            } else {
+                                this.settings_view.gateway_expanded = !expanded;
+                                cx.notify();
+                            }
+                        })))
                 }),
             );
         let body = match page {
@@ -296,6 +350,7 @@ impl Desktop {
             SettingsPage::Chat => self.chat_preferences(cx),
             SettingsPage::Layout => self.layout_preferences(cx),
             SettingsPage::Connection => self.connection_preferences(cx),
+            SettingsPage::ComputerUse => self.computer_use_preferences(cx),
             SettingsPage::Mcp => self.mcp_preferences(cx),
             SettingsPage::Shortcuts => shortcuts(),
             SettingsPage::Pet => self.pet_preferences(window, cx),
@@ -312,6 +367,7 @@ impl Desktop {
             .text_color(ink(0x64748b))
             .child(tr("设置"))
             .child("›")
+            .when(page.in_gateway(), |heading| heading.child(tr("网关连接")).child("›"))
             .child(div().flex_1().text_color(ink(0x243247)).child(page.title()))
             .child(
                 icon_button("settings-close", icons::TAB_CLOSE, tr("关闭设置")).on_click(
@@ -647,7 +703,27 @@ impl Desktop {
                     .max_w(px(650.))
                     .child(self.gateway_form(true, cx)),
             )
-            .when(self.device.supported && self.gateway.as_ref().is_some_and(|g| !g.is_local()), |panel| {
+            .children(self.settings_view.connection_error.as_ref().map(|error| {
+                div()
+                    .text_size(px(12.))
+                    .text_color(ink(0xae413b))
+                    .child(error.clone())
+            }))
+    }
+
+    fn computer_use_preferences(&self, cx: &mut Context<Self>) -> Div {
+        let local = self.gateway.as_ref().is_some_and(|gateway| gateway.is_local());
+        let access_available = self.device.supported && self.gateway.is_some() && !local;
+        div().flex().flex_col().gap_3()
+            .when(!access_available, |panel| {
+                let note = if local {
+                    tr("本地模式下，电脑操作由本机的 Hermes 执行。")
+                } else {
+                    tr("连接支持电脑控制的远程网关后，即可设置访问权限。")
+                };
+                panel.child(div().py_2().text_sm().child(note))
+            })
+            .when(access_available, |panel| {
                 panel.child(setting_row(
                     tr("允许访问这台电脑"),
                     self.device_dependency_note().or(Some(tr("授权范围包括本机文件、终端和屏幕操作。"))),
@@ -655,12 +731,43 @@ impl Desktop {
                         self.device_mode(), |this, mode, _, cx| this.set_device_mode(mode, cx), cx),
                 ))
             })
-            .children(self.settings_view.connection_error.as_ref().map(|error| {
-                div()
-                    .text_size(px(12.))
-                    .text_color(ink(0xae413b))
-                    .child(error.clone())
-            }))
+            .when(cfg!(windows) && access_available && self.device_mode() != DeviceMode::Off, |panel| {
+                panel.child(setting_row(tr("控制指针"), Some(tr("共享时高亮 Windows 鼠标；后台控件操作不会移动系统指针。")),
+                    segments("device-pointer", [(false,tr("共享系统鼠标")), (true,tr("独立指针"))],
+                        self.settings.independent_device_pointer, |this, separate, _, cx| {
+                            if this.settings.independent_device_pointer != separate {
+                                this.settings.independent_device_pointer = separate;
+                                this.persist(cx);
+                                this.device_connected(true);
+                                cx.notify();
+                            }
+                        }, cx)))
+            })
+            .children({
+                #[cfg(windows)]
+                {
+                    let prefs = self.settings.control_panel;
+                    vec![
+                        setting_row(tr("控制电脑时自动缩到右侧"), None,
+                            Switch::new("auto-control-panel").small().checked(prefs.enabled)
+                                .on_click(cx.listener(|this, enabled: &bool, window, cx| {
+                                    this.enable_control_panel(*enabled, window);
+                                    this.schedule_save(cx);
+                                    cx.notify();
+                                }))),
+                        setting_row(tr("精简窗口透明度"), None,
+                            div().flex().items_center().gap_3()
+                                .child(div().w(px(126.)).child(
+                                    Slider::new(&self.settings_view.control_transparency)
+                                        .accessibility_label(tr("精简窗口透明度"))
+                                        .disabled(!prefs.enabled).w_full()))
+                                .child(div().w(px(32.)).text_right().text_size(px(12.))
+                                    .child(format!("{}%", prefs.transparency())))),
+                    ]
+                }
+                #[cfg(not(windows))]
+                { Vec::<Div>::new() }
+            })
     }
 }
 

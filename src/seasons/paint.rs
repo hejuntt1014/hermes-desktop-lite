@@ -9,7 +9,8 @@ use gpui::{
     fill, linear_color_stop, linear_gradient, point, px, radians, size,
 };
 
-use super::{Body, FAR, Layer, Rest, Sim, WHITE, shapes, shapes::Shape};
+use super::{Body, FAR, Ink, Layer, Rest, Sim, WHITE, shapes, shapes::Shape};
+use super::spec::Motion;
 use crate::ambience::{Surface, View};
 
 type Bounds = gpui::Bounds<Pixels>;
@@ -36,7 +37,7 @@ fn glow(window: &mut Window, x: f32, y: f32, r: f32, blur: f32, color: Hsla) {
 /// One shape, `size` across, centered on `(x, y)`, turned by `angle` and
 /// squashed sideways by `squash` (negative shows its back).
 #[allow(clippy::too_many_arguments)]
-fn sprite(window: &mut Window, cx: &App, shape: Shape, x: f32, y: f32, extent: f32, angle: f32, squash: f32, color: Hsla) {
+fn sprite(window: &mut Window, cx: &App, ink: &Ink, x: f32, y: f32, extent: f32, angle: f32, squash: f32, color: Hsla) {
     if color.a <= 0.01 || extent < 1. {
         return;
     }
@@ -56,24 +57,33 @@ fn sprite(window: &mut Window, cx: &App, shape: Shape, x: f32, y: f32, extent: f
         .scale(size(scale * squash, scale))
         .translate(point(-center.x, -center.y).scale(sf));
     let bounds = Bounds::new(point(px(left), px(top)), size(px(base), px(base)));
-    let (key, svg) = shape.source();
+    let (key, svg) = match ink {
+        Ink::Shape(shape) => shape.source(),
+        Ink::Path(key, svg) => (key.clone(), &svg[..]),
+        Ink::Image(_) => return,
+    };
     let _ = window.paint_svg(bounds, key, Some(svg), matrix, color, cx);
 }
 
 fn layers(window: &mut Window, cx: &App, layers: &[Layer], x: f32, y: f32, extent: f32, angle: f32, squash: f32, alpha: f32) {
     for layer in layers {
-        sprite(window, cx, layer.shape, x, y, extent * layer.grow, angle, squash, layer.color.opacity(alpha));
+        let extent = extent * layer.grow;
+        match &layer.ink {
+            Ink::Image(picture) => picture.paint(window, x, y, extent, angle, squash, layer.color.a * alpha),
+            ink => sprite(window, cx, ink, x, y, extent, angle, squash, layer.color.opacity(alpha)),
+        }
     }
 }
 
-fn body(window: &mut Window, cx: &App, body: &Body, dim: f32) {
+fn body(window: &mut Window, cx: &App, sim: &Sim, body: &Body, dim: f32) {
+    let mote = sim.recipe.mote(body.kind);
     let mut alpha = body.fade * dim;
-    if body.extra {
+    if body.extra || mote.motion == Motion::Wander {
         alpha *= (body.life / 1.2).clamp(0., 1.);
     }
     let squash = match body.rest {
         Rest::On { .. } => 0.92,
-        Rest::Air if body.mote.tumble => {
+        Rest::Air if mote.tumble => {
             let c = body.flip.cos();
             c.signum() * c.abs().max(0.14)
         }
@@ -86,7 +96,11 @@ fn body(window: &mut Window, cx: &App, body: &Body, dim: f32) {
         Rest::On { .. } => body.angle.sin() * 0.6,
         Rest::Air => body.angle,
     };
-    layers(window, cx, body.mote.layers, body.x, body.y, body.size, angle, squash, alpha);
+    if let Some(halo) = mote.halo {
+        let breathe = 0.6 + 0.4 * (sim.t * body.sway_rate * 1.7 + body.phase).sin();
+        glow(window, body.x, body.y, body.size * 0.45, body.size * 0.9, halo.opacity(halo.a * alpha * breathe));
+    }
+    layers(window, cx, &mote.layers, body.x, body.y, body.size, angle, squash, alpha);
 }
 
 pub(super) fn back(sim: &Sim, window: &mut Window, cx: &App) {
@@ -98,7 +112,7 @@ pub(super) fn back(sim: &Sim, window: &mut Window, cx: &App) {
     }
     lights(sim, window, cx);
     for mote in sim.bodies.iter().filter(|body| body.z < FAR) {
-        body(window, cx, mote, 0.55 + mote.z * 0.4);
+        body(window, cx, sim, mote, 0.55 + mote.z * 0.4);
     }
 }
 
@@ -149,7 +163,7 @@ fn lights(sim: &Sim, window: &mut Window, cx: &App) {
         let twinkle = 0.5 + 0.5 * (sim.t * light.rate + light.phase).sin();
         if glow_on {
             let shine = twinkle * twinkle;
-            sprite(window, cx, Shape::Sparkle, light.x, light.y, light.size * (0.6 + shine), sim.t * 0.2 + light.phase, 1., light.color.opacity(shine));
+            sprite(window, cx, &Ink::Shape(Shape::Sparkle), light.x, light.y, light.size * (0.6 + shine), sim.t * 0.2 + light.phase, 1., light.color.opacity(shine));
         } else {
             let alpha = 0.4 + 0.6 * twinkle;
             glow(window, light.x, light.y, light.size, light.size * 1.6, light.color.opacity(alpha));
@@ -160,7 +174,7 @@ fn lights(sim: &Sim, window: &mut Window, cx: &App) {
 pub(super) fn front(sim: &Sim, view: &View, window: &mut Window, cx: &App) {
     corners(sim, view, window, cx);
     for mote in sim.bodies.iter().filter(|body| body.z >= FAR) {
-        body(window, cx, mote, 1.);
+        body(window, cx, sim, mote, 1.);
     }
     pops(sim, window, cx);
     rain(sim, window);
@@ -189,7 +203,7 @@ fn corners(sim: &Sim, view: &View, window: &mut Window, cx: &App) {
         };
         let sway = (sim.t * 0.8 + f32::from(bounds.top()) * 0.01).sin() * 0.12;
         window.with_content_mask(mask, |window| {
-            layers(window, cx, sim.recipe.corner, x, y, extent, -0.35 + sway, 1., 0.85);
+            layers(window, cx, &sim.recipe.corner, x, y, extent, -0.35 + sway, 1., 0.85);
         });
     }
 }
@@ -200,11 +214,11 @@ fn pops(sim: &Sim, window: &mut Window, cx: &App) {
         match pop.sparkle {
             Some(color) => {
                 let extent = pop.size * (0.4 + left * 0.8);
-                sprite(window, cx, Shape::Sparkle, pop.x, pop.y, extent, pop.age * TAU * 0.25, 1., color.opacity(left));
+                sprite(window, cx, &Ink::Shape(Shape::Sparkle), pop.x, pop.y, extent, pop.age * TAU * 0.25, 1., color.opacity(left));
             }
             None => {
                 let extent = pop.size * (1. + pop.age * 0.7);
-                sprite(window, cx, Shape::Ring, pop.x, pop.y, extent, 0., 1., WHITE.opacity(left * left * 0.85));
+                sprite(window, cx, &Ink::Shape(Shape::Ring), pop.x, pop.y, extent, 0., 1., WHITE.opacity(left * left * 0.85));
             }
         }
     }

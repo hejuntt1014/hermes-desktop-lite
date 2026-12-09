@@ -346,6 +346,7 @@ pub(super) enum ToolGroup {
     Search,
     Skills,
     Images,
+    Computer,
 }
 
 #[cfg(test)]
@@ -395,6 +396,7 @@ pub(super) fn tool_group(tool: &Tool) -> Option<ToolGroup> {
         "web_search" | "web_extract" => Some(ToolGroup::Search),
         "skill_view" => Some(ToolGroup::Skills),
         "vision_analyze" => Some(ToolGroup::Images),
+        "computer_use" => Some(ToolGroup::Computer),
         _ => None,
     }
 }
@@ -402,6 +404,12 @@ pub(super) fn tool_group(tool: &Tool) -> Option<ToolGroup> {
 impl ToolGroup {
     pub(super) fn label(self, total: usize, pending: usize, failed: usize) -> String {
         match (self, pending > 0) {
+            (Self::Computer, true) => crate::i18n::format_text!(
+                "正在控制电脑 · {total} 步", "Using computer · {total} step(s)"
+            ),
+            (Self::Computer, false) => crate::i18n::format_text!(
+                "电脑操作 · {total} 步", "Computer actions · {total} step(s)"
+            ),
             (Self::Commands, false) => {
                 crate::i18n::format_text!("执行了 {total} 条命令", "Ran {total} command(s)")
             }

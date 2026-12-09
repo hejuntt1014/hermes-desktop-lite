@@ -157,6 +157,22 @@ impl AttachmentCache {
         *self = Self::default();
     }
 
+    /// Agents rewrite files in place (a regenerated `background.png`), so a new reply naming a path
+    /// must not be served the bytes an earlier reply cached under that path.
+    fn forget(&mut self, gateway: &Gateway, scope: &WorkspaceScope, source: Source) -> ImageIdentity {
+        let source = source.scoped(scope);
+        let key = source.identity();
+        self.transfers.retain(|t| t.scope != *scope || t.key != key);
+        if let ImageIdentity::Gateway(path) = &key {
+            self.sizes.remove(&(scope.session.clone(), scope.profile.clone(), path.to_string()));
+        }
+        // A copy still held open by a reader stays until the next reply names it.
+        if let Some(path) = source.cache_path(gateway, scope) {
+            let _ = std::fs::remove_file(path);
+        }
+        key
+    }
+
     fn find(&self, scope: &WorkspaceScope, key: &ImageIdentity) -> Option<&Transfer> {
         self.transfers
             .iter()
@@ -384,6 +400,18 @@ pub(super) fn history_sources(rows: &[serde_json::Value]) -> Vec<Source> {
 }
 
 impl Desktop {
+    pub(super) fn refresh_received_attachments(&mut self, session: &str, sources: &[Source]) {
+        let (Some(scope), Some(gateway)) =
+            (self.workspace_scope_for(session), self.gateway.clone())
+        else {
+            return;
+        };
+        for source in sources {
+            let image = self.attachment_cache.forget(&gateway, &scope, source.clone());
+            self.media.forget(session, &image);
+        }
+    }
+
     pub(super) fn cache_received_attachments(
         &mut self,
         session: &str,

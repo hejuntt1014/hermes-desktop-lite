@@ -73,6 +73,9 @@ pub(crate) fn initial_window_bounds(saved: Option<SavedWindow>, cx: &App) -> Win
 
 impl Desktop {
     pub(super) fn record_window(&mut self, window: &Window) -> bool {
+        if self.control_panel_open() {
+            return false;
+        }
         let state = window.window_bounds();
         let bounds = state.get_bounds();
         if bounds.size.width < px(540.) || bounds.size.height < px(420.) {

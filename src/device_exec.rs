@@ -160,11 +160,7 @@ pub(crate) async fn run(
     let mut cmd = Command::new(shell);
     host.environment(&mut cmd);
     // Stage the shell before attaching its process tree. No requested code runs before the gate opens.
-    cmd.args([
-        "--noprofile",
-        "--norc",
-        "-c",
-        r#"IFS= read -r gate && [ "$gate" = start ] || exit 126
+    const GATE: &str = r#"IFS= read -r gate && [ "$gate" = start ] || exit 126
 exec 2>&1
 [ -z "$1" ] || cd -- "$1" || exit 126
 shift
@@ -174,17 +170,26 @@ if [ -n "${HERMES_LITE_CUA_SHIM:-}" ]; then
     function cua-driver { "$HERMES_LITE_CUA_SHIM" "$@"; }
     export -f cua-driver
 fi
-exec "$@""#,
-        "lite-device",
-    ])
-    .arg(script.cwd.as_deref().unwrap_or(""))
-    .arg(shell)
-    .arg(if script.login { "-lc" } else { "-c" })
-    .arg(&script.command)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .kill_on_drop(true);
+unset gate
+"#;
+    cmd.args(["--noprofile", "--norc", "-c"]);
+    if script.login {
+        // Evaluate login startup files only after the process tree is attached.
+        cmd.arg(format!("{GATE}exec \"$@\""))
+            .arg(shell)
+            .arg(script.cwd.as_deref().unwrap_or(""))
+            .arg(shell)
+            .arg("-lc")
+            .arg(&script.command);
+    } else {
+        cmd.arg(format!("{GATE}{}", script.command))
+            .arg(shell)
+            .arg(script.cwd.as_deref().unwrap_or(""));
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
     #[cfg(unix)]

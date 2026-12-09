@@ -38,7 +38,14 @@ pub enum Effect {
     Kawaii,
     Xiaoke,
     Abyss,
+    /// A theme package's own scene (see `seasons::register`).
+    #[serde(skip)]
+    Scene(SceneId),
 }
+
+/// A registered scene, by a digest of its theme and contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SceneId(pub u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -431,6 +438,9 @@ static ACTIVE: LazyLock<RwLock<Active>> = LazyLock::new(|| {
     })
 });
 
+#[cfg(windows)]
+pub(crate) fn control_palette() -> Palette { current().colors }
+
 fn current() -> Active {
     *ACTIVE.read().unwrap()
 }
@@ -497,6 +507,8 @@ pub fn apply(appearance: Appearance, palette: Palette, fonts: &Fonts, cx: &mut A
     Theme::update(cx, |theme| {
         theme.foreground = ink(INK).into();
         theme.muted_foreground = ink(MUTED).into();
+        // Markdown table headers otherwise keep the library's colour, unreadable on dark scenes.
+        theme.table_head_foreground = ink(INK).into();
         theme.accent = if reference {
             gpui::rgba(0x1414140d).into()
         } else {
