@@ -11,7 +11,6 @@
 [![Release](https://img.shields.io/github/v/release/hejuntt1014/hermes-desktop-lite?label=desktop)](https://github.com/hejuntt1014/hermes-desktop-lite/releases/latest)
 [![Android](https://img.shields.io/github/v/release/hejuntt1014/hermes-desktop-lite?include_prereleases&filter=android-*&label=android)](https://github.com/hejuntt1014/hermes-desktop-lite/releases)
 [![Downloads](https://img.shields.io/github/downloads/hejuntt1014/hermes-desktop-lite/total)](https://github.com/hejuntt1014/hermes-desktop-lite/releases)
-[![Stars](https://img.shields.io/github/stars/hejuntt1014/hermes-desktop-lite?style=flat)](https://github.com/hejuntt1014/hermes-desktop-lite/stargazers)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 </div>
@@ -28,7 +27,7 @@ Hermes Lite is a third-party client for Hermes Agent, with a desktop app (Rust +
 - **Alive**: a desktop pet, Xiaoke, who grows up with you and thinks with her own Hermes brain. See [Desktop pet](#desktop-pet)
 - **Everywhere**: desktop apps for Windows, macOS and Linux, plus Android and iOS
 
-If Lite is useful to you, **a ⭐ star** means a lot to us. Ideas and bug reports are welcome in [Issues](https://github.com/hejuntt1014/hermes-desktop-lite/issues).
+Ideas and bug reports are welcome in [Issues](https://github.com/hejuntt1014/hermes-desktop-lite/issues).
 
 ## Download
 
@@ -184,7 +183,3 @@ See [`mobile/README.md`](mobile/README.md) for iOS, signing and emulator builds.
 ## Design and licensing
 
 The desktop interface draws inspiration from the official Hermes Desktop client. The source code is [MIT-licensed](LICENSE); bundled assets are distributed under their respective licenses, see the [third-party notices](THIRD_PARTY_NOTICES.md). [Upstream project](https://github.com/NousResearch/hermes-agent/tree/f7e2898aaefc8f967dbf7345e3999a65672fe60e/apps/desktop)
-
----
-
-<p align="center">Like Hermes Lite? <a href="https://github.com/hejuntt1014/hermes-desktop-lite/stargazers">Give it a ⭐ star</a> so more people can find it.</p>

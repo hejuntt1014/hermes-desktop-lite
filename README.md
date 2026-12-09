@@ -11,7 +11,6 @@
 [![Release](https://img.shields.io/github/v/release/hejuntt1014/hermes-desktop-lite?label=desktop)](https://github.com/hejuntt1014/hermes-desktop-lite/releases/latest)
 [![Android](https://img.shields.io/github/v/release/hejuntt1014/hermes-desktop-lite?include_prereleases&filter=android-*&label=android)](https://github.com/hejuntt1014/hermes-desktop-lite/releases)
 [![Downloads](https://img.shields.io/github/downloads/hejuntt1014/hermes-desktop-lite/total)](https://github.com/hejuntt1014/hermes-desktop-lite/releases)
-[![Stars](https://img.shields.io/github/stars/hejuntt1014/hermes-desktop-lite?style=flat)](https://github.com/hejuntt1014/hermes-desktop-lite/stargazers)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 </div>
@@ -28,7 +27,7 @@ Hermes Lite 是 Hermes Agent 的第三方客户端，包含桌面端（Rust + GP
 - **有温度**：自带一只会成长的桌面宠物「小可酱」，她有自己的 Hermes 大脑，见[桌面宠物养成](#桌面宠物养成)
 - **全平台**：Windows、macOS、Linux 桌面端，加上 Android / iOS 移动端
 
-如果 Lite 对你有用，**点个 ⭐ Star** 就是对我们最大的鼓励；有想法或遇到问题，欢迎提 [Issue](https://github.com/hejuntt1014/hermes-desktop-lite/issues)。
+有想法或遇到问题，欢迎提 [Issue](https://github.com/hejuntt1014/hermes-desktop-lite/issues)。
 
 ## 下载
 
@@ -184,7 +183,3 @@ flutter build apk --release --split-per-abi --target-platform android-arm64
 ## 设计与许可
 
 桌面端界面风格借鉴自官方 Hermes Desktop。源码采用 [MIT 许可证](LICENSE)，随附素材按各自的许可分发，见[第三方声明](THIRD_PARTY_NOTICES.md)。[上游项目](https://github.com/NousResearch/hermes-agent/tree/f7e2898aaefc8f967dbf7345e3999a65672fe60e/apps/desktop)
-
----
-
-<p align="center">喜欢 Hermes Lite？<a href="https://github.com/hejuntt1014/hermes-desktop-lite/stargazers">点个 ⭐ Star</a>，让更多人看到它。</p>
