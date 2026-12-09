@@ -4,21 +4,31 @@
 
 # Hermes Lite
 
-**[Hermes Agent](https://github.com/NousResearch/hermes-agent) 的轻量客户端：Rust 原生桌面端 + Flutter 移动端**
+**[Hermes Agent](https://github.com/NousResearch/hermes-agent) 的原生客户端：启动快、占内存少，还会下雪**
 
 简体中文 · [English](README.en.md)
 
 [![Release](https://img.shields.io/github/v/release/hejuntt1014/hermes-desktop-lite?label=desktop)](https://github.com/hejuntt1014/hermes-desktop-lite/releases/latest)
 [![Android](https://img.shields.io/github/v/release/hejuntt1014/hermes-desktop-lite?include_prereleases&filter=android-*&label=android)](https://github.com/hejuntt1014/hermes-desktop-lite/releases)
+[![Downloads](https://img.shields.io/github/downloads/hejuntt1014/hermes-desktop-lite/total)](https://github.com/hejuntt1014/hermes-desktop-lite/releases)
+[![Stars](https://img.shields.io/github/stars/hejuntt1014/hermes-desktop-lite?style=flat)](https://github.com/hejuntt1014/hermes-desktop-lite/stargazers)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 </div>
 
 <p align="center">
-  <img src="docs/screenshots/desktop-chat.png" alt="桌面端聊天界面" width="100%">
+  <img src="docs/screenshots/themes-hero.webp" alt="冬夜、甜梦、深海、夏日四套动态主题" width="100%">
+  <br><sub>冬夜 · 甜梦 · 深海 · 夏日：雪花、爱心、水母和泡泡都是实时渲染的，不是视频</sub>
 </p>
 
-Hermes Lite 是 Hermes Agent 的第三方客户端，包含桌面端（Rust + GPUI）和移动端（Flutter）。连接自己的 Hermes 网关后，可以浏览会话、收发消息、上传附件和进行语音对话。
+Hermes Lite 是 Hermes Agent 的第三方客户端，包含桌面端（Rust + GPUI）和移动端（Flutter）。连上你自己的 Hermes 网关，就能浏览会话、收发消息、传附件、语音对话，还能让 Hermes 远程操作你的电脑。
+
+- **快**：冷启动 0.85 秒出窗口，内存只有官方桌面端的七分之一左右，见[性能](#性能)
+- **好看**：12 套内置主题，其中 8 套带实时动画；还能直接让 AI 帮你设计新主题，见[动态主题](#动态主题)
+- **有温度**：自带一只会成长的桌面宠物「小可酱」，她有自己的 Hermes 大脑，见[桌面宠物养成](#桌面宠物养成)
+- **全平台**：Windows、macOS、Linux 桌面端，加上 Android / iOS 移动端
+
+如果 Lite 对你有用，**点个 ⭐ Star** 就是对我们最大的鼓励；有想法或遇到问题，欢迎提 [Issue](https://github.com/hejuntt1014/hermes-desktop-lite/issues)。
 
 ## 下载
 
@@ -29,6 +39,36 @@ Hermes Lite 是 Hermes Agent 的第三方客户端，包含桌面端（Rust + GP
 | iOS | 需自行构建，见[构建](#构建) |
 
 Windows 启动时若提示缺少 `VCRUNTIME140.dll`，请安装 [Microsoft Visual C++ v14 x64 可再发行组件](https://aka.ms/vc14/vc_redist.x64.exe)。
+
+## 动态主题
+
+<table>
+  <tr>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/winter.jpg" alt="冬夜 · 飘雪主题"><br><sub>冬夜 · 飘雪</sub></td>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/kawaii.jpg" alt="甜梦 · 爱心与星星主题"><br><sub>甜梦 · 爱心与星星</sub></td>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/abyss.jpg" alt="深海 · 水母与鱼群主题"><br><sub>深海 · 水母与鱼群</sub></td>
+  </tr>
+  <tr>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/summer.jpg" alt="夏日 · 泡泡主题"><br><sub>夏日 · 泡泡</sub></td>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/spring.jpg" alt="春樱 · 落樱主题"><br><sub>春樱 · 落樱</sub></td>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/autumn.jpg" alt="金秋 · 落叶主题"><br><sub>金秋 · 落叶</sub></td>
+  </tr>
+  <tr>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/frost.jpg" alt="晴雪 · 飘雪主题"><br><sub>晴雪 · 飘雪</sub></td>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/xiaoke.jpg" alt="小克 · 星空主题"><br><sub>小克 · 星空</sub></td>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/terminal.jpg" alt="蓝调时刻主题"><br><sub>蓝调时刻</sub></td>
+  </tr>
+  <tr>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/default.jpg" alt="默认主题"><br><sub>默认</sub></td>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/pink.jpg" alt="粉色主题"><br><sub>粉色</sub></td>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/paper.jpg" alt="纸黄主题"><br><sub>纸黄</sub></td>
+  </tr>
+</table>
+
+- **实时动画**：飘雪、落樱、落叶、泡泡、水母和鱼群都是实时绘制的。春樱和金秋里鼠标能吹散花瓣和落叶，夏日里能戳破泡泡，甜梦里鼠标会拖出一串小星星
+- **背景图**：每套主题都可以换成自己的图片，单独调透明度和窗口透明度；改乱了点主题右上角的 ↺ 一键恢复
+- **用 AI 做主题**：在「设置 → 外观」点「✨ 用 AI 做主题」，Hermes 会问你想要什么风格，然后配好颜色、选好粒子效果，有画图服务时还会画一张专属背景图。聊天里会出现主题卡片，点「预览」直接在 Lite 里看效果，满意了点「安装并应用」
+- **主题包**：主题可以导出成 `.hermes-theme` 文件分享给别人，格式见[主题格式说明](docs/theme-format.md)
 
 ## 性能
 
@@ -46,15 +86,12 @@ Windows 启动时若提示缺少 `VCRUNTIME140.dll`，请安装 [Microsoft Visua
 
 ## 桌面端
 
-<p align="center">
-  <img src="docs/screenshots/desktop-appearance.png" alt="桌面端外观设置" width="100%">
-</p>
-
 - **会话**：多标签、置顶与归档、分支和日期分组、全文搜索、按档案切换，长会话分页加载并记住阅读位置
 - **对话**：流式回复、思考过程、工具调用摘要、任务清单、澄清与审批卡片，支持编辑、重试、分叉和导出
 - **工作区**：浏览远程文件、引用文件和文件夹、审查 Git 变更，拖放或粘贴即可添加附件
 - **语音**：听写、语音对话（GPT-Live 或语音转文字）、语音唤醒
-- **个性化**：内置与自定义主题、背景图和透明度、可导入导出的主题包
+- **电脑控制**：让 Hermes 远程操作你的 Windows 电脑。把 [lite-desktop-control 技能目录](skills/lite-desktop-control) 复制到网关目标 Profile 的 `skills/` 下，在下一个会话中使用。它使用官方 Hermes 1.0 的电脑控制接口，支持窗口定位、画布操作和操作后验图。操作期间 Lite 默认停靠在屏幕右侧居中，高度约为可用区域的 58%；可在「设置 → 网关连接 → 电脑使用」关闭自动停靠，或调节精简窗口透明度（默认 20%，范围 0–80%）
+- **定时任务**：在侧栏查看和管理网关上的定时任务，任务结果进收件箱
 - **连接**：本地网关或远程网关，支持访问令牌与浏览器登录
 
 ## 桌面宠物养成
@@ -147,3 +184,7 @@ flutter build apk --release --split-per-abi --target-platform android-arm64
 ## 设计与许可
 
 桌面端界面风格借鉴自官方 Hermes Desktop。源码采用 [MIT 许可证](LICENSE)，随附素材按各自的许可分发，见[第三方声明](THIRD_PARTY_NOTICES.md)。[上游项目](https://github.com/NousResearch/hermes-agent/tree/f7e2898aaefc8f967dbf7345e3999a65672fe60e/apps/desktop)
+
+---
+
+<p align="center">喜欢 Hermes Lite？<a href="https://github.com/hejuntt1014/hermes-desktop-lite/stargazers">点个 ⭐ Star</a>，让更多人看到它。</p>

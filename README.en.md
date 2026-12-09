@@ -4,21 +4,31 @@
 
 # Hermes Lite
 
-**Lightweight clients for [Hermes Agent](https://github.com/NousResearch/hermes-agent): a native Rust desktop app and a Flutter mobile app**
+**A native client for [Hermes Agent](https://github.com/NousResearch/hermes-agent): fast to start, light on memory, and it snows**
 
 [简体中文](README.md) · English
 
 [![Release](https://img.shields.io/github/v/release/hejuntt1014/hermes-desktop-lite?label=desktop)](https://github.com/hejuntt1014/hermes-desktop-lite/releases/latest)
 [![Android](https://img.shields.io/github/v/release/hejuntt1014/hermes-desktop-lite?include_prereleases&filter=android-*&label=android)](https://github.com/hejuntt1014/hermes-desktop-lite/releases)
+[![Downloads](https://img.shields.io/github/downloads/hejuntt1014/hermes-desktop-lite/total)](https://github.com/hejuntt1014/hermes-desktop-lite/releases)
+[![Stars](https://img.shields.io/github/stars/hejuntt1014/hermes-desktop-lite?style=flat)](https://github.com/hejuntt1014/hermes-desktop-lite/stargazers)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 </div>
 
 <p align="center">
-  <img src="docs/screenshots/desktop-chat.png" alt="Desktop chat" width="100%">
+  <img src="docs/screenshots/themes-hero.webp" alt="The Winter Night, Sweet Dream, Deep Sea and Summer Day live themes" width="100%">
+  <br><sub>Winter Night · Sweet Dream · Deep Sea · Summer Day: the snow, hearts, jellyfish and bubbles are drawn live, not a video</sub>
 </p>
 
-Hermes Lite is a third-party client for Hermes Agent, with a desktop app (Rust + GPUI) and a mobile app (Flutter). Connect it to your own Hermes gateway to browse conversations, send messages, share attachments and talk by voice.
+Hermes Lite is a third-party client for Hermes Agent, with a desktop app (Rust + GPUI) and a mobile app (Flutter). Connect it to your own Hermes gateway to browse conversations, send messages, share attachments, talk by voice and let Hermes operate your computer.
+
+- **Fast**: the main window is up 0.85 s after a cold start, using about a seventh of the official desktop client's memory. See [Performance](#performance)
+- **Beautiful**: 12 built-in themes, 8 of them animated, and an AI theme designer that makes new ones for you. See [Live themes](#live-themes)
+- **Alive**: a desktop pet, Xiaoke, who grows up with you and thinks with her own Hermes brain. See [Desktop pet](#desktop-pet)
+- **Everywhere**: desktop apps for Windows, macOS and Linux, plus Android and iOS
+
+If Lite is useful to you, **a ⭐ star** means a lot to us. Ideas and bug reports are welcome in [Issues](https://github.com/hejuntt1014/hermes-desktop-lite/issues).
 
 ## Download
 
@@ -29,6 +39,36 @@ Hermes Lite is a third-party client for Hermes Agent, with a desktop app (Rust +
 | iOS | Build it yourself, see [Building](#building) |
 
 If Windows reports that `VCRUNTIME140.dll` is missing at startup, install the [Microsoft Visual C++ v14 x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe).
+
+## Live themes
+
+<table>
+  <tr>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/winter.jpg" alt="Winter Night · snowfall theme"><br><sub>Winter Night · snowfall</sub></td>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/kawaii.jpg" alt="Sweet Dream · hearts and stars theme"><br><sub>Sweet Dream · hearts and stars</sub></td>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/abyss.jpg" alt="Deep Sea · jellyfish and fish theme"><br><sub>Deep Sea · jellyfish and fish</sub></td>
+  </tr>
+  <tr>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/summer.jpg" alt="Summer Day · bubbles theme"><br><sub>Summer Day · bubbles</sub></td>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/spring.jpg" alt="Sakura Spring · petals theme"><br><sub>Sakura Spring · petals</sub></td>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/autumn.jpg" alt="Golden Autumn · leaves theme"><br><sub>Golden Autumn · leaves</sub></td>
+  </tr>
+  <tr>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/frost.jpg" alt="Clear Snow · snowfall theme"><br><sub>Clear Snow · snowfall</sub></td>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/xiaoke.jpg" alt="Little Claude · night sky theme"><br><sub>Little Claude · night sky</sub></td>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/terminal.jpg" alt="Blue Hour theme"><br><sub>Blue Hour</sub></td>
+  </tr>
+  <tr>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/default.jpg" alt="Default theme"><br><sub>Default</sub></td>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/pink.jpg" alt="Pink theme"><br><sub>Pink</sub></td>
+    <td width="33%" align="center"><img src="docs/screenshots/themes/paper.jpg" alt="Parchment theme"><br><sub>Parchment</sub></td>
+  </tr>
+</table>
+
+- **Live scenes**: snow, petals, leaves, bubbles, jellyfish and fish are drawn in real time. In Sakura Spring and Golden Autumn the pointer blows petals and leaves away, in Summer Day it pops bubbles, and in Sweet Dream it trails little stars
+- **Wallpapers**: give any theme your own picture and set its opacity and the window transparency; the ↺ badge on a theme restores its own look
+- **Design a theme with AI**: in Settings → Appearance, click "✨ Design with AI". Hermes asks what you'd like, picks the colours and the particle effect, and paints a wallpaper when an image backend is available. A theme card appears in the chat: click Preview to try it in Lite, then Install and apply
+- **Theme packages**: export a theme as a `.hermes-theme` file to share it; see the [theme format](docs/theme-format.md)
 
 ## Performance
 
@@ -46,15 +86,12 @@ Both clients used the same profile and restored the same conversation containing
 
 ## Desktop
 
-<p align="center">
-  <img src="docs/screenshots/desktop-appearance.png" alt="Desktop appearance settings" width="100%">
-</p>
-
 - **Conversations**: tabs, pinning and archiving, branches and date groups, full-text search and profile switching; long conversations load in pages and remember where you were reading
 - **Chat**: streamed replies, reasoning, tool-call summaries, task lists, clarification and approval cards, plus edit, retry, branch and export
 - **Workspace**: browse remote files, reference files and folders, review Git changes, and drag, drop or paste to attach files
 - **Voice**: dictation, voice conversation (GPT-Live or speech-to-text) and wake word
-- **Personalization**: built-in and custom themes, wallpapers and transparency, importable and exportable theme packages
+- **Computer control**: let Hermes operate your Windows computer remotely. Copy the [lite-desktop-control skill directory](skills/lite-desktop-control) into the target gateway profile's `skills/` directory and use it from the next chat. It uses the official Hermes 1.0 computer-use interface for window targeting, canvas input and verification. While Hermes works, Lite docks on the right, vertically centered at about 58% of the available screen height; in Settings → Gateway connection → Computer use you can turn off docking or set the compact window's transparency from 0% to 80% (20% by default)
+- **Scheduled tasks**: see and manage the gateway's scheduled tasks in the sidebar, with results collected in an inbox
 - **Connection**: a local gateway or a remote one, with an access token or browser sign-in
 
 ## Desktop pet
@@ -147,3 +184,7 @@ See [`mobile/README.md`](mobile/README.md) for iOS, signing and emulator builds.
 ## Design and licensing
 
 The desktop interface draws inspiration from the official Hermes Desktop client. The source code is [MIT-licensed](LICENSE); bundled assets are distributed under their respective licenses, see the [third-party notices](THIRD_PARTY_NOTICES.md). [Upstream project](https://github.com/NousResearch/hermes-agent/tree/f7e2898aaefc8f967dbf7345e3999a65672fe60e/apps/desktop)
+
+---
+
+<p align="center">Like Hermes Lite? <a href="https://github.com/hejuntt1014/hermes-desktop-lite/stargazers">Give it a ⭐ star</a> so more people can find it.</p>
