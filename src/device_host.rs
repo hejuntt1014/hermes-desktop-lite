@@ -12,7 +12,11 @@ pub(crate) struct Host {
     #[cfg(windows)]
     driver_shim: Option<PathBuf>,
     #[cfg(windows)]
-    themed_cursor: bool,
+    runtime_dir: PathBuf,
+    #[cfg(windows)]
+    independent_pointer: bool,
+    #[cfg(windows)]
+    ready: tokio::sync::OnceCell<bool>,
 }
 
 fn path_entries() -> impl Iterator<Item = PathBuf> {
@@ -57,12 +61,9 @@ fn locate_shell() -> Option<PathBuf> {
     }
 }
 
+#[cfg(not(windows))]
 fn locate_driver(home: &Path) -> Option<PathBuf> {
-    let name = if cfg!(windows) {
-        "cua-driver.exe"
-    } else {
-        "cua-driver"
-    };
+    let name = "cua-driver";
     let state = env::var_os("HERMES_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".hermes"));
@@ -144,7 +145,15 @@ fn prepare_cursor_theme(driver: &Path, dir: &Path) -> bool {
 impl Host {
     pub fn detect(_independent_pointer: bool) -> Option<Self> {
         let home = dirs::home_dir()?;
+        #[cfg(not(windows))]
         let driver = locate_driver(&home);
+        #[cfg(windows)]
+        let runtime_dir = crate::device_runtime::directory()?;
+        #[cfg(windows)]
+        let driver = Some(runtime_dir.join("cua-driver.exe"));
+        let shell = locate_shell();
+        #[cfg(windows)]
+        let shell = shell.or_else(|| Some(runtime_dir.join("shell/usr/bin/bash.exe")));
         #[cfg(windows)]
         let driver_shim = driver.as_ref().and_then(|_| {
             // Gateway shell snapshots survive disconnects and application restarts.
@@ -155,12 +164,13 @@ impl Host {
             let file = dir.join("cua-driver");
             let script = include_str!("device_cua_windows.sh")
                 .replace("\r\n", "\n")
+                .replace("@bundle-id@", &env!("LITE_DEVICE_RUNTIME_ID")[..16])
                 .replace(
                     "# @pointer-mode@",
                     if _independent_pointer {
                         "shared_pointer=0"
                     } else {
-                        "shared_pointer=1"
+                        "shared_pointer=2"
                     },
                 );
             if std::fs::read(&file).ok().as_deref() != Some(script.as_bytes()) {
@@ -175,13 +185,14 @@ impl Host {
         let driver = driver.filter(|_| driver_shim.is_some());
         Some(Self {
             #[cfg(windows)]
-            themed_cursor: driver
-                .as_deref()
-                .zip(driver_shim.as_deref())
-                .is_some_and(|(driver, dir)| prepare_cursor_theme(driver, dir)),
+            runtime_dir,
+            #[cfg(windows)]
+            independent_pointer: _independent_pointer,
+            #[cfg(windows)]
+            ready: Default::default(),
             #[cfg(windows)]
             driver_shim,
-            shell: locate_shell(),
+            shell,
             driver,
             home,
         })
@@ -205,6 +216,19 @@ impl Host {
             "shell":self.shell.as_deref().and_then(Path::to_str).unwrap_or("bash"),
             "shell_available": self.shell.is_some(), "computer_use": self.shell.is_some() && self.driver.is_some(),
             "app_version":env!("CARGO_PKG_VERSION")})
+    }
+
+    #[cfg(windows)]
+    pub async fn prepare(self: &std::sync::Arc<Self>) -> anyhow::Result<()> {
+        let host = self.clone();
+        self.ready.get_or_try_init(|| async move {
+            tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+                crate::device_runtime::prepare(&host.runtime_dir)?;
+                Ok(host.independent_pointer && host.driver.as_deref().zip(host.driver_shim.as_deref())
+                    .is_some_and(|(driver, dir)| prepare_cursor_theme(driver, dir)))
+            }).await?
+        }).await?;
+        Ok(())
     }
 
     pub fn environment(&self, command: &mut tokio::process::Command) {
@@ -250,11 +274,14 @@ impl Host {
             .map(Path::to_owned)
             .chain(path_entries());
         #[cfg(windows)]
-        let paths = self.driver_shim.iter().cloned().chain(paths);
+        let paths = self.driver_shim.iter().cloned()
+            .chain(self.shell.as_deref().filter(|p| p.starts_with(&self.runtime_dir))
+                .and_then(Path::parent).map(Path::to_owned))
+            .chain(paths);
         #[cfg(windows)]
         if let Some(driver) = &self.driver {
             command.env("HERMES_LITE_CUA_EXECUTABLE", shell_path(driver));
-            if self.themed_cursor {
+            if self.ready.get() == Some(&true) {
                 command.env("HERMES_LITE_CURSOR_THEME", "io.hermeslite.cursor.aurora");
             }
             if let Some(dir) = &self.driver_shim {

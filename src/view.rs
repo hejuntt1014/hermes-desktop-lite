@@ -479,24 +479,43 @@ fn conversation_backdrop(window: &Window) -> Div {
 
 // Reuse transcript layout and paint during pet-only frames. Desktop changes
 // and interactions inside the list invalidate the transcript normally.
-pub(super) struct ChatTranscript(gpui::WeakEntity<Desktop>);
+pub(super) struct ChatTranscript {
+    owner: gpui::WeakEntity<Desktop>,
+    stopwatch_tick: Option<gpui::Task<()>>,
+}
 
 impl ChatTranscript {
     pub(super) fn new(owner: &gpui::Entity<Desktop>, cx: &mut Context<Self>) -> Self {
         cx.observe(owner, |_, _, cx| cx.notify()).detach();
-        Self(owner.downgrade())
+        Self { owner: owner.downgrade(), stopwatch_tick: None }
     }
 }
 
 impl Render for ChatTranscript {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = self
-            .0
+        let (content, ticking) = self
+            .owner
             .update(cx, |owner, cx| {
                 owner.trim_hidden_thumbnails(cx);
-                owner.transcript(window, cx)
+                let ticking = owner.selected.as_ref().and_then(|key| owner.sessions.get(key))
+                    .is_some_and(|session| session.running && (
+                        session.clock.has_running_tools() ||
+                        (!owner.hide_reasoning && session.clock.reasoning_start().is_some())
+                    ));
+                (Some(owner.transcript(window, cx)), ticking)
             })
-            .ok();
+            .unwrap_or_default();
+        if !ticking {
+            self.stopwatch_tick = None;
+        } else if self.stopwatch_tick.is_none() {
+            self.stopwatch_tick = Some(cx.spawn(async |view, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(33)).await;
+                let _ = view.update(cx, |this, cx| {
+                    this.stopwatch_tick = None;
+                    cx.notify();
+                });
+            }));
+        }
         div()
             .size_full()
             .min_h_0()
@@ -1676,13 +1695,13 @@ impl Desktop {
                                 app,
                             ),
                             Row::Answer(answer) => {
-                                let duration = answer.duration.or_else(|| {
+                                let duration = answer.stored_id.and_then(|id| {
                                     entity.read(app)
                                         .transcript_timings(&session)?
                                         .replies
-                                        .get(&answer.stored_id?)
+                                        .get(&id)
                                         .copied()
-                                });
+                                }).or(answer.duration);
                                 let branch = branch_target.clone().zip(answer.branch_point()).map(
                                     |(target, through)| {
                                         message_icon_button(
@@ -1728,17 +1747,31 @@ impl Desktop {
                                     app,
                                 )
                             }
-                            Row::Reasoning(text) => {
-                                let display = entity
-                                    .read(app)
+                            Row::Reasoning(block) => {
+                                let desktop = entity.read(app);
+                                let display = desktop
                                     .gateway_reasoning
                                     .get(profile.as_str())
                                     .copied()
                                     .unwrap_or_default();
+                                let started = desktop.sessions.get(&session).and_then(|chat| {
+                                    (chat.running && index == chat.rows.len() + chat.live.len())
+                                        .then(|| chat.clock.reasoning_start()).flatten()
+                                });
+                                let duration = if let Some(start) = started {
+                                    Some(crate::session_timing::format_stopwatch(
+                                        crate::session_timing::stopwatch_millis(start),
+                                    ))
+                                } else {
+                                    block.duration.or_else(|| desktop.transcript_timings(&session)?
+                                        .reasoning.get(block.timing_key.as_ref()?).copied())
+                                        .map(crate::session_timing::format_duration)
+                                };
                                 reasoning_row(
                                     index,
                                     revision,
-                                    text,
+                                    block.text,
+                                    duration,
                                     display.expanded != expanded,
                                     weak,
                                 )
@@ -2824,6 +2857,13 @@ fn message_body(
         .pr(px(4.))
         .invisible()
         .group_hover("message", |style| style.visible())
+        .children(duration.map(|milliseconds| {
+            let duration = crate::session_timing::format_duration(milliseconds);
+            div()
+                .text_size(px(11.))
+                .text_color(ink(MUTED))
+                .child(crate::i18n::format_text!("耗时 {duration}", "Took {duration}"))
+        }))
         .children(time.map(|at| {
             let full = SharedString::from(at.format(tr("%Y年%-m月%-d日 %H:%M:%S")).to_string());
             div()
@@ -2901,23 +2941,7 @@ fn message_body(
             .group("message")
             .when(has_body, |message| message.child(body))
             .children(media)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .px(px(MESSAGE_INSET))
-                            .text_size(px(11.))
-                            .text_color(ink(MUTED))
-                            .children(duration.map(|duration| {
-                                let duration = crate::session_timing::format_duration(duration);
-                                crate::i18n::format_text!("本轮用时 {duration}", "Turn took {duration}")
-                            })),
-                    )
-                    .child(footer.flex_none()),
-            )
+            .child(footer)
             .into_any_element()
     }
 }
@@ -3502,6 +3526,7 @@ fn reasoning_row(
     index: usize,
     revision: u64,
     text: SharedString,
+    duration: Option<String>,
     expanded: bool,
     desktop: gpui::WeakEntity<Desktop>,
 ) -> AnyElement {
@@ -3542,7 +3567,10 @@ fn reasoning_row(
                     },
                     12.,
                     MUTED,
-                )),
+                ))
+                .children(duration.map(|duration| {
+                    div().flex_none().min_w(px(48.)).text_size(px(10.)).child(duration)
+                })),
         )
         .when(expanded, |this| {
             this.child(

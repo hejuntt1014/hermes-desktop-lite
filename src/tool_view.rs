@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::{
     icons,
     session::{Row, Tool, compact_preview},
-    session_timing::format_duration,
+    session_timing::{format_duration, format_stopwatch, stopwatch_millis},
     style::{MESSAGE_INSET, MUTED, SCAFFOLD_INK},
 };
 
@@ -90,8 +90,18 @@ pub(super) fn tool_run(
         (Some(group), _) => group.label(tools.len(), pending, failed),
         _ => crate::i18n::format_text!("{} 项工具活动", "{} tool action(s)", tools.len()),
     };
+    let key = desktop.selected.as_deref().unwrap_or_default();
+    let (total, measured, ticking) = tools.iter().filter_map(|tool| tool_time(desktop, key, tool))
+        .fold((0_u64, false, false), |(sum, _, ticking), (ms, active)| {
+            (sum.saturating_add(ms), true, ticking || active)
+        });
+    let duration = measured.then(|| {
+        let duration = if ticking { format_stopwatch(total) } else { format_duration(total) };
+        badge(crate::i18n::format_text!("累计 {duration}", "{duration} total"), false)
+    });
     let weak = entity.downgrade();
     let header = disclosure(("tool-run", start), open, title.into(), tool_icon(group))
+        .children(duration)
         .when(failed > 0, |row| {
             row.child(badge(
                 crate::i18n::format_text!("{failed} 项失败", "{failed} failed"),
@@ -135,6 +145,19 @@ pub(super) fn tool_run(
         .into_any_element()
 }
 
+fn tool_time(desktop: &Desktop, key: &str, tool: &Tool) -> Option<(u64, bool)> {
+    if tool.done {
+        let measured = tool.duration.or_else(|| {
+            desktop.transcript_timings(key)?.tools.get(&tool.id).copied()
+        });
+        measured.map(|milliseconds| (milliseconds, false))
+    } else {
+        let session = desktop.sessions.get(key).filter(|session| session.running)?;
+        let started = session.clock.tool_start(&tool.id)?;
+        Some((stopwatch_millis(started), true))
+    }
+}
+
 pub(super) fn tool_row(
     index: usize,
     tool: Tool,
@@ -145,19 +168,10 @@ pub(super) fn tool_row(
 ) -> AnyElement {
     let desktop = entity.read(app);
     let key = desktop.selected.as_deref().unwrap_or_default();
-    let duration = tool
-        .done
-        .then(|| {
-            tool.duration.or_else(|| {
-                desktop
-                    .transcript_timings(key)?
-                    .tools
-                    .get(&tool.id)
-                    .copied()
-            })
-        })
-        .flatten()
-        .map(|duration| badge(format_duration(duration), false));
+    let duration = tool_time(desktop, key, &tool).map(|(ms, active)| {
+        let label = if active { format_stopwatch(ms) } else { format_duration(ms) };
+        badge(label, false).when(active, |badge| badge.min_w(px(48.)))
+    });
     if tool.name.as_ref() == "clarify"
         && tool.done
         && let Some(answers) = completed_questions(&tool.output)

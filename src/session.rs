@@ -141,11 +141,18 @@ impl Summary {
 pub enum Row {
     User(Message),
     Answer(Answer),
-    Reasoning(SharedString),
+    Reasoning(ReasoningBlock),
     Tool(Tool),
     Notice(SharedString),
     Background(BackgroundNotice),
     Command(crate::command_receipt::CommandReceipt),
+}
+
+#[derive(Clone)]
+pub struct ReasoningBlock {
+    pub text: SharedString,
+    pub duration: Option<u64>,
+    pub timing_key: Option<String>,
 }
 
 impl Row {
@@ -490,7 +497,7 @@ pub struct Session {
     pub clock: TurnClock,
     pub recorded_timings: TranscriptTimings,
     pub timing_lineage: String,
-    pub parked: Vec<Value>,
+    pub parked: Vec<(Value, Instant)>,
     pub submitting: bool,
     pub uncertain: bool,
     pub queued: Vec<QueuedTurn>,
@@ -498,6 +505,7 @@ pub struct Session {
     pub refresh: bool,
     stream: String,
     reasoning: String,
+    reasoning_duration: Option<u64>,
     offset: usize,
     segment: Option<u64>,
     turn: String,
@@ -559,7 +567,11 @@ impl Session {
         let index = index - self.live.len();
         if !self.reasoning.is_empty() {
             if index == 0 {
-                return Some(Row::Reasoning(self.reasoning.clone().into()));
+                return Some(Row::Reasoning(ReasoningBlock {
+                    text: self.reasoning.clone().into(),
+                    duration: self.reasoning_duration,
+                    timing_key: None,
+                }));
             }
             return (index == 1 && !self.stream.is_empty()).then(|| {
                 Row::Answer(Answer::live(Message::streaming(self.stream.clone().into())))
@@ -570,19 +582,26 @@ impl Session {
     }
 
     pub fn accept_correction(&mut self, text: &str) {
-        self.seal();
+        self.seal(Some(Instant::now()), None);
         self.live.push(Row::User(text.to_owned().into()));
     }
 
-    fn seal_reasoning(&mut self) {
+    fn seal_reasoning(&mut self, received: Option<Instant>, timing_key: Option<String>) {
+        let duration = self.reasoning_duration.take().or(self.clock.finish_reasoning(received));
         if !self.reasoning.is_empty() {
-            self.live
-                .push(Row::Reasoning(std::mem::take(&mut self.reasoning).into()));
+            if let (Some(key), Some(duration)) = (&timing_key, duration) {
+                self.recorded_timings.reasoning.insert(key.clone(), duration);
+            }
+            self.live.push(Row::Reasoning(ReasoningBlock {
+                text: std::mem::take(&mut self.reasoning).into(),
+                duration,
+                timing_key,
+            }));
         }
     }
 
-    fn seal(&mut self) {
-        self.seal_reasoning();
+    fn seal(&mut self, received: Option<Instant>, reasoning_key: Option<String>) {
+        self.seal_reasoning(received, reasoning_key);
         if !self.stream.is_empty() {
             self.live.push(Row::Answer(Answer::live(Message::new(
                 std::mem::take(&mut self.stream).into(),
@@ -624,6 +643,7 @@ impl Session {
             self.live.clear();
             self.stream.clear();
             self.reasoning.clear();
+            self.reasoning_duration = None;
             self.turn.clear();
             self.missing_prompt = None;
             self.segment = None;
@@ -665,7 +685,7 @@ impl Session {
             }
             let error = string(inflight, "error");
             if !error.is_empty() {
-                self.seal();
+                self.seal(None, None);
                 self.live.push(Row::Notice(error.to_owned().into()));
             }
             let approval = &response["pending_approval"];
@@ -800,11 +820,28 @@ impl Session {
         observed_tools: &HashMap<String, SharedString>,
     ) {
         let mut tool_indices = HashMap::new();
+        let mut turn_start = None;
         for row in messages.into_iter().flatten() {
+            let role = string(row, "role");
+            let timestamp = row["timestamp"].as_f64().filter(|at| at.is_finite() && *at > 0.);
+            if role == "user" {
+                turn_start = timestamp.map(|at| (row["session_id"].as_str(), at));
+            }
+            let duration = if role == "assistant"
+                && matches!(row["finish_reason"].as_str(), Some("stop" | "end_turn" | "length"))
+                && !row["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty())
+            {
+                turn_start.take().and_then(|(session_id, start)| {
+                    if session_id != row["session_id"].as_str() { return None; }
+                    let seconds = timestamp? - start;
+                    (seconds > 0.).then(|| (seconds * 1000.).round() as u64)
+                })
+            } else {
+                None
+            };
             if row["display_kind"] == "hidden" {
                 continue;
             }
-            let role = string(row, "role");
             let value = row
                 .get("display_content")
                 .or_else(|| row.get("text"))
@@ -856,12 +893,17 @@ impl Session {
                 "assistant" => {
                     let reasoning = crate::reasoning::message_reasoning(row);
                     if !reasoning.is_empty() {
-                        self.rows.push(Row::Reasoning(reasoning.into()));
+                        let timing_key = row["tool_calls"].get(0)
+                            .and_then(|call| call["id"].as_str())
+                            .filter(|id| !id.is_empty())
+                            .map(|id| format!("tool:{id}"))
+                            .or_else(|| row["row_id"].as_u64().or_else(|| row["id"].as_u64())
+                                .filter(|id| *id > 0).map(|id| format!("reply:{id}")));
+                        self.rows.push(Row::Reasoning(ReasoningBlock {
+                            text: reasoning.into(), duration: None, timing_key,
+                        }));
                     }
                     if !body.is_empty() {
-                        let timestamp = row["timestamp"]
-                            .as_f64()
-                            .filter(|at| at.is_finite() && *at > 0.);
                         let stored_id = row["row_id"]
                             .as_u64()
                             .or_else(|| row["id"].as_u64())
@@ -870,7 +912,7 @@ impl Session {
                             body: Message::new(body.into(), false),
                             timestamp,
                             stored_id,
-                            duration: None,
+                            duration,
                         }));
                     }
                     for call in row["tool_calls"].as_array().into_iter().flatten() {
@@ -1084,8 +1126,8 @@ impl Session {
                 if !turn.is_empty() && self.turn == turn {
                     return;
                 }
+                self.seal(received, None);
                 self.clock.start_turn(received);
-                self.seal();
                 self.turn = turn.to_owned();
                 self.segment = None;
                 self.offset = 0;
@@ -1130,7 +1172,7 @@ impl Session {
                         return;
                     }
                     if next > last {
-                        self.seal();
+                        self.seal(received, None);
                         self.offset = 0;
                     }
                 }
@@ -1157,6 +1199,9 @@ impl Session {
                         remaining = remaining.saturating_sub(ch.len_utf16());
                         start += ch.len_utf8();
                     }
+                    if start < chunk.len() && self.reasoning_duration.is_none() {
+                        self.reasoning_duration = self.clock.finish_reasoning(received);
+                    }
                     self.stream.push_str(&chunk[start..]);
                     self.offset = self.offset.max(offset + chunk.encode_utf16().count());
                 }
@@ -1170,22 +1215,32 @@ impl Session {
                 if !value.is_empty() {
                     self.stream = value.to_owned();
                 }
-                self.seal();
+                self.seal(received, None);
                 self.offset = 0;
                 self.segment = segment.map(|n| n + 1);
             }
             "reasoning.delta" | "thinking.delta" => {
-                self.reasoning.push_str(string(payload, "text"))
+                let chunk = string(payload, "text");
+                if !chunk.is_empty() {
+                    if self.reasoning.is_empty() {
+                        self.clock.start_reasoning(received);
+                    }
+                    self.reasoning.push_str(chunk);
+                }
             }
             "reasoning.available" => {
                 let value = string(payload, "text");
                 if !value.trim().is_empty() {
+                    if self.reasoning_duration.is_none() {
+                        self.reasoning_duration = self.clock.finish_reasoning(received);
+                    }
                     self.reasoning = value.to_owned();
                 }
             }
             "tool.start" => {
-                self.seal_reasoning();
                 let tool = Tool::from_payload(payload, false);
+                let key = (!tool.id.is_empty()).then(|| format!("tool:{}", tool.id));
+                self.seal_reasoning(received, key);
                 self.clock.start_tool(&tool.id, received);
                 self.live.push(Row::Tool(tool));
             }
@@ -1228,7 +1283,9 @@ impl Session {
                     self.stream = final_text;
                 }
                 let answer_index = self.live.len() + usize::from(!self.reasoning.is_empty());
-                self.seal();
+                let reasoning_key = payload["persisted_turn"]["final_assistant_row_id"]
+                    .as_u64().filter(|id| *id > 0).map(|id| format!("reply:{id}"));
+                self.seal(received, reasoning_key);
                 if let Some(duration) = self.clock.finish_turn(received)
                     && matches!(payload["status"].as_str(), None | Some("complete"))
                 {

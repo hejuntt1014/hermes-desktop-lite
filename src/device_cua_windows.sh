@@ -3,9 +3,13 @@
 # needs the Win32 pipe namespace; every command for the session shares it.
 args=("$@")
 # @pointer-mode@
-pipe_prefix='\\.\pipe\hermes-lite-hcua-'
-if [[ $shared_pointer == 1 ]]; then
-    pipe_prefix='\\.\pipe\hermes-lite-shared-hcua-'
+pipe_prefix='\\.\pipe\hermes-lite-@bundle-id@-hcua-'
+if [[ $shared_pointer != 0 ]]; then
+    pipe_prefix='\\.\pipe\hermes-lite-@bundle-id@-shared-hcua-'
+    if [[ $shared_pointer == 2 ]]; then
+        # A daemon keeps its input policy for its lifetime, including across reconnects.
+        export HERMES_LITE_SHARED_POINTER=1
+    fi
     [[ $1 == serve ]] && args+=(--no-overlay)
 elif [[ $1 == serve && $HERMES_LITE_CURSOR_THEME == io.hermeslite.cursor.aurora ]]; then
     args+=(--cursor-theme "$HERMES_LITE_CURSOR_THEME")
@@ -16,6 +20,11 @@ for ((i=0; i+1<$#; i++)); do
         break
     fi
 done
+if [[ $1 == call && $2 == double_click && $3 == *'"button"'* ]]; then
+    # Hermes also supplies click's default button to double_click, whose
+    # Windows schema already implies left. Preserve the target and other args.
+    args[2]=$(printf '%s' "$3" | "$HERMES_LITE_CUA_HELPER" --device-double-click-args) || exit $?
+fi
 if [[ $1 == call && ( $2 == get_window_state || $2 == get_desktop_state ) ]]; then
     # The driver canonicalizes the PNG name to \\?\C:\...; Hermes subsequently
     # reads that file with Bash utilities. Convert only that JSON string.

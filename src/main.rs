@@ -10,6 +10,8 @@ mod gateway;
 mod device_exec;
 mod device_host;
 #[cfg(windows)]
+mod device_runtime;
+#[cfg(windows)]
 mod device_indicator;
 #[cfg(windows)]
 mod device_panel;
@@ -108,8 +110,20 @@ gpui::actions!(
 
 fn main() -> Result<()> {
     #[cfg(windows)]
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--device-screenshot-result")) {
-        return device_screenshot::forward(&std::env::args().nth(2).unwrap_or_default());
+    match std::env::args_os().nth(1).as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--device-screenshot-result") => {
+            return device_screenshot::forward(&std::env::args().nth(2).unwrap_or_default());
+        }
+        Some("--device-double-click-args") => {
+            let mut args: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_reader(std::io::stdin().lock())?;
+            if args.get("button").and_then(|b| b.as_str()) == Some("left") {
+                args.remove("button");
+            }
+            serde_json::to_writer(std::io::stdout().lock(), &args)?;
+            return Ok(());
+        }
+        _ => {}
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

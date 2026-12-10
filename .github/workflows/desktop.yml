@@ -58,7 +58,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path dist | Out-Null
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
           $name = 'hermes-desktop-lite.exe'
           Copy-Item -LiteralPath "target/${{ matrix.target }}/release/$name" -Destination dist
           $digest = (Get-FileHash -LiteralPath "dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()

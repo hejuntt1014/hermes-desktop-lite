@@ -89,7 +89,7 @@ Both clients used the same profile and restored the same conversation containing
 - **Chat**: streamed replies, reasoning, tool-call summaries, task lists, clarification and approval cards, plus edit, retry, branch and export
 - **Workspace**: browse remote files, reference files and folders, review Git changes, and drag, drop or paste to attach files
 - **Voice**: dictation, voice conversation (GPT-Live or speech-to-text) and wake word
-- **Computer control**: let Hermes operate your Windows computer remotely. Copy the [lite-desktop-control skill directory](skills/lite-desktop-control) into the target gateway profile's `skills/` directory and use it from the next chat. It uses the official Hermes 1.0 computer-use interface for window targeting, canvas input and verification. While Hermes works, Lite docks on the right, vertically centered at about 58% of the available screen height; in Settings → Gateway connection → Computer use you can turn off docking or set the compact window's transparency from 0% to 80% (20% by default)
+- **Computer control**: let Hermes operate your Windows computer remotely. Copy the [lite-desktop-control skill directory](skills/lite-desktop-control) into the target gateway profile's `skills/` directory and use it from the next chat. It uses the official Hermes 1.0 computer-use interface for window targeting, canvas input and verification. While Hermes works, Lite docks on the right, vertically centered at about 58% of the available screen height; in Settings → Gateway connection → Computer use you can turn off docking or set the compact window's transparency from 0% to 80% (20% by default). The Windows executable includes the device driver and a Bash runtime. Lite extracts them to its per-user cache on the first local action. With the shared system pointer, foreground clicks leave the pointer at the click and drags leave it at the release point.
 - **Scheduled tasks**: see and manage the gateway's scheduled tasks in the sidebar, with results collected in an inbox
 - **Connection**: a local gateway or a remote one, with an access token or browser sign-in
 
@@ -149,6 +149,8 @@ Lite ships with a desktop pet, Xiaoke (小可酱). She is more than an animated 
 ### Desktop
 
 Requires Rust 1.100, pinned by `rust-toolchain.toml`.
+
+Windows builds embed `assets/device/windows-x64.zip`. To refresh it, use `scripts/build-shared-pointer.ps1` with a checkout of the Cua revision pinned in that script, then run `python scripts/pack-device-runtime.py --driver-dir <driver-output> --git-root <git-for-windows-installation>`.
 
 To try UI changes on Windows, run `cargo build-ui-windows` from this directory. It uses the incremental cache and Rust’s bundled linker to build `target/debug/hermes-desktop-lite.exe`. Use `cargo build --locked` for variable inspection in a debugger.
 

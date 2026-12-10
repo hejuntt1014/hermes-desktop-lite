@@ -13,11 +13,13 @@ pub(crate) struct TranscriptTimings {
     pub replies: BTreeMap<u64, u64>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub tools: BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub reasoning: BTreeMap<String, u64>,
 }
 
 impl TranscriptTimings {
     pub fn is_empty(&self) -> bool {
-        self.replies.is_empty() && self.tools.is_empty()
+        self.replies.is_empty() && self.tools.is_empty() && self.reasoning.is_empty()
     }
 }
 
@@ -25,11 +27,13 @@ impl TranscriptTimings {
 pub(crate) struct TurnClock {
     turn: Option<Instant>,
     tools: HashMap<String, Instant>,
+    reasoning: Option<Instant>,
 }
 
 impl TurnClock {
     pub fn start_turn(&mut self, received: Option<Instant>) {
         self.turn = received;
+        self.reasoning = None;
         self.tools.clear();
     }
 
@@ -48,6 +52,26 @@ impl TurnClock {
 
     pub fn finish_tool(&mut self, id: &str, received: Option<Instant>) -> Option<u64> {
         elapsed(self.tools.remove(id), received)
+    }
+
+    pub fn tool_start(&self, id: &str) -> Option<Instant> {
+        self.tools.get(id).copied()
+    }
+
+    pub fn has_running_tools(&self) -> bool {
+        !self.tools.is_empty()
+    }
+
+    pub fn start_reasoning(&mut self, received: Option<Instant>) {
+        self.reasoning = self.reasoning.or(received);
+    }
+
+    pub fn reasoning_start(&self) -> Option<Instant> {
+        self.reasoning
+    }
+
+    pub fn finish_reasoning(&mut self, received: Option<Instant>) -> Option<u64> {
+        elapsed(self.reasoning.take(), received)
     }
 }
 
@@ -69,6 +93,16 @@ pub(crate) fn format_duration(milliseconds: u64) -> String {
     }
     let seconds = milliseconds as f64 / 1_000.0;
     crate::i18n::format_text!("{seconds:.1} 秒", "{seconds:.1} s")
+}
+
+pub(crate) fn format_stopwatch(milliseconds: u64) -> String {
+    let seconds = milliseconds / 1_000;
+    let hundredths = milliseconds % 1_000 / 10;
+    crate::i18n::format_text!("{seconds}.{hundredths:02} 秒", "{seconds}.{hundredths:02} s")
+}
+
+pub(crate) fn stopwatch_millis(started: Instant) -> u64 {
+    millis(started.elapsed()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -157,6 +191,25 @@ mod transcript_timing {
         assert_eq!(timings.replies.get(&old.stored_id.unwrap()), None);
         assert_eq!(timings.replies.get(&new.stored_id.unwrap()), Some(&1_300));
         assert_eq!(timings.tools.get(&tool.id), Some(&800));
+    }
+
+    #[test]
+    fn history_recovers_only_the_completed_reply_with_its_prompt() {
+        let mut session = Session::default();
+        let rows = json!([
+            {"role":"assistant","content":"Previous page","timestamp":1.0,"finish_reason":"stop"},
+            {"role":"user","content":"Check","timestamp":10.5,"session_id":"a"},
+            {"role":"assistant","content":"Checking","timestamp":12.0,"finish_reason":"tool_calls"},
+            {"role":"assistant","content":"Done","timestamp":16.75,"session_id":"a","finish_reason":"stop"},
+            {"role":"user","content":"Next","timestamp":18.0,"session_id":"a"},
+            {"role":"assistant","content":"Another session","timestamp":25.0,"session_id":"b","finish_reason":"stop"}
+        ]);
+        session.replace_history(rows.as_array(), None);
+        let durations: Vec<_> = session.rows.iter().filter_map(|row| match row {
+            Row::Answer(answer) => Some(answer.duration),
+            _ => None,
+        }).collect();
+        assert_eq!(durations, [None, None, Some(6250), None]);
     }
 
     #[test]

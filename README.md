@@ -89,7 +89,7 @@ Windows 启动时若提示缺少 `VCRUNTIME140.dll`，请安装 [Microsoft Visua
 - **对话**：流式回复、思考过程、工具调用摘要、任务清单、澄清与审批卡片，支持编辑、重试、分叉和导出
 - **工作区**：浏览远程文件、引用文件和文件夹、审查 Git 变更，拖放或粘贴即可添加附件
 - **语音**：听写、语音对话（GPT-Live 或语音转文字）、语音唤醒
-- **电脑控制**：让 Hermes 远程操作你的 Windows 电脑。把 [lite-desktop-control 技能目录](skills/lite-desktop-control) 复制到网关目标 Profile 的 `skills/` 下，在下一个会话中使用。它使用官方 Hermes 1.0 的电脑控制接口，支持窗口定位、画布操作和操作后验图。操作期间 Lite 默认停靠在屏幕右侧居中，高度约为可用区域的 58%；可在「设置 → 网关连接 → 电脑使用」关闭自动停靠，或调节精简窗口透明度（默认 20%，范围 0–80%）
+- **电脑控制**：让 Hermes 远程操作你的 Windows 电脑。把 [lite-desktop-control 技能目录](skills/lite-desktop-control) 复制到网关目标 Profile 的 `skills/` 下，在下一个会话中使用。它使用官方 Hermes 1.0 的电脑控制接口，支持窗口定位、画布操作和操作后验图。操作期间 Lite 默认停靠在屏幕右侧居中，高度约为可用区域的 58%；可在「设置 → 网关连接 → 电脑使用」关闭自动停靠，或调节精简窗口透明度（默认 20%，范围 0–80%）。Windows 只需分发 Lite.exe。首次执行本机操作时，Lite 会将内置驱动和 Bash 工具释放到当前用户的本地缓存。共享系统鼠标的前台点击停在点击处，拖动停在松手处。
 - **定时任务**：在侧栏查看和管理网关上的定时任务，任务结果进收件箱
 - **连接**：本地网关或远程网关，支持访问令牌与浏览器登录
 
@@ -149,6 +149,8 @@ Lite 自带一只桌面宠物「小可酱」。她不只是会动的贴图：每
 ### 桌面端
 
 需要 Rust 1.100（由 `rust-toolchain.toml` 固定）。
+
+Windows 构建会嵌入 `assets/device/windows-x64.zip`。更新运行包时，用 `scripts/build-shared-pointer.ps1` 和脚本指定版本的 Cua 源码构建驱动，然后运行 `python scripts/pack-device-runtime.py --driver-dir <驱动输出目录> --git-root <Git for Windows 安装目录>`。
 
 在 Windows 上试界面时，在本目录运行 `cargo build-ui-windows`。它使用增量缓存和 Rust 自带的链接器，生成 `target/debug/hermes-desktop-lite.exe`。需要用调试器查看变量时，使用 `cargo build --locked`。
 

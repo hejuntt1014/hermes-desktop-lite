@@ -40,7 +40,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
-zip = { version = "9", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 # Pet games run in the system's own web view (WebView2 on Windows, WKWebView
 # on macOS); Linux opens them in the default browser instead.

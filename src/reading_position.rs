@@ -172,7 +172,7 @@ fn signature(row: &Row) -> [u8; 12] {
     let (kind, primary, extra) = match row {
         Row::User(message) => (0, message.raw().as_ref(), ""),
         Row::Answer(answer) => (1, answer.body.raw().as_ref(), ""),
-        Row::Reasoning(body) => (2, body.as_ref(), ""),
+        Row::Reasoning(block) => (2, block.text.as_ref(), ""),
         Row::Tool(tool) if !tool.id.is_empty() => (3, tool.id.as_str(), ""),
         Row::Tool(tool) => (3, tool.name.as_ref(), tool.args.as_ref()),
         Row::Notice(body) => (4, body.as_ref(), ""),

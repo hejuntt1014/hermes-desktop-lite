@@ -7,6 +7,12 @@ fn main() {
             .manifest_required()
             .expect("embed Hermes taskbar and executable icon");
         onnxruntime::embed();
+        use sha2::{Digest, Sha256};
+        let runtime = "assets/device/windows-x64.zip";
+        println!("cargo:rerun-if-changed={runtime}");
+        let bytes = std::fs::read(runtime).expect("read bundled Windows device runtime");
+        let id: String = Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+        println!("cargo:rustc-env=LITE_DEVICE_RUNTIME_ID={id}");
     }
 }
 

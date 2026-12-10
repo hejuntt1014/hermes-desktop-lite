@@ -157,6 +157,8 @@ pub(crate) async fn run(
     if !seconds.is_finite() || script.command.is_empty() {
         bail!("Invalid device command");
     }
+    #[cfg(windows)]
+    host.prepare().await?;
     let mut cmd = Command::new(shell);
     host.environment(&mut cmd);
     // Stage the shell before attaching its process tree. No requested code runs before the gate opens.

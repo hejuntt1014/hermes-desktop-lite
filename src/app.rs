@@ -268,7 +268,7 @@ pub struct Desktop {
     branch_requests: HashMap<(String, Option<BranchPoint>), BranchPlan>,
     sessions: HashMap<String, Session>,
     aliases: HashMap<String, String>,
-    unbound: HashMap<String, Vec<Value>>,
+    unbound: HashMap<String, Vec<(Value, Instant)>>,
     selected: Option<String>,
     rows: Vec<Summary>,
     unread_sessions: UnreadSessions,
@@ -733,6 +733,7 @@ impl Desktop {
             .or_default();
         stored.replies.extend(recorded.replies);
         stored.tools.extend(recorded.tools);
+        stored.reasoning.extend(recorded.reasoning);
         self.schedule_save(cx);
     }
 
@@ -1776,7 +1777,7 @@ impl Desktop {
                     self.unbound
                         .entry(sid.to_owned())
                         .or_default()
-                        .push(event.clone());
+                        .push((event.clone(), received));
                 }
                 return;
             };
@@ -1792,12 +1793,12 @@ impl Desktop {
                 return;
             }
             if session.loading {
-                session.parked.push(event.clone());
+                session.parked.push((event.clone(), received));
                 return;
             }
             let epoch = string(event, "replay_epoch");
             if !epoch.is_empty() && !session.epoch.is_empty() && session.epoch != epoch {
-                session.parked.push(event.clone());
+                session.parked.push((event.clone(), received));
                 session.seq = 0;
                 self.attach(&key, true);
                 return;
@@ -1910,7 +1911,7 @@ impl Desktop {
             if matches!(string(&frame, "method"), "approval" | "clarify") {
                 if let Some(session) = self.sessions.get_mut(key) {
                     if session.loading {
-                        session.parked.push(frame);
+                        session.parked.push((frame, received));
                     } else {
                         session.server_request(&frame);
                     }
@@ -1920,7 +1921,7 @@ impl Desktop {
                         Call::Resume { .. } | Call::Branch { .. } | Call::Create { .. }
                     )
                 }) {
-                    self.unbound.entry(sid.to_owned()).or_default().push(frame);
+                    self.unbound.entry(sid.to_owned()).or_default().push((frame, received));
                 }
             } else if let Some(out) = &self.out {
                 let _ = out.send(json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32601,"message":"Unsupported client request"}}).into());
@@ -2289,13 +2290,13 @@ impl Desktop {
     fn end_attach(&mut self, key: &str, cx: &mut Context<Self>) {
         let session = self.sessions.get_mut(key).unwrap();
         session.loading = false;
-        for frame in std::mem::take(&mut session.parked) {
+        for (frame, received) in std::mem::take(&mut session.parked) {
             if frame["method"].is_string() {
                 session.server_request(&frame);
             } else if string(&frame, "replay_epoch").is_empty()
                 || frame["replay_epoch"] == session.epoch
             {
-                session.apply(&frame);
+                session.apply_received(&frame, Some(received));
             }
         }
         #[cfg(windows)]
