@@ -4,7 +4,7 @@
 
 # Hermes Lite
 
-**[Hermes Agent](https://github.com/NousResearch/hermes-agent) 第三方客户端：Rust + GPUI 原生桌面端与 Flutter 移动端**
+**原生 Rust 打造的轻量 [Hermes Agent](https://github.com/NousResearch/hermes-agent) 桌面客户端，启动快、占用低、界面可深度定制**
 
 简体中文 · [English](README.en.md)
 
@@ -22,12 +22,26 @@
 
 Hermes Lite 是 Hermes Agent 的第三方客户端，包含桌面端（Rust + GPUI）和移动端（Flutter）。连接自建的 Hermes 网关后，可浏览会话、收发消息、上传附件、进行语音对话，并支持由 Hermes 远程操作电脑。
 
+> Hermes Lite 是社区项目，并非 Nous Research 官方出品。
+
 - **性能**：冷启动 0.85 秒显示主窗口，内存占用约为官方桌面端的七分之一，详见[性能](#性能)
 - **主题**：内置 12 套主题，其中 8 套带实时动画；支持由 AI 设计新主题，详见[动态主题](#动态主题)
 - **桌面宠物**：内置桌面宠物「小可酱」，由独立的 Hermes 会话驱动，详见[桌面宠物养成](#桌面宠物养成)
 - **跨平台**：桌面端支持 Windows、macOS、Linux，移动端支持 Android、iOS
 
 问题反馈与功能建议请提交 [Issue](https://github.com/hejuntt1014/hermes-desktop-lite/issues)。
+
+## 开始使用
+
+1. 安装 [Hermes Agent](https://github.com/NousResearch/hermes-agent)，或准备好一个可访问的远程网关
+2. 从[最新版本](https://github.com/hejuntt1014/hermes-desktop-lite/releases/latest)下载对应系统的安装包（见下方[下载](#下载)）
+3. 打开 Lite，点「连接网关」，选择本地网关或远程网关
+
+**首次打开被系统拦截**：安装包目前没有经过代码签名和公证，第一次打开时系统可能会提示风险。
+
+- **macOS**：先双击打开一次，再到「系统设置 → 隐私与安全性」底部点「仍要打开」。若提示“已损坏，无法打开”，在终端运行 `xattr -dr com.apple.quarantine "/Applications/Hermes Desktop Lite.app"`（按实际存放位置修改路径）
+- **Windows**：SmartScreen 提示“Windows 已保护你的电脑”时，点「更多信息」，再点「仍要运行」
+- 桌面端安装包都附有 `.sha256` 校验文件，可用来确认下载完整
 
 ## 下载
 

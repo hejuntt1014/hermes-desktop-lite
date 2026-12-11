@@ -4,7 +4,7 @@
 
 # Hermes Lite
 
-**A third-party client for [Hermes Agent](https://github.com/NousResearch/hermes-agent): a native Rust + GPUI desktop app and a Flutter mobile app**
+**A lightweight, native [Hermes Agent](https://github.com/NousResearch/hermes-agent) client: fast startup, low memory, fully themeable**
 
 [简体中文](README.md) · English
 
@@ -22,12 +22,26 @@
 
 Hermes Lite is a third-party client for Hermes Agent, with a desktop app (Rust + GPUI) and a mobile app (Flutter). Connect it to your own Hermes gateway to browse conversations, send messages, share attachments and talk by voice, and to let Hermes operate your computer remotely.
 
+> Hermes Lite is a community project and is not made by Nous Research.
+
 - **Performance**: the main window appears 0.85 s after a cold start, with about a seventh of the official desktop client's memory use. See [Performance](#performance)
 - **Themes**: 12 built-in themes, 8 of them animated, plus AI-assisted theme design. See [Live themes](#live-themes)
 - **Desktop pet**: a built-in pet, Xiaoke, driven by her own Hermes conversation. See [Desktop pet](#desktop-pet)
 - **Cross-platform**: desktop apps for Windows, macOS and Linux; mobile apps for Android and iOS
 
 Bug reports and feature requests go to [Issues](https://github.com/hejuntt1014/hermes-desktop-lite/issues).
+
+## Getting started
+
+1. Install [Hermes Agent](https://github.com/NousResearch/hermes-agent), or have a remote gateway you can reach
+2. Download the package for your system from the [latest release](https://github.com/hejuntt1014/hermes-desktop-lite/releases/latest) (see [Download](#download) below)
+3. Open Lite, click "Connect to gateway", and choose a local or remote gateway
+
+**If the system blocks the first launch**: the packages are not code-signed or notarized yet, so your system may warn you the first time you open Lite.
+
+- **macOS**: open the app once, then go to System Settings → Privacy & Security and click "Open Anyway" near the bottom. If macOS says the app "is damaged and can't be opened", run `xattr -dr com.apple.quarantine "/Applications/Hermes Desktop Lite.app"` in Terminal (adjust the path to where you put it)
+- **Windows**: when SmartScreen says "Windows protected your PC", click "More info", then "Run anyway"
+- Every desktop package comes with a `.sha256` file so you can check the download
 
 ## Download
 
