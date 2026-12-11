@@ -20,19 +20,13 @@ jobs:
       matrix:
         include:
           - platform: macos-arm64
-            variant: full
+            variant: fat
             runner: macos-15
             target: aarch64-apple-darwin
             xcode: /Applications/Xcode_26.3.app/Contents/Developer
           - platform: macos-arm64
-            variant: nostrip
-            strip: none
-            runner: macos-15
-            target: aarch64-apple-darwin
-            xcode: /Applications/Xcode_26.3.app/Contents/Developer
-          - platform: macos-arm64
-            variant: nolto
-            lto: "false"
+            variant: thin
+            lto: thin
             runner: macos-15
             target: aarch64-apple-darwin
             xcode: /Applications/Xcode_26.3.app/Contents/Developer
@@ -69,9 +63,9 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          msg=$(grep -nE 'error|FAILED|panicked|failures|SIGSEGV|signal|Undefined|ld:|test result' test.log | tail -60 | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
-          echo "::error title=testlog::$msg"
-          tail -40 test.log | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}' | sed 's/^/::error title=tail::/'
+          msg=$(grep -vE 'was built for newer|^\s*$' test.log | grep -nE '^error|error:|error\[|Undefined symbols|not found for architecture|clang: |SIGKILL|signal: |Killed|out of memory|LLVM ERROR|failed to run|FAILED|panicked' | head -40 | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
+          echo "::error title=errors::$msg"
+          grep -vE 'was built for newer' test.log | tail -30 | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}' | sed 's/^/::error title=tail::/'
           echo
       - name: Build
         run: cargo build --locked --release --target "${{ matrix.target }}"
