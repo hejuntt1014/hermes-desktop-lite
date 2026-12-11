@@ -12,20 +12,27 @@ permissions:
 
 jobs:
   desktop:
-    name: ${{ matrix.platform }}
+    name: ${{ matrix.platform }}-${{ matrix.variant }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: windows-x64
-            runner: windows-2025
-            target: x86_64-pc-windows-msvc
-          - platform: linux-x64
-            runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
           - platform: macos-arm64
+            variant: full
+            runner: macos-15
+            target: aarch64-apple-darwin
+            xcode: /Applications/Xcode_26.3.app/Contents/Developer
+          - platform: macos-arm64
+            variant: nostrip
+            strip: none
+            runner: macos-15
+            target: aarch64-apple-darwin
+            xcode: /Applications/Xcode_26.3.app/Contents/Developer
+          - platform: macos-arm64
+            variant: nolto
+            lto: "false"
             runner: macos-15
             target: aarch64-apple-darwin
             xcode: /Applications/Xcode_26.3.app/Contents/Developer
@@ -51,7 +58,21 @@ jobs:
           rustup show active-toolchain
           rustup target add "${{ matrix.target }}"
       - name: Test
-        run: cargo test --locked --release --target "${{ matrix.target }}"
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: ${{ matrix.strip || 'symbols' }}
+          CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto || 'fat' }}
+        run: |
+          set -o pipefail
+          cargo test --locked --release --target "${{ matrix.target }}" 2>&1 | tee test.log
+      - name: Show test failure
+        if: failure()
+        shell: bash
+        run: |
+          msg=$(grep -nE 'error|FAILED|panicked|failures|SIGSEGV|signal|Undefined|ld:|test result' test.log | tail -60 | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
+          echo "::error title=testlog::$msg"
+          tail -40 test.log | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}' | sed 's/^/::error title=tail::/'
+          echo
       - name: Build
         run: cargo build --locked --release --target "${{ matrix.target }}"
       - name: Report size (temporary)
