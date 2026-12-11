@@ -168,6 +168,25 @@ pub struct Gateway {
     session_edits: Arc<Mutex<HashMap<(String, String), SessionEdits>>>,
 }
 
+const NATIVE_HTTP: &str = "native-http";
+
+/// The local ticket purpose a request needs: `POST api/profiles` creates a
+/// profile and `PATCH`/`DELETE api/profiles/<name>` renames or removes one,
+/// which the gateway only accepts with their own grants.
+fn local_ticket_purpose(method: &reqwest::Method, path: &str) -> &'static str {
+    let path = path.trim_matches('/');
+    if *method == reqwest::Method::POST && path == "api/profiles" {
+        return "native-profile-create";
+    }
+    let named = path
+        .strip_prefix("api/profiles/")
+        .is_some_and(|name| !name.is_empty() && !name.contains('/'));
+    if named && matches!(*method, reqwest::Method::PATCH | reqwest::Method::DELETE) {
+        return "native-profile-registry";
+    }
+    NATIVE_HTTP
+}
+
 impl Gateway {
     pub fn normalize_address(address: &str) -> Result<Url> {
         let address = address.trim();
@@ -281,12 +300,13 @@ impl Gateway {
         params: &[(&str, String)],
         body: Option<Value>,
     ) -> Result<reqwest::RequestBuilder> {
+        let purpose = local_ticket_purpose(&method, path);
         let request = self.http.request(method, self.endpoint(path)).query(params);
         let profile = params
             .iter()
             .find(|(name, _)| *name == "profile")
             .map(|(_, value)| value.as_str());
-        let mut request = self.authorize(request, profile).await?;
+        let mut request = self.authorize_as(request, profile, purpose).await?;
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -298,11 +318,24 @@ impl Gateway {
         request: reqwest::RequestBuilder,
         profile: Option<&str>,
     ) -> Result<reqwest::RequestBuilder> {
+        self.authorize_as(request, profile, NATIVE_HTTP).await
+    }
+
+    /// Like `authorize`, with the local ticket minted for `purpose`. Creating,
+    /// renaming or deleting a profile needs its own grant on a local gateway;
+    /// a gateway that doesn't issue that purpose gets the plain one instead.
+    async fn authorize_as(
+        &self,
+        request: reqwest::RequestBuilder,
+        profile: Option<&str>,
+        purpose: &str,
+    ) -> Result<reqwest::RequestBuilder> {
         if let Some(local) = &self.local {
-            Ok(request.header(
-                "X-Hermes-Gateway-Ticket",
-                local.mint("native-http", profile).await?,
-            ))
+            let ticket = match local.mint(purpose, profile).await {
+                Err(_) if purpose != NATIVE_HTTP => local.mint(NATIVE_HTTP, profile).await?,
+                minted => minted?,
+            };
+            Ok(request.header("X-Hermes-Gateway-Ticket", ticket))
         } else if self.auth == RemoteAuth::Password {
             Ok(request.bearer_auth(self.bearer().await?.context(tr("请重新登录网关"))?))
         } else if !self.token.is_empty() {
