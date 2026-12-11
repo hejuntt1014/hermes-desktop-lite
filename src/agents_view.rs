@@ -22,28 +22,46 @@ use super::{
     svg_symbol,
 };
 
-const SIDEBAR_AGENTS: usize = 6;
-const SIDEBAR_ROOMS: usize = 3;
+/// An agent's picture or initial, kept apart from `Desktop` for menus.
+#[derive(Clone)]
+pub(super) struct Face {
+    image: Option<std::sync::Arc<gpui::RenderImage>>,
+    swatch: u32,
+    initial: String,
+}
+
+pub(super) fn avatar(face: &Face, size: f32) -> Div {
+    let base = div()
+        .size(px(size))
+        .flex_none()
+        .rounded_full()
+        .overflow_hidden();
+    match &face.image {
+        Some(image) => base.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover)),
+        None => base
+            .bg(gpui::rgb(face.swatch))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px((size * 0.46).round()))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(gpui::rgb(0xffffff))
+            .child(face.initial.clone()),
+    }
+}
 
 impl Desktop {
     /// A round picture of the agent, or its initial on its colour.
     fn agent_avatar(&self, agent: &Agent, size: f32) -> Div {
-        let base = div()
-            .size(px(size))
-            .flex_none()
-            .rounded_full()
-            .overflow_hidden();
-        match self.agents.avatars.get(&agent.name) {
-            Some(image) => base.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover)),
-            None => base
-                .bg(gpui::rgb(agent.swatch()))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px((size * 0.46).round()))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(gpui::rgb(0xffffff))
-                .child(agent.initial()),
+        avatar(&self.agent_face(agent), size)
+    }
+
+    /// What an agent's avatar is drawn from, owned so a menu can draw it later.
+    pub(super) fn agent_face(&self, agent: &Agent) -> Face {
+        Face {
+            image: self.agents.avatars.get(&agent.name).cloned(),
+            swatch: agent.swatch(),
+            initial: agent.initial(),
         }
     }
 
@@ -58,163 +76,163 @@ impl Desktop {
         }
     }
 
-    pub(super) fn agents_sidebar(&self, cx: &mut Context<Self>) -> Div {
-        if self.out.is_none() && self.agents.roster.is_empty() {
-            return div();
-        }
-        let expanded = self.agents_expanded();
-        let mut section = div().flex_none().px_2().pt_1().child(
-            div()
-                .id("agents-disclosure")
-                .flex()
-                .h(px(29.))
-                .px_2()
-                .items_center()
-                .gap_2()
-                .rounded(px(4.))
-                .text_size(px(11.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(ink(ACCENT))
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(super::sidebar_view::SIDEBAR_HOVER)))
-                .child(svg_symbol(icons::ROBOT, 13., ACCENT))
-                .child(div().flex_1().child(tr("智能体")))
-                .child(
-                    icon_button("agents-new", icons::PLUS, tr("新建智能体"))
-                        .size(px(21.))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.open_agents(Selection::NewAgent, window, cx);
-                        })),
-                )
-                .child(svg_symbol(
-                    if expanded {
-                        icons::CHEVRON_DOWN
-                    } else {
-                        icons::CHEVRON_RIGHT
-                    },
-                    12.,
-                    MUTED,
-                ))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_agents_sidebar(cx))),
-        );
-        if !expanded {
-            return section;
-        }
+    /// The most pressing thing waiting on the Agents tab, for a dot beside its label.
+    pub(super) fn agents_attention(&self) -> Option<Activity> {
+        let agents = self
+            .agents
+            .listed()
+            .into_iter()
+            .filter_map(|agent| self.agent_activity(agent));
+        let rooms = self
+            .agents
+            .rooms
+            .iter()
+            .filter_map(|room| self.room_activity(room));
+        agents
+            .chain(rooms)
+            .filter(|activity| *activity != Activity::Working)
+            .min_by_key(|activity| *activity as u8)
+    }
+
+    /// The sidebar's Agents tab: every agent as a chat, then the group chats.
+    pub(super) fn agents_page(&self, cx: &mut Context<Self>) -> Div {
         let listed = self.agents.listed();
         let current = self.current_bot_chat();
-        section = section.children(listed.iter().take(SIDEBAR_AGENTS).map(|agent| {
+        let mut list = div()
+            .id("agents-page")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_2()
+            .pb_2()
+            .flex()
+            .flex_col()
+            .child(
+                page_section(icons::ROBOT, tr("智能体")).child(
+                    icon_button("agents-manage", icons::ELLIPSIS, tr("管理智能体和群聊"))
+                        .size(px(21.))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_agents(Selection::None, window, cx)
+                        })),
+                ),
+            );
+        list = list.children(listed.iter().map(|agent| {
             let name = agent.name.clone();
             let selected = current.as_deref() == Some(agent.name.as_str());
-            div()
-                .id(SharedString::from(format!("agent-row-{}", agent.name)))
-                .flex()
-                .flex_none()
-                .h(px(28.))
-                .items_center()
-                .gap_2()
-                .px_2()
-                .rounded(px(4.))
-                .text_size(px(12.))
-                .cursor_pointer()
-                .when(selected, |row| row.bg(rgb(SELECTED)))
-                .hover(|style| {
-                    style.bg(rgb(if selected {
-                        SELECTED
-                    } else {
-                        super::sidebar_view::SIDEBAR_HOVER
-                    }))
-                })
-                .child(self.agent_avatar(agent, 18.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(ink(SECONDARY))
-                        .child(agent.title.clone()),
+            let detail = [&agent.preview, &agent.description]
+                .into_iter()
+                .map(|text| text.trim())
+                .find(|text| !text.is_empty())
+                .map(|text| text.replace('\n', " "))
+                .unwrap_or_else(|| format!("@{}", agent.name));
+            page_row(
+                SharedString::from(format!("agent-row-{}", agent.name)),
+                selected,
+            )
+            .h(px(44.))
+            .child(self.agent_avatar(agent, 28.))
+            .child(row_text(agent.title.clone(), detail, selected))
+            .children(self.agent_activity(agent).map(|activity| {
+                activity_dot(
+                    SharedString::from(format!("agent-dot-{}", agent.name)),
+                    activity,
                 )
-                .children(self.agent_activity(agent).map(|activity| {
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| this.open_bot_chat(&name, window, cx)))
+        }));
+        if listed.is_empty() {
+            list = list.child(div().px_2().py_1().child(quiet(self.agents_status())));
+        }
+        if self.agents.groups_capable == Some(true) {
+            let active_room = self.active_room();
+            list = list.child(
+                page_section(icons::DISCUSSION, tr("群聊")).mt_2().child(
+                    icon_button("rooms-new", icons::PLUS, tr("新建群聊"))
+                        .size(px(21.))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_agents(Selection::NewRoom, window, cx)
+                        })),
+                ),
+            );
+            list = list.children(self.agents.rooms.iter().map(|room| {
+                let id = room.id.clone();
+                let selected = active_room.as_deref() == Some(room.id.as_str());
+                let handles = room
+                    .members
+                    .iter()
+                    .map(|member| format!("@{}", member.handle))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                page_row(
+                    SharedString::from(format!("room-row-{}", room.id)),
+                    selected,
+                )
+                .h(px(40.))
+                .child(
+                    div().w(px(28.)).flex_none().flex().items_center().child(
+                        div()
+                            .flex()
+                            .children(room.members.iter().take(2).enumerate().map(
+                                |(index, member)| {
+                                    self.member_avatar(&member.profile, 18.)
+                                        .when(index > 0, |face| face.ml(px(-8.)))
+                                        .border_1()
+                                        .border_color(rgb(SURFACE))
+                                },
+                            )),
+                    ),
+                )
+                .child(row_text(room.name.clone(), handles, selected))
+                .children(self.room_activity(room).map(|activity| {
                     activity_dot(
-                        SharedString::from(format!("agent-dot-{}", agent.name)),
+                        SharedString::from(format!("room-dot-{}", room.id)),
                         activity,
                     )
                 }))
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.open_bot_chat(&name, window, cx)),
-                )
-        }));
-        if self.agents.groups_capable == Some(true) {
-            let active_room = self.active_room();
-            section = section.children(self.agents.rooms.iter().take(SIDEBAR_ROOMS).map(|room| {
-                let id = room.id.clone();
-                let selected = active_room.as_deref() == Some(room.id.as_str());
-                div()
-                    .id(SharedString::from(format!("room-row-{}", room.id)))
-                    .flex()
-                    .flex_none()
-                    .h(px(28.))
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .rounded(px(4.))
-                    .text_size(px(12.))
-                    .cursor_pointer()
-                    .when(selected, |row| row.bg(rgb(SELECTED)))
-                    .hover(|style| {
-                        style.bg(rgb(if selected {
-                            SELECTED
-                        } else {
-                            super::sidebar_view::SIDEBAR_HOVER
-                        }))
-                    })
-                    .child(
-                        div()
-                            .size(px(18.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(svg_symbol(icons::DISCUSSION, 13., MUTED)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(ink(SECONDARY))
-                            .child(room.name.clone()),
-                    )
-                    .child(match self.room_activity(room) {
-                        Some(activity) => activity_dot(
-                            SharedString::from(format!("room-dot-{}", room.id)),
-                            activity,
-                        )
-                        .into_any_element(),
-                        None => div()
-                            .flex_none()
-                            .text_size(px(10.5))
-                            .text_color(ink(MUTED))
-                            .child(room.members.len().to_string())
-                            .into_any_element(),
-                    })
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.open_room(&id, window, cx)),
-                    )
+                .on_click(cx.listener(move |this, _, window, cx| this.open_room(&id, window, cx)))
             }));
+            if self.agents.rooms.is_empty() {
+                list = list.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .child(quiet(tr("还没有群聊，点 + 拉几个智能体进来"))),
+                );
+            }
         }
-        if listed.is_empty() {
-            section = section.child(div().px_2().py_1().child(quiet(self.agents_status())));
-        }
-        section.child(
-            div().flex().justify_end().pr_1().child(
-                icon_button("agents-all", icons::ELLIPSIS, tr("管理智能体和群聊"))
-                    .size(px(23.))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_agents(Selection::None, window, cx)
-                    })),
-            ),
-        )
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                div().p_3().flex().flex_col().child(
+                    div()
+                        .id("new-agent")
+                        .px_2()
+                        .h(px(32.))
+                        .flex()
+                        .gap_2()
+                        .items_center()
+                        .cursor_pointer()
+                        .rounded(px(5.))
+                        .hover(|style| style.bg(rgb(SELECTED)))
+                        .child(svg_symbol(icons::PLUS, 16., MUTED))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.))
+                                .text_color(ink(SECONDARY))
+                                .child(tr("新建智能体")),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_agents(Selection::NewAgent, window, cx)
+                        })),
+                ),
+            )
+            .child(list)
     }
 
     fn agents_status(&self) -> &'static str {
@@ -1825,6 +1843,70 @@ pub(super) fn activity_dot(id: SharedString, activity: Activity) -> Stateful<Div
                 .rounded_full()
                 .bg(rgb(activity.color()))
                 .when(activity == Activity::Working, |dot| dot.opacity(0.75)),
+        )
+}
+
+/// A labelled band on the Agents tab, styled like the conversation list's sections.
+fn page_section(icon: &'static str, label: &'static str) -> Div {
+    div()
+        .h(px(26.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .text_size(px(11.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(ink(ACCENT))
+        .child(svg_symbol(icon, 11., ACCENT))
+        .child(div().flex_1().child(label))
+}
+
+fn page_row(id: SharedString, selected: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(10.))
+        .px_2()
+        .rounded(px(5.))
+        .cursor_pointer()
+        .when(selected, |row| row.bg(rgb(SELECTED)))
+        .hover(|style| {
+            style.bg(rgb(if selected {
+                SELECTED
+            } else {
+                super::sidebar_view::SIDEBAR_HOVER
+            }))
+        })
+}
+
+fn row_text(
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    selected: bool,
+) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .child(
+            div()
+                .truncate()
+                .text_size(px(13.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(ink(if selected { INK } else { SECONDARY }))
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_size(px(11.))
+                .text_color(ink(MUTED))
+                .child(detail.into()),
         )
 }
 

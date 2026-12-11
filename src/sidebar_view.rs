@@ -25,6 +25,7 @@ use super::{
 const SIDEBAR_BACKGROUND: u32 = 0xfafafa;
 const SIDEBAR_GLASS_TINT: u32 = 0xffffff;
 pub(super) const SIDEBAR_HOVER: u32 = 0xe9edf4;
+const PROFILE_LIVE: u32 = 0x3e8e83;
 
 #[derive(Clone)]
 struct PinnedDrag {
@@ -57,6 +58,7 @@ impl Desktop {
         let searching = search.focus_handle(cx).is_focused(window);
         let has_query = search.text().len() > 0;
         let winter = self.ambient_effect().is_some();
+        let agents_tab = self.sidebar_agents();
         let list = div()
             .w(px(self.sidebar_width(window)))
             .flex_none()
@@ -86,209 +88,253 @@ impl Desktop {
                     .px_4()
                     .flex()
                     .items_center()
+                    .gap_4()
                     .border_b_1()
                     .border_color(rgb(LINE))
                     .child(
-                        div()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .border_b_2()
-                            .border_color(rgb(ACCENT))
-                            .text_size(px(13.))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child(if self.archived_only {
+                        sidebar_tab(
+                            "sidebar-tab-sessions",
+                            if self.archived_only {
                                 tr("已归档")
                             } else {
                                 tr("会话")
-                            }),
+                            },
+                            !agents_tab,
+                            None,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.show_sidebar_agents(false, cx)),
+                        ),
+                    )
+                    .child(
+                        sidebar_tab(
+                            "sidebar-tab-agents",
+                            tr("智能体"),
+                            agents_tab,
+                            (!agents_tab).then(|| self.agents_attention()).flatten(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.show_sidebar_agents(true, cx))),
                     )
                     .child(div().flex_1())
-                    .child(self.profile_picker(cx))
-                    .child(
-                        icon_button(
-                            "archived-list",
-                            if self.archived_only {
-                                icons::BACK
-                            } else {
-                                icons::ARCHIVE
-                            },
-                            if self.archived_only {
-                                tr("返回会话")
-                            } else {
-                                tr("查看已归档会话")
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.archived_only = !this.archived_only;
-                            this.fetch_list(0, false, window, cx);
-                        })),
-                    ),
-            )
-            .child(
-                div()
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("new-chat")
-                            .px_2()
-                            .h(px(32.))
-                            .flex()
-                            .gap_2()
-                            .items_center()
-                            .cursor_pointer()
-                            .rounded(px(5.))
-                            .hover(|s| s.bg(rgb(SELECTED)))
-                            .child(svg_symbol(icons::ROBOT, 16., MUTED))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(13.))
-                                    .text_color(ink(SECONDARY))
-                                    .child(tr("新建会话")),
+                    .when(!agents_tab, |header| {
+                        header.child(
+                            icon_button(
+                                "archived-list",
+                                if self.archived_only {
+                                    icons::BACK
+                                } else {
+                                    icons::ARCHIVE
+                                },
+                                if self.archived_only {
+                                    tr("返回会话")
+                                } else {
+                                    tr("查看已归档会话")
+                                },
                             )
-                            .child(
-                                div().flex().flex_none().gap(px(3.)).children(
-                                    if cfg!(target_os = "macos") {
-                                        ["⌘", "N"]
-                                    } else {
-                                        ["Ctrl", "N"]
-                                    }
-                                    .into_iter()
-                                    .map(|key| {
-                                        div()
-                                            .h(px(17.))
-                                            .min_w(px(16.))
-                                            .px(px(3.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(px(3.))
-                                            .border_1()
-                                            .border_color(rgb(0xe3e8ef))
-                                            .bg(rgb(0xf7f8fa))
-                                            .text_size(px(9.5))
-                                            .text_color(ink(MUTED))
-                                            .child(key)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.archived_only = !this.archived_only;
+                                    this.fetch_list(0, false, window, cx);
+                                },
+                            )),
+                        )
+                    }),
+            )
+            .when(agents_tab, |list| list.child(self.agents_page(cx)))
+            .when(!agents_tab, |list| {
+                list.child(
+                    div()
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(self.profile_row(cx))
+                        .child(
+                            div()
+                                .id("new-chat")
+                                .px_2()
+                                .h(px(32.))
+                                .flex()
+                                .gap_2()
+                                .items_center()
+                                .cursor_pointer()
+                                .rounded(px(5.))
+                                .hover(|s| s.bg(rgb(SELECTED)))
+                                .child(svg_symbol(icons::ROBOT, 16., MUTED))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(13.))
+                                        .text_color(ink(SECONDARY))
+                                        .child(tr("新建会话")),
+                                )
+                                .child(
+                                    div().flex().flex_none().gap(px(3.)).children(
+                                        if cfg!(target_os = "macos") {
+                                            ["⌘", "N"]
+                                        } else {
+                                            ["Ctrl", "N"]
+                                        }
+                                        .into_iter()
+                                        .map(|key| {
+                                            div()
+                                                .h(px(17.))
+                                                .min_w(px(16.))
+                                                .px(px(3.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(3.))
+                                                .border_1()
+                                                .border_color(rgb(0xe3e8ef))
+                                                .bg(rgb(0xf7f8fa))
+                                                .text_size(px(9.5))
+                                                .text_color(ink(MUTED))
+                                                .child(key)
+                                        }),
+                                    ),
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.new_chat_tab(window, cx)
                                     }),
                                 ),
-                            )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.new_chat_tab(window, cx)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(6.))
-                            .items_center()
-                            .mx_2()
-                            .h(px(26.))
-                            .border_b_1()
-                            .border_color(gpui::transparent_black())
-                            .when(searching, |field| field.border_color(rgb(ACCENT)))
-                            .child(svg_symbol(
-                                icons::SIDEBAR_SEARCH,
-                                14.,
-                                if searching || has_query {
-                                    MUTED
-                                } else {
-                                    0xb0b7bf
-                                },
-                            ))
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&self.search)
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .small()
-                                        .px_0(),
-                                ),
-                            )
-                            .children(has_query.then(|| {
-                                icon_button(
-                                    "clear-sidebar-search",
-                                    icons::TAB_CLOSE,
-                                    tr("清除搜索"),
-                                )
-                                .size(px(21.))
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.search.update(cx, |input, cx| {
-                                            input.replace_all("", window, cx);
-                                            input.focus(window, cx);
-                                        });
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .mx_2()
+                                .h(px(26.))
+                                .border_b_1()
+                                .border_color(gpui::transparent_black())
+                                .when(searching, |field| field.border_color(rgb(ACCENT)))
+                                .child(svg_symbol(
+                                    icons::SIDEBAR_SEARCH,
+                                    14.,
+                                    if searching || has_query {
+                                        MUTED
+                                    } else {
+                                        0xb0b7bf
                                     },
                                 ))
-                            })),
-                    ),
-            )
-            .child(self.sidebar_sessions(cx))
-            .child(self.agents_sidebar(cx))
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(&self.search)
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .small()
+                                            .px_0(),
+                                    ),
+                                )
+                                .children(has_query.then(|| {
+                                    icon_button(
+                                        "clear-sidebar-search",
+                                        icons::TAB_CLOSE,
+                                        tr("清除搜索"),
+                                    )
+                                    .size(px(21.))
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.search.update(cx, |input, cx| {
+                                                input.replace_all("", window, cx);
+                                                input.focus(window, cx);
+                                            });
+                                        },
+                                    ))
+                                })),
+                        ),
+                )
+            })
+            .when(!agents_tab, |list| list.child(self.sidebar_sessions(cx)))
             .child(self.cron_sidebar(cx));
         if !winter {
             return list;
         }
         // 冬夜: the list floats as a slab of ice inside the window.
         crate::ambience::panel(
-            list.relative().overflow_hidden().mt(px(8.)).mb(px(18.)).ml(px(10.)),
+            list.relative()
+                .overflow_hidden()
+                .mt(px(8.))
+                .mb(px(18.))
+                .ml(px(10.)),
             crate::ambience::PANEL_CORNERS,
             false,
         )
         .child(crate::ambience::anchor(crate::ambience::Surface::Sidebar))
     }
 
-    fn profile_picker(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The profile the conversation list shows, as a quiet list row rather than a form control.
+    fn profile_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let current = self.active_profile().to_owned();
         let label = self.profile_label(&current);
-        let profiles = self.profiles.entries.clone();
+        let face = |name: &str| {
+            self.agents
+                .agent(name)
+                .filter(|agent| agent.enlisted)
+                .map(|agent| self.agent_face(agent))
+        };
+        let current_face = face(&current);
+        let profiles: Vec<_> = self
+            .profiles
+            .entries
+            .iter()
+            .map(|profile| (profile.clone(), face(&profile.name)))
+            .collect();
         let connected = self.out.is_some();
         let desktop = cx.entity().downgrade();
-        Button::new("profile-picker")
+        Button::new("profile-row")
             .ghost()
             .compact()
-            .h(px(22.))
-            .max_w(px(112.))
-            .mr(px(5.))
-            .px(px(6.))
-            .rounded(px(6.))
-            .bg(rgb(0xe9eef3))
-            .hover(|button| button.bg(rgb(0xe1e8ef)))
+            .w_full()
+            .px_2()
+            .h(px(30.))
+            .rounded(px(5.))
+            .hover(|style| style.bg(rgb(SELECTED)))
             .tooltip(crate::i18n::format_text!(
                 "切换 Profile · {label}",
                 "Switch profile · {label}"
             ))
             .child(
                 div()
+                    .w_full()
                     .flex()
-                    .min_w_0()
+                    .gap_2()
                     .items_center()
-                    .gap(px(5.))
                     .child(
                         div()
-                            .size(px(6.))
+                            .w(px(16.))
                             .flex_none()
-                            .rounded_full()
-                            .bg(rgb(0x3e8e83)),
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(match &current_face {
+                                Some(face) => super::agents_view::avatar(face, 16.),
+                                None => div().size(px(7.)).rounded_full().bg(rgb(if connected {
+                                    PROFILE_LIVE
+                                } else {
+                                    MUTED
+                                })),
+                            }),
                     )
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(11.))
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(ink(SECONDARY))
                             .child(label),
                     )
-                    .child(svg_symbol(icons::CHEVRON_DOWN, 11., MUTED).flex_none()),
+                    .child(svg_symbol(icons::CHEVRON_DOWN, 12., MUTED).flex_none()),
             )
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                menu = menu.min_w(px(184.)).label(tr("切换 Profile"));
-                for profile in &profiles {
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                menu = menu.min_w(px(200.)).label(tr("切换 Profile"));
+                for (profile, face) in &profiles {
                     let target = desktop.clone();
                     let name = profile.name.clone();
                     let selected = current == name;
@@ -297,6 +343,7 @@ impl Desktop {
                     } else {
                         format!("{} · {name}", profile.label).into()
                     };
+                    let face = face.clone();
                     menu = menu.item(
                         PopupMenuItem::element(move |_, _| {
                             div()
@@ -311,11 +358,19 @@ impl Desktop {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .children(selected.then(|| {
-                                            div().size(px(6.)).rounded_full().bg(rgb(0x3e8e83))
-                                        })),
+                                        .children(
+                                            face.as_ref()
+                                                .map(|face| super::agents_view::avatar(face, 16.)),
+                                        ),
                                 )
-                                .child(div().truncate().child(title.clone()))
+                                .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                                .children(selected.then(|| {
+                                    div()
+                                        .size(px(6.))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(rgb(PROFILE_LIVE))
+                                }))
                         })
                         .on_click(move |_, window, cx| {
                             let _ =
@@ -358,7 +413,8 @@ impl Desktop {
         let running = session.is_some_and(|session| session.running);
         let waiting = session.is_some_and(|session| !session.prompts.is_empty());
         let background = self.session_has_activity(row);
-        let show_running = (running || background) && !waiting && !row.archived && self.out.is_some();
+        let show_running =
+            (running || background) && !waiting && !row.archived && self.out.is_some();
         let key = row.id.clone();
         let title_color = self
             .title_color(&row.profile, &row.id, row.pin_order_key())
@@ -577,6 +633,44 @@ impl Desktop {
             .child(row)
             .into_any_element()
     }
+}
+
+/// One of the two labels at the top of the sidebar; the active one carries the accent underline.
+fn sidebar_tab(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    attention: Option<crate::app::agents::Activity>,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .h_full()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .border_b_2()
+        .border_color(if active {
+            rgb(ACCENT)
+        } else {
+            gpui::transparent_black().into()
+        })
+        .text_size(px(13.))
+        .cursor_pointer()
+        .when(active, |tab| {
+            tab.font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(ink(INK))
+        })
+        .when(!active, |tab| {
+            tab.text_color(ink(MUTED))
+                .hover(|style| style.text_color(ink(SECONDARY)))
+        })
+        .child(label)
+        .children(attention.map(|activity| {
+            div()
+                .size(px(6.))
+                .rounded_full()
+                .bg(gpui::rgb(activity.color()))
+        }))
 }
 
 fn running_outline(reduce_motion: bool) -> AnyElement {

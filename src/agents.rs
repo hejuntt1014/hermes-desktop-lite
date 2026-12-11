@@ -1186,19 +1186,20 @@ impl Desktop {
     }
 
     pub(super) fn agents_visible(&self) -> bool {
-        self.agents.panel.open || self.sidebar_open && self.agents_expanded()
+        self.agents.panel.open || self.sidebar_open
     }
 
-    pub(super) fn agents_expanded(&self) -> bool {
-        self.workspace()
-            .is_none_or(|workspace| !workspace.agents_collapsed)
+    pub(super) fn sidebar_agents(&self) -> bool {
+        self.workspace().is_some_and(|workspace| workspace.sidebar_agents)
     }
 
-    pub(super) fn toggle_agents_sidebar(&mut self, cx: &mut Context<Self>) {
-        let expanded = self.agents_expanded();
-        self.workspace_mut().agents_collapsed = expanded;
+    pub(super) fn show_sidebar_agents(&mut self, agents: bool, cx: &mut Context<Self>) {
+        if self.sidebar_agents() == agents {
+            return;
+        }
+        self.workspace_mut().sidebar_agents = agents;
         self.persist(cx);
-        if !expanded {
+        if agents {
             self.load_agents(cx);
         }
         cx.notify();

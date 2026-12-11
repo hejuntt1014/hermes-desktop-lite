@@ -449,8 +449,9 @@ pub struct Workspace {
     pub session_title_colors:
         BTreeMap<String, BTreeMap<String, crate::session_colors::SessionTitleColor>>,
     pub cron_expanded: bool,
+    /// The sidebar shows the Agents tab instead of Conversations.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub agents_collapsed: bool,
+    pub sidebar_agents: bool,
     /// The last activity seen in each agent's Bot Chat and each group chat,
     /// so the sidebar can mark what is new.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]

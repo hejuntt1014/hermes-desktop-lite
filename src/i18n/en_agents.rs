@@ -20,6 +20,9 @@ pub(super) fn translate(source: &str) -> &str {
         "正在检查群聊…" => "Checking groups…",
         "这个网关不支持群聊" => "This gateway doesn't support groups",
         "还没有群聊" => "No groups yet",
+        "还没有群聊，点 + 拉几个智能体进来" => {
+            "No groups yet. Click + to bring some agents together"
+        }
         "打开 Bot Chat" => "Open Bot Chat",
         "正在打开…" => "Opening…",
         "正在工作" => "Working",
