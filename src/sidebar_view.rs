@@ -295,7 +295,7 @@ impl Desktop {
             .rounded(px(5.))
             .hover(|style| style.bg(rgb(SELECTED)))
             .tooltip(crate::i18n::format_text!(
-                "切换 Profile · {label}",
+                "切换配置档案 · {label}",
                 "Switch profile · {label}"
             ))
             .child(
@@ -333,7 +333,7 @@ impl Desktop {
                     .child(svg_symbol(icons::CHEVRON_DOWN, 12., MUTED).flex_none()),
             )
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
-                menu = menu.min_w(px(200.)).label(tr("切换 Profile"));
+                menu = menu.min_w(px(200.)).label(tr("切换配置档案"));
                 for (profile, face) in &profiles {
                     let target = desktop.clone();
                     let name = profile.name.clone();
@@ -388,7 +388,7 @@ impl Desktop {
                     ))
                     .item(tab_view::menu_item(
                         &desktop,
-                        tr("刷新 Profile 列表"),
+                        tr("刷新配置档案列表"),
                         icons::REFRESH,
                         connected,
                         |this, window, cx| this.load_profiles(window, cx),

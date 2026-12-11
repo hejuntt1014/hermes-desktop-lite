@@ -147,7 +147,7 @@ impl Desktop {
                     }
                     Err(error) => {
                         this.pet.error = Some(
-                            crate::i18n::format_text!("没能准备宠物大脑的专用 profile：{error}", "Couldn't set up the pet brain's profile: {error}").into(),
+                            crate::i18n::format_text!("没能准备宠物大脑的专用配置档案：{error}", "Couldn't set up the pet brain's profile: {error}").into(),
                         );
                     }
                 }

@@ -111,7 +111,7 @@ impl Desktop {
                     dialog
                         .confirm()
                         .title(tr("Hermes 后端可能缺少一个画图修复"))
-                        .description(tr("这个网关有多个 Profile，官方 Hermes（到 v1.0.0 为止）在这种情况下读不到绘图服务的 key，所以生成新宠物和换装会失败。要让 Hermes 自己检查并打上这个补丁吗？会新开一个会话，把检查方法和修复步骤交给它。"))
+                        .description(tr("这个网关有多个配置档案，官方 Hermes（到 v1.0.0 为止）在这种情况下读不到绘图服务的 key，所以生成新宠物和换装会失败。要让 Hermes 自己检查并打上这个补丁吗？会新开一个会话，把检查方法和修复步骤交给它。"))
                         .cancel_text(tr("先不用"))
                         .ok_text(tr("让 Hermes 修复"))
                         .on_ok(move |_, window, cx| {

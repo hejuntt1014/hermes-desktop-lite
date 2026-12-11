@@ -167,7 +167,7 @@ fn catalog_footer(desktop: &WeakEntity<Desktop>, follow_default: bool, refreshin
             footer.child(
                 option_row("default-model", false)
                     .child(svg_symbol(icons::BACK, 13., MENU_MUTED))
-                    .child(tr("使用 Profile 默认模型"))
+                    .child(tr("使用配置档案的默认模型"))
                     .on_click(move |_, window, cx| {
                         let _ = follow.update(cx, |this, cx| {
                             this.follow_model_default(Picker::Model, window, cx)

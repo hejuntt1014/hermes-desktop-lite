@@ -414,7 +414,7 @@ impl Desktop {
         let mut look = card(tr("显示"), None)
             .child(row(
                 tr("在 Lite 中显示宠物"),
-                Some(tr("只影响本机。所有标签页共用同一只宠物：造型和动作存在默认 Profile，大脑对话在专用的 lite-pet Profile。")),
+                Some(tr("只影响本机。所有标签页共用同一只宠物：造型和动作存在默认配置档案，大脑对话在专用的 lite-pet 配置档案。")),
                 Switch::new("pet-show")
                     .small()
                     .checked(prefs.show)
@@ -1130,7 +1130,7 @@ impl Desktop {
             card(tr("大脑"), None)
                 .child(row(
                     tr("宠物大脑"),
-                    Some(tr("在默认 Profile 里有一个属于它的 Hermes 会话：思考、聊天、记住你，快速提问也问它。")),
+                    Some(tr("在默认配置档案里有一个属于它的 Hermes 会话：思考、聊天、记住你，快速提问也问它。")),
                     Switch::new("pet-set-brain").small().checked(brain.enabled).on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.settings.display.pet.brain.enabled = *checked;
                         this.persist(cx);
@@ -1477,7 +1477,7 @@ impl Desktop {
                 .gap_2()
                 .text_size(px(11.))
                 .text_color(ink(MUTED))
-                .child(div().flex_1().child(tr("只换它自己的会话，不影响默认 Profile")))
+                .child(div().flex_1().child(tr("只换它自己的会话，不影响默认配置档案")))
                 .child(
                     div()
                         .id("pet-brain-model-refresh")
@@ -1580,7 +1580,7 @@ impl Desktop {
             });
         let model_card = card(tr("模型"), note).child(row(
             tr("大脑模型"),
-            Some(tr("只影响它自己的会话，不改默认 Profile 的模型。")),
+            Some(tr("只影响它自己的会话，不改默认配置档案的模型。")),
             picker,
             false,
         ));

@@ -843,7 +843,7 @@ impl Gateway {
             && !profile.is_empty()
             && owner != profile
         {
-            bail!(tr("网关返回的历史所属 Profile 不一致"));
+            bail!(tr("网关返回的历史所属配置档案不一致"));
         }
         if let Some(actual) = page["pagination"]["offset"].as_u64()
             && actual != offset as u64

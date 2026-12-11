@@ -104,7 +104,7 @@ pub(super) fn translate(source: &str) -> &str {
             "Conversation history exceeds 32 MB. Export it from the gateway dashboard."
         }
         "低" => "Low",
-        "使用 Profile 默认模型" => "Use profile default model",
+        "使用配置档案的默认模型" => "Use profile default model",
         "例如 0 9 * * 1-5 或 every 30m" => "For example, 0 9 * * 1-5 or every 30m",
         "例如 research" => "For example, research",
         "侧栏宽度" => "Sidebar width",
@@ -151,7 +151,7 @@ pub(super) fn translate(source: &str) -> &str {
         }
         "分叉" => "Fork",
         "分支" => "Branch",
-        "切换 Profile" => "Switch profile",
+        "切换配置档案" => "Switch profile",
         "列出技能组合" => "List skill bundles",
         "刚刚" => "Just now",
         "创建档案" => "Create profile",
@@ -159,7 +159,6 @@ pub(super) fn translate(source: &str) -> &str {
         "删除" => "Delete",
         "删除此定时任务？" => "Delete this scheduled task?",
         "到点后要执行的内容" => "What should this task do?",
-        "刷新 Profile 列表" => "Refresh profiles",
         "刷新" => "Refresh",
         "需要登录" => "Sign-in required",
         "已禁用" => "Disabled",
@@ -718,7 +717,7 @@ pub(super) fn translate(source: &str) -> &str {
         "查看工作区差异" => "View workspace diff",
         "查看工作区文件" => "Browse workspace files",
         "查看已归档会话" => "Show archived conversations",
-        "查看当前 Profile" => "Show the current profile",
+        "查看当前配置档案" => "Show the current profile",
         "查看当前会话的后台工作" => "Show background work in this conversation",
         "查看当前命令权限" => "Show current command permissions",
         "查看待审核的技能" => "View skills pending review",
@@ -857,7 +856,7 @@ pub(super) fn translate(source: &str) -> &str {
         "等待登录" => "Waiting for sign-in",
         "等待网关就绪超时" => "Timed out waiting for the gateway",
         "管理定时任务" => "Manage scheduled tasks",
-        "管理当前 Profile 的定时任务" => "Manage scheduled tasks for the current profile",
+        "管理当前配置档案的定时任务" => "Manage scheduled tasks for the current profile",
         "管理网关…" => "Manage gateway…",
         "网关名称（可选）" => "Gateway name (optional)",
         "已保存的网关" => "Saved gateways",
@@ -973,7 +972,7 @@ pub(super) fn translate(source: &str) -> &str {
         "网关返回的历史分页位置不一致" => {
             "The gateway returned an unexpected history offset"
         }
-        "网关返回的历史所属 Profile 不一致" => {
+        "网关返回的历史所属配置档案不一致" => {
             "The gateway returned history for a different profile"
         }
         "网关连接" => "Gateway connection",
