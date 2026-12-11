@@ -4,8 +4,8 @@ fn main() {
     // LTO, Rust's std happens to supply it; with LTO std's copy is dropped before
     // the native library is linked. Link clang's own runtime so either works.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        let output = std::process::Command::new("cc").arg("--print-resource-dir").output();
-        if let Ok(output) = output.filter(|output| output.status.success()) {
+        let output = std::process::Command::new("cc").arg("--print-resource-dir").output().ok();
+        if let Some(output) = output.filter(|output| output.status.success()) {
             let dir = String::from_utf8_lossy(&output.stdout).trim().to_owned();
             let runtime = std::path::Path::new(&dir).join("lib/darwin/libclang_rt.osx.a");
             if runtime.exists() {
