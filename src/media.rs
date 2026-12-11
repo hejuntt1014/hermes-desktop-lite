@@ -165,6 +165,15 @@ impl Message {
 }
 
 fn display_projection(raw: &str, user: bool) -> Option<ImageProjection> {
+    let unnoted = user.then(|| strip_mention_note(raw)).flatten();
+    if let Some(visible) = unnoted {
+        return display_projection(visible, true).or_else(|| {
+            Some(ImageProjection {
+                caption: visible.to_owned().into(),
+                images: Vec::new(),
+            })
+        });
+    }
     let legacy = user.then(|| legacy_uploaded_files(raw)).flatten();
     let input = legacy.as_deref().unwrap_or(raw);
     let mut projection = project_images(input, user);
@@ -187,6 +196,16 @@ fn display_projection(raw: &str, user: bool) -> Option<ImageProjection> {
             images: Vec::new(),
         })
     })
+}
+
+/// The words a user typed, without the note Bot Mode appends to a message
+/// that tags agents (Lite and the official desktop write the same note).
+pub(crate) fn strip_mention_note(raw: &str) -> Option<&str> {
+    const NOTE: &str = "\n\n[@mentions resolved from the Bot Mode roster";
+    let trimmed = raw.trim_end();
+    let start = trimmed.rfind(NOTE)?;
+    let note = &trimmed[start..];
+    (note.ends_with(']') && !note[NOTE.len()..].contains("\n\n")).then(|| &raw[..start])
 }
 
 pub(crate) fn attachment_ref(prefix: &str, path: &str) -> Option<String> {

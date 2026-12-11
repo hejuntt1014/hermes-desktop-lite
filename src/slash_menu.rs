@@ -710,7 +710,11 @@ impl Desktop {
         self.draft_changed(cx);
         self.slash_menu.query = None;
         match command {
-            "new" => self.new_chat_tab(window, cx),
+            "new" => {
+                if !self.compact_bot_chat(window, cx) {
+                    self.new_chat_tab(window, cx)
+                }
+            }
             "model" => self.picker_opened(Picker::Model, true, window, cx),
             "reasoning" => self.picker_opened(Picker::Effort, true, window, cx),
             "find" => self.open_transcript_find(window, cx),

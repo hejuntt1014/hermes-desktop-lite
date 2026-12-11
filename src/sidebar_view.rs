@@ -229,6 +229,7 @@ impl Desktop {
                     ),
             )
             .child(self.sidebar_sessions(cx))
+            .child(self.agents_sidebar(cx))
             .child(self.cron_sidebar(cx));
         if !winter {
             return list;

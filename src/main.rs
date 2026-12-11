@@ -93,6 +93,7 @@ gpui::actions!(
         ToggleReview,
         CloseReview,
         CloseCron,
+        CloseAgents,
         CloseProfileEditor,
         CloseSessionDialog,
         SaveProfileSoul,
@@ -190,6 +191,8 @@ fn main() -> Result<()> {
                 KeyBinding::new("escape", CloseReview, Some("HermesReviewOpen")),
                 KeyBinding::new("escape", CloseCron, Some("HermesCronOpen")),
                 KeyBinding::new("escape", CloseCron, Some("HermesCronOpen > Input")),
+                KeyBinding::new("escape", CloseAgents, Some("HermesAgentsOpen")),
+                KeyBinding::new("escape", CloseAgents, Some("HermesAgentsOpen > Input")),
                 KeyBinding::new("escape", CloseProfileEditor, Some("HermesProfilesOpen")),
                 KeyBinding::new("escape", CloseSessionDialog, Some("HermesSessionDialog")),
                 KeyBinding::new(

@@ -36,6 +36,8 @@ use super::{
     tool_view::{tool_row, tool_run},
 };
 
+#[path = "agents_view.rs"]
+mod agents_view;
 #[path = "cron_view.rs"]
 mod cron_view;
 #[path = "model_picker_view.rs"]
@@ -607,6 +609,8 @@ impl Render for Desktop {
                 "HermesLite HermesSessionDialog"
             } else if self.profile_editor.open {
                 "HermesLite HermesProfilesOpen"
+            } else if self.agents.panel.open {
+                "HermesLite HermesAgentsOpen"
             } else if self.cron.open {
                 "HermesLite HermesCronOpen"
             } else if self.review.open {
@@ -649,6 +653,9 @@ impl Render for Desktop {
             )
             .on_action(
                 cx.listener(|this, _: &crate::CloseCron, window, cx| this.close_cron(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::CloseAgents, window, cx| this.close_agents(window, cx)),
             )
             .on_action(
                 cx.listener(|this, _: &crate::CloseProfileEditor, window, cx| {
@@ -807,6 +814,7 @@ impl Render for Desktop {
                 .then(|| self.workspace_popup(window, cx))
                 .flatten(),
             self.cron_overlay(window, cx),
+            self.agents_overlay(window, cx),
             self.profile_editor_overlay(window, cx),
         ];
         let voice_notice = self.voice_stop_notice(cx);

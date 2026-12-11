@@ -121,13 +121,16 @@ impl Desktop {
         self.references.debounce = None;
         self.references.selected = 0;
         self.references.scroll = ScrollHandle::new();
-        self.references.rows = starters(&lookup.word);
+        self.references.rows = self.agent_references(&lookup.word);
+        self.references.rows.extend(starters(&lookup.word));
         let cached = self.references.cache.iter().find(|(key, _, created)| {
             key == &lookup && created.elapsed() < Duration::from_secs(20)
         });
         if let Some((_, cached, _)) = cached {
             if !cached.is_empty() {
-                self.references.rows = cached.clone();
+                let mut rows = self.agent_references(&lookup.word);
+                rows.extend(cached.iter().cloned());
+                self.references.rows = rows;
             }
         } else if self.out.is_some()
             && lookup.word != "@"
@@ -185,6 +188,19 @@ impl Desktop {
         self.call("complete.path", params, Call::PathSuggestions(lookup));
     }
 
+    /// Agents to tag, ahead of files, when what was typed can name one.
+    fn agent_references(&self, word: &str) -> Vec<Reference> {
+        self.agent_completions(word)
+            .into_iter()
+            .map(|(token, title)| Reference {
+                token,
+                title: title.into(),
+                detail: tr("智能体").into(),
+                prefix: false,
+            })
+            .collect()
+    }
+
     pub(super) fn reference_response(
         &mut self,
         lookup: PathLookup,
@@ -230,7 +246,9 @@ impl Desktop {
             && self.active_workspace_scope().as_ref() == Some(&lookup.workspace)
             && !rows.is_empty()
         {
-            self.references.rows = rows;
+            let mut merged = self.agent_references(&lookup.word);
+            merged.extend(rows);
+            self.references.rows = merged;
             self.references.selected = 0;
             cx.notify();
         }

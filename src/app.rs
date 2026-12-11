@@ -110,6 +110,8 @@ use slash_menu::{Lookup, SlashMenu};
 #[path = "reference_menu.rs"]
 mod reference_menu;
 use reference_menu::{PathLookup, ReferenceMenu};
+#[path = "agents.rs"]
+mod agents;
 #[path = "cron_inbox.rs"]
 mod cron_inbox;
 #[path = "cron_tasks.rs"]
@@ -240,6 +242,7 @@ enum Call {
         origin_tab: Option<String>,
     },
     Pet(pet_controller::PetCall),
+    Agents(agents::AgentCall),
 }
 
 #[derive(Clone, Copy)]
@@ -275,6 +278,7 @@ pub struct Desktop {
     sidebar_list: view::SidebarList,
     work_monitor: activity::WorkMonitor,
     cron: cron_tasks::CronTasks,
+    agents: agents::Agents,
     next: Option<usize>,
     profiles: Profiles,
     profile_editor: profile_editor::ProfileEditor,
@@ -499,6 +503,7 @@ impl Desktop {
             sidebar_list: view::SidebarList::default(),
             work_monitor: activity::WorkMonitor::default(),
             cron: cron_tasks::CronTasks::default(),
+            agents: agents::Agents::default(),
             next: None,
             profiles: Profiles::default(),
             profile_editor: profile_editor::ProfileEditor::default(),
@@ -614,6 +619,7 @@ impl Desktop {
         self.sidebar_list = view::SidebarList::default();
         self.work_monitor = activity::WorkMonitor::default();
         self.cron = cron_tasks::CronTasks::default();
+        self.agents = agents::Agents::default();
         self.profiles = Profiles::default();
         self.profile_editor = profile_editor::ProfileEditor::default();
         self.notified_prompts.clear();
@@ -1466,6 +1472,7 @@ impl Desktop {
                 self.load_profiles(window, cx);
                 self.fetch_list(0, false, window, cx);
                 self.sync_cron(window, cx);
+                self.agents_connected(window, cx);
                 self.refresh_open_profile_unread(cx);
                 self.refresh_display_preferences(cx);
                 self.refresh_selection_status(cx);
@@ -1623,6 +1630,7 @@ impl Desktop {
                 self.banner = Some(tr("未收到思考显示设置的确认").into());
             }
             Call::CronInbox(request) => self.lost_inbox_request(request, timeout),
+            Call::Agents(call) => self.agents_lost(call, cx),
             Call::WorkStatus(request) => self.finish_work(request, &Value::Null, None),
             Call::WorkRoster(profile) => self.finish_work_roster(&profile, &Value::Null, None),
             Call::ModelOptions(scope, request) => self.cancel_model_options(&scope, request),
@@ -1711,6 +1719,11 @@ impl Desktop {
             }
             if kind.starts_with("pet.") {
                 self.pet_event(kind, &event["payload"], cx);
+                return;
+            }
+            if kind == "groups.changed" {
+                self.groups_changed(&event["payload"]);
+                cx.notify();
                 return;
             }
             if kind == "sessions.changed" && event["profile"].as_str().is_none_or(|profile| profile == self.cron.profile) {
@@ -1949,6 +1962,7 @@ impl Desktop {
             }
             Call::ModelChange(key) => self.finish_model_setting(key, response, error, cx),
             Call::Pet(call) => self.pet_response(call, response, error, window, cx),
+            Call::Agents(call) => self.agents_response(call, response, error, Some(window), cx),
             Call::VoiceWake(request) => self.voice_wake_result(request, response, error, cx),
             Call::WakeFeed(ack) => { let _ = ack.send(error.is_none() && response["fed"] == true); }
             Call::SetVoiceEngine(profile, engine) => self.voice_engine_saved(&profile, engine, error, cx),
@@ -2642,6 +2656,7 @@ impl Desktop {
     ) {
         prepared.staging = false;
         let wire_text = prepared.wire_text();
+        let wire_text = self.agent_wire_text(&key, &wire_text).unwrap_or(wire_text);
         self.workspace_mut()
             .pending_submissions
             .insert(key.clone(), prepared.clone());

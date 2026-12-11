@@ -449,6 +449,8 @@ pub struct Workspace {
     pub session_title_colors:
         BTreeMap<String, BTreeMap<String, crate::session_colors::SessionTitleColor>>,
     pub cron_expanded: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub agents_collapsed: bool,
     pub pending_submissions: BTreeMap<String, Prepared>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub followups: BTreeMap<String, Vec<Prepared>>,

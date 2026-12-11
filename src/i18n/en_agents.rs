@@ -1,0 +1,107 @@
+//! English copy for agents, Bot Chat and group chats. Falls through from
+//! `en_pet::translate`.
+
+pub(super) fn translate(source: &str) -> &str {
+    match source {
+        "智能体" => "Agents",
+        "智能体和群聊" => "Agents and groups",
+        "管理智能体和群聊" => "Manage agents and groups",
+        "新建智能体" => "New agent",
+        "编辑智能体" => "Edit agent",
+        "新建群聊" => "New group",
+        "创建群聊" => "Create group",
+        "群聊" => "Groups",
+        "其他档案" => "Other profiles",
+        "智能体读取失败" => "Couldn't load agents",
+        "正在读取智能体…" => "Loading agents…",
+        "还没有智能体，点 + 新建一个" => "No agents yet. Press + to make one",
+        "选择一个智能体或群聊" => "Pick an agent or a group",
+        "正在读取群聊…" => "Loading the group…",
+        "正在检查群聊…" => "Checking groups…",
+        "这个网关不支持群聊" => "This gateway doesn't support groups",
+        "还没有群聊" => "No groups yet",
+        "打开 Bot Chat" => "Open Bot Chat",
+        "正在打开…" => "Opening…",
+        "正在工作" => "Working",
+        "换头像" => "Change picture",
+        "设置头像" => "Set picture",
+        "移除头像" => "Remove picture",
+        "在侧栏显示" => "Show in sidebar",
+        "从侧栏隐藏" => "Hide from sidebar",
+        "加入智能体" => "Make it an agent",
+        "这个档案还不是智能体。加入后它会出现在侧栏，也能被别的智能体用 @ 叫到。" => {
+            "This profile isn't an agent yet. Once it is, it shows in the sidebar and other agents can reach it with @."
+        }
+        "Bot Chat 最近一条" => "Latest in Bot Chat",
+        "例行任务" => "Routines",
+        "已暂停" => "Paused",
+        "正在读取例行任务…" => "Loading routines…",
+        "还没有例行任务。可以让它定时做事，比如每天早上汇总一次。" => {
+            "No routines yet. An agent can do things on a schedule, like a summary every morning."
+        }
+        "管理例行任务" => "Manage routines",
+        "档案名" => "Profile name",
+        "显示名" => "Display name",
+        "介绍" => "About",
+        "颜色" => "Colour",
+        "英文小写，例如 research" => "Lowercase letters, e.g. research",
+        "显示名，例如 研究助理" => "Display name, e.g. Research Buddy",
+        "它负责什么（可选）" => "What it does (optional)",
+        "复制默认档案的模型、技能和设置" => {
+            "Copy the default profile's model, skills and settings"
+        }
+        "每个智能体是网关上的一个独立档案，有自己的记忆和 Bot Chat。" => {
+            "Each agent is its own profile on the gateway, with its own memory and Bot Chat."
+        }
+        "创建" => "Create",
+        "名字只能用英文小写字母、数字、- 和 _，并以字母或数字开头" => {
+            "Use lowercase letters, digits, - and _, starting with a letter or digit"
+        }
+        "已经有同名的档案了" => "A profile with that name already exists",
+        "请选择 PNG、JPEG 或 WebP 图片" => "Pick a PNG, JPEG or WebP picture",
+        "头像不能超过 2 MB" => "The picture can't be over 2 MB",
+        "网关没有返回新会话" => "The gateway didn't return a new session",
+        "未收到网关确认" => "No reply from the gateway",
+        "Bot Chat 不会重开新会话，正在压缩上下文…" => {
+            "Bot Chat doesn't start over, so I'm compacting it instead…"
+        }
+        "Bot Chat 不会重开新会话，已改为压缩上下文" => {
+            "Bot Chat doesn't start over, so it was compacted instead"
+        }
+        "Bot Chat 不会重开新会话，连上后可以用 /compact 压缩上下文" => {
+            "Bot Chat doesn't start over. Once connected, use /compact to compact it"
+        }
+        "名字" => "Name",
+        "群聊名字" => "Group name",
+        "成员" => "Members",
+        "群聊需要 2 到 6 个成员" => "A group needs 2 to 6 members",
+        "这个网关没有可以入群的档案" => {
+            "This gateway has no profiles that can join a group"
+        }
+        "网关的群聊服务没有运行，暂时不能建群" => {
+            "The gateway's group service isn't running, so groups can't be made yet"
+        }
+        "网关的群聊服务没有运行，成员暂时不会回复" => {
+            "The gateway's group service isn't running, so members won't reply for now"
+        }
+        "发消息，用 @ 点名某个成员，@all 叫所有人" => {
+            "Message the group; @ one member, or @all for everyone"
+        }
+        "还没有消息。发一句话，用 @ 点名某个成员，或者 @all 叫所有人。" => {
+            "No messages yet. Say something, @ one member, or @all for everyone."
+        }
+        "发送" => "Send",
+        "发送中" => "Sending",
+        "停止回复" => "Stop replies",
+        "改名" => "Rename",
+        "解散群聊" => "Disband group",
+        "解散" => "Disband",
+        "解散后这个群聊就不能再发消息了，确定吗？" => {
+            "Once disbanded, nobody can post in this group. Disband it?"
+        }
+        "群聊已创建" => "Group created",
+        "成员已更新" => "Members updated",
+        "已请求停止" => "Stop requested",
+        _ => source,
+    }
+}
