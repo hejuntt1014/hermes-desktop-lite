@@ -54,6 +54,11 @@ jobs:
         run: cargo test --locked --release --target "${{ matrix.target }}"
       - name: Build
         run: cargo build --locked --release --target "${{ matrix.target }}"
+      - name: Report size (temporary)
+        shell: bash
+        run: |
+          f="target/${{ matrix.target }}/release/hermes-desktop-lite"; [ -f "$f" ] || f="$f.exe"
+          echo "::notice title=size-${{ matrix.platform }}::$(wc -c < "$f") bytes"
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
