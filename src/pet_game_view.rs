@@ -94,6 +94,8 @@ pub(super) struct Session {
     inbox: Inbox,
     notes: Vec<String>,
     errors: Vec<String>,
+    /// Files the page asked for that its folder doesn't have.
+    missing: crate::pet_game_files::Missing,
     /// A round finished during this session.
     ended: bool,
     ask: Option<(u64, Instant)>,
@@ -862,11 +864,11 @@ impl Desktop {
 
     /// What the page may load: its folder and the libraries (this device's
     /// cache, then the gateway's shared copy, then CDNs).
-    fn pet_game_assets(&self, game: &Game, page: Arc<str>) -> crate::pet_game_files::Assets {
+    fn pet_game_assets(&self, game: &Game, page: Arc<str>, missing: crate::pet_game_files::Missing) -> crate::pet_game_files::Assets {
         use crate::pet_game_files::{Assets, Libs};
         let local = crate::settings::Settings::config_dir().ok().map(|dir| dir.join("pet-libs"));
         let gateway = self.gateway.clone().map(|gateway| (gateway, self.runtime.clone(), format!("{}/.lib", self.pet_pets_root())));
-        Assets { page, folder: game.folder.clone(), libs: Arc::new(Libs::new(local, gateway)) }
+        Assets { page, folder: game.folder.clone(), libs: Arc::new(Libs::new(local, gateway)), missing }
     }
 
     fn pet_game_bridge(&self, game: &Game, base: Option<&str>) -> String {
@@ -928,6 +930,7 @@ impl Desktop {
             inbox: inbox.clone(),
             notes: Vec::new(),
             errors: Vec::new(),
+            missing: Default::default(),
             ended: false,
             ask: None,
             last_say: None,
@@ -1025,8 +1028,10 @@ impl Desktop {
         let game = session.game.clone();
         let inbox = session.inbox.clone();
         #[cfg(any(windows, target_os = "macos"))]
+        let missing = session.missing.clone();
+        #[cfg(any(windows, target_os = "macos"))]
         let recipe = Recipe {
-            assets: Arc::new(self.pet_game_assets(&game, game.page.clone())),
+            assets: Arc::new(self.pet_game_assets(&game, game.page.clone(), missing)),
             bridge: self.pet_game_bridge(&game, None),
             inbox,
             background: self.pet_game_palette().panel,
@@ -1068,9 +1073,10 @@ impl Desktop {
     /// No web view to embed: serve the page locally and open the browser.
     fn pet_game_in_browser(&mut self, mut session: Session, cx: &mut Context<Self>) -> bool {
         let game = session.game.clone();
+        let missing = session.missing.clone();
         let assets_for = |base: &str| {
             let page = pet_games::with_bridge(&game.page, &self.pet_game_bridge(&game, Some(base)));
-            self.pet_game_assets(&game, Arc::from(page))
+            self.pet_game_assets(&game, Arc::from(page), missing)
         };
         match Server::start(assets_for, session.inbox.clone()) {
             Ok(server) => {
@@ -1126,7 +1132,7 @@ impl Desktop {
 
     /// Close the game: score what's left, tell her brain.
     pub(super) fn pet_game_close(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.pet.games.session.take() else { return };
+        let Some(mut session) = self.pet.games.session.take() else { return };
         if let Some(handle) = session.handle {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
@@ -1145,6 +1151,13 @@ impl Desktop {
                 },
                 false,
             );
+        }
+        let missing = session.missing.lock().map(|paths| paths.clone()).unwrap_or_default();
+        for path in missing {
+            let error = format!("file not found: {path}");
+            if session.errors.len() < ERRORS_MAX && !session.errors.contains(&error) {
+                session.errors.push(error);
+            }
         }
         if !session.errors.is_empty() && !session.game.builtin {
             let slug = self.pet_slug();

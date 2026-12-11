@@ -1,7 +1,7 @@
 ---
 name: pet-games
 description: "Make a mini game to play with your owner."
-version: 2.0.0
+version: 2.1.0
 author: Hermes Desktop Lite
 license: MIT
 metadata:
@@ -60,8 +60,11 @@ $HERMES_HOME/pets/<slug>/games/<id>/…             optional: main.js, style.css
 - `width`/`height`: the page area in pixels (320–960 × 220–680). Design for exactly
   this size: no scrollbars. Put the same numbers in your code.
 - `icon`: one emoji. `help`: the rules, shown when the owner presses "?".
-- `version`: raise it by one every time you change **any** file in the folder, or
-  devices keep the old copy.
+- `version`: raise it by one every time you change **any** file in the folder.
+- Write `game.json` **last**, after every other file of the game is in place (and
+  raise `version` last when you update a game). Devices may copy the folder while you
+  are still writing; they fetch it again when its files change, but a game whose
+  `game.json` points at missing files opens blank until then.
 - To delete a game, set `"gone": true`.
 
 ## Pick the right tool
@@ -496,7 +499,8 @@ at it (skeleton C shows both):
 
 Go through this every time, and fix before saving:
 
-- [ ] `game.json` is valid JSON, `width`/`height` match the code, `version` was raised.
+- [ ] `game.json` is valid JSON, `width`/`height` match the code, `version` was raised,
+      and it was written after every other file.
 - [ ] Every script passes `node --check` (if `node` exists). For inline scripts,
       copy the `<script>` body to a temp file: `.js` for classic, `.mjs` for
       `type="module"`.
@@ -518,5 +522,6 @@ Go through this every time, and fix before saving:
 
 Reply with one `<pet>` block that invites your owner:
 `{"say": "我做了个新游戏！", "game": {"id": "<id>", "say": "要不要来玩？"}}`.
-If the client later reports errors from your game, fix the page and raise `version`.
+If the client later reports errors from your game (including files the page asked for
+but the folder does not have), fix the game and raise `version`.
 

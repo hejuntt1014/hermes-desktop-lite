@@ -41,6 +41,9 @@ pub struct Game {
     /// This device's copy of the game's folder, for the files the page
     /// loads besides itself (none for built-ins).
     pub folder: Option<PathBuf>,
+    /// A digest of the gateway folder's file list, sizes and change stamps
+    /// when this copy was fetched (empty for built-ins and old caches).
+    pub stamp: String,
 }
 
 /// A game id: short lowercase ASCII, safe as a folder name.
@@ -104,6 +107,7 @@ impl Game {
             id: stub.id,
             page,
             folder: None,
+            stamp: String::new(),
         })
     }
 

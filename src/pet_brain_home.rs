@@ -81,7 +81,27 @@ async fn ensure(gateway: &Gateway) -> Result<String> {
             })),
         )
         .await?;
+    // A Codex sign-in can draw pictures with no key of its own, but Hermes
+    // only picks that when told to: without this the brain's image tool says
+    // no backend is set up. An image backend picked by hand stays.
+    // The config read gives the model as a bare name, so its provider comes
+    // from the profile list.
+    let listed = gateway.api(Method::GET, "api/profiles", &[], None).await?;
+    let config = gateway.api(Method::GET, "api/config", &[("profile", BRAIN_PROFILE.to_owned())], None).await?;
+    if let Some(patch) = codex_images(&listed, &config) {
+        gateway.api(Method::PUT, "api/config", &[("profile", BRAIN_PROFILE.to_owned())], Some(patch)).await?;
+    }
     Ok(path.replace('\\', "/"))
+}
+
+/// The config change that lets a brain on Codex draw with Codex, when it has
+/// no image backend yet.
+fn codex_images(listed: &Value, config: &Value) -> Option<Value> {
+    let brain = listed["profiles"].as_array()?.iter().find(|profile| profile["name"] == BRAIN_PROFILE)?;
+    let provider = brain["provider"].as_str().unwrap_or_default();
+    let images = config["image_gen"]["provider"].as_str().unwrap_or_default().trim();
+    (super::session_status::is_codex(provider) && images.is_empty())
+        .then(|| json!({"config": {"image_gen": {"provider": "openai-codex"}}, "profile": BRAIN_PROFILE}))
 }
 
 impl Desktop {
@@ -159,5 +179,23 @@ impl Desktop {
     /// the brain's own `$HERMES_HOME` is its profile: spell the folder out.
     pub(super) fn pet_paths(&self, text: &str) -> String {
         text.replace("$HERMES_HOME/pets", &self.pet_pets_root())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_brain_gets_codex_images_once() {
+        let listed = |provider: &str| json!({"profiles": [{"name": "default", "provider": "anthropic"}, {"name": BRAIN_PROFILE, "model": "gpt-6-sol", "provider": provider}]});
+        let codex = listed("openai-codex");
+        let patch = codex_images(&codex, &json!({"model": "gpt-6-sol"})).unwrap();
+        assert_eq!(patch["config"]["image_gen"]["provider"], "openai-codex");
+        assert!(codex_images(&codex, &json!({"image_gen": {"provider": ""}})).is_some());
+        assert!(codex_images(&codex, &json!({"image_gen": {"provider": "fal"}})).is_none());
+        assert!(codex_images(&codex, &json!({"image_gen": {"provider": "openai-codex"}})).is_none());
+        assert!(codex_images(&listed("anthropic"), &json!({})).is_none());
+        assert!(codex_images(&json!({"profiles": []}), &json!({})).is_none());
     }
 }

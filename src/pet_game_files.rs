@@ -7,7 +7,7 @@
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -216,12 +216,41 @@ pub struct Assets {
     pub page: Arc<str>,
     pub folder: Option<PathBuf>,
     pub libs: Arc<Libs>,
+    /// Files the page asked for that could not be served, for the brain.
+    pub missing: Missing,
 }
+
+/// Paths a game asked for and didn't get, shared with its session.
+pub type Missing = Arc<Mutex<Vec<String>>>;
+
+/// At most this many missing paths are kept per session.
+pub const MISSING_MAX: usize = 5;
 
 impl Assets {
     /// The response body and content type for a request path (from the
     /// game's root). Blocking: call off the UI thread.
     pub fn get(&self, path: &str) -> Option<(Cow<'static, [u8]>, &'static str)> {
+        let found = self.find(path);
+        if found.is_none() {
+            self.note_missing(path);
+        }
+        found
+    }
+
+    fn note_missing(&self, path: &str) {
+        let raw = path.split(['?', '#']).next().unwrap_or_default().trim_start_matches('/');
+        // Browsers ask for an icon on their own.
+        if raw.is_empty() || raw == "favicon.ico" {
+            return;
+        }
+        let shown: String = raw.chars().take(120).collect();
+        let Ok(mut missing) = self.missing.lock() else { return };
+        if missing.len() < MISSING_MAX && !missing.contains(&shown) {
+            missing.push(shown);
+        }
+    }
+
+    fn find(&self, path: &str) -> Option<(Cow<'static, [u8]>, &'static str)> {
         let raw = path.split(['?', '#']).next().unwrap_or_default().trim_start_matches('/');
         if raw.is_empty() || raw == "index.html" {
             return Some((Cow::Owned(self.page.as_bytes().to_vec()), mime("index.html")));
@@ -282,7 +311,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("assets")).unwrap();
         std::fs::write(dir.join("assets/a.json"), b"{}").unwrap();
         std::fs::write(dir.join("main.js"), b"1").unwrap();
-        let assets = Assets { page: Arc::from("<p>hi</p>"), folder: Some(dir.clone()), libs: Arc::new(Libs::new(None, None)) };
+        let assets = Assets { page: Arc::from("<p>hi</p>"), folder: Some(dir.clone()), libs: Arc::new(Libs::new(None, None)), missing: Missing::default() };
         assert_eq!(assets.get("/").unwrap().1, "text/html; charset=utf-8");
         assert_eq!(&*assets.get("/index.html?x=1").unwrap().0, b"<p>hi</p>");
         let (body, kind) = assets.get("/assets/a.json").unwrap();
@@ -290,6 +319,13 @@ mod tests {
         assert_eq!(assets.get("main.js").unwrap().1, "text/javascript; charset=utf-8");
         assert!(assets.get("/missing.js").is_none());
         assert!(assets.get("/../main.js").is_none());
+        assert!(assets.get("/favicon.ico").is_none());
+        assert!(assets.get("/missing.js?v=2").is_none());
+        assert_eq!(*assets.missing.lock().unwrap(), ["missing.js", "../main.js"]);
+        for index in 0..10 {
+            let _ = assets.get(&format!("gone{index}.png"));
+        }
+        assert_eq!(assets.missing.lock().unwrap().len(), MISSING_MAX);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
