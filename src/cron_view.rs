@@ -483,10 +483,10 @@ impl Desktop {
                             .map(|target| {
                                 detail(
                                     tr("投递"),
-                                    if target == "local" {
-                                        tr("仅本地保存")
-                                    } else {
-                                        target
+                                    match target {
+                                        "local" => tr("仅本地保存"),
+                                        "bot-chat" => tr("这个智能体的 Bot Chat"),
+                                        target => target,
                                     },
                                 )
                             }),
@@ -795,7 +795,7 @@ fn detail(label: &'static str, text: impl Into<SharedString>) -> Div {
         .flex()
         .items_start()
         .gap_2()
-        .child(quiet(label).w(px(62.)).flex_none())
+        .child(quiet(label).w(px(78.)).flex_none())
         .child(
             div()
                 .min_w_0()

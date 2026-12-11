@@ -641,6 +641,7 @@ impl Desktop {
                 })
                 .map_or(if active { INK } else { MUTED }, |color| color.style().1);
             let show_profile = mixed_profiles
+                && tab.room_id().is_none()
                 && (tab_width >= TAB_COMPACT_WIDTH || profile != self.profiles.serving);
             let profile_badge = self.profile_label(profile);
 
@@ -657,6 +658,7 @@ impl Desktop {
                         tr("等待审批")
                     }
                 ),
+                None if tab.room_id().is_some() => title.to_string(),
                 None => format!("{} · {}", title, profile_badge),
             }
             .into();

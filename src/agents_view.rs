@@ -6,12 +6,15 @@ use crate::theme::{ink, rgb, rgba};
 use crate::i18n::text as tr;
 
 use gpui::{
-    Context, Div, IntoElement, ObjectFit, SharedString, Stateful, Window, div, img, prelude::*, px,
+    Context, Div, Focusable, IntoElement, ObjectFit, SharedString, Stateful, Window, div, img,
+    prelude::*, px,
 };
 
 use crate::app::agents::{
-    Agent, COLORS, Line, MAX_MEMBERS, MIN_MEMBERS, Room, Selection, handle, hermes_taken, replying,
+    Activity, Agent, COLORS, Line, MAX_MEMBERS, MIN_MEMBERS, NOTES_LIMIT, PURPOSE_LIMIT, Pause,
+    Room, RoomSettings, RoomState, Selection, handle, hermes_taken, paused_discussions, replying,
 };
+use crate::session::string;
 
 use super::{
     ACCENT, DANGER, Desktop, INK, LINE, MUTED, SECONDARY, SELECTED, SURFACE,
@@ -131,21 +134,21 @@ impl Desktop {
                         .text_color(ink(SECONDARY))
                         .child(agent.title.clone()),
                 )
-                .children((agent.working || self.agent_opening(&agent.name)).then(|| {
-                    div()
-                        .size(px(6.))
-                        .mr(px(3.))
-                        .flex_none()
-                        .rounded_full()
-                        .bg(rgb(ACCENT))
+                .children(self.agent_activity(agent).map(|activity| {
+                    activity_dot(
+                        SharedString::from(format!("agent-dot-{}", agent.name)),
+                        activity,
+                    )
                 }))
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.open_bot_chat(&name, window, cx)),
                 )
         }));
         if self.agents.groups_capable == Some(true) {
+            let active_room = self.active_room();
             section = section.children(self.agents.rooms.iter().take(SIDEBAR_ROOMS).map(|room| {
                 let id = room.id.clone();
+                let selected = active_room.as_deref() == Some(room.id.as_str());
                 div()
                     .id(SharedString::from(format!("room-row-{}", room.id)))
                     .flex()
@@ -157,7 +160,14 @@ impl Desktop {
                     .rounded(px(4.))
                     .text_size(px(12.))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(super::sidebar_view::SIDEBAR_HOVER)))
+                    .when(selected, |row| row.bg(rgb(SELECTED)))
+                    .hover(|style| {
+                        style.bg(rgb(if selected {
+                            SELECTED
+                        } else {
+                            super::sidebar_view::SIDEBAR_HOVER
+                        }))
+                    })
                     .child(
                         div()
                             .size(px(18.))
@@ -175,16 +185,22 @@ impl Desktop {
                             .text_color(ink(SECONDARY))
                             .child(room.name.clone()),
                     )
-                    .child(
-                        div()
+                    .child(match self.room_activity(room) {
+                        Some(activity) => activity_dot(
+                            SharedString::from(format!("room-dot-{}", room.id)),
+                            activity,
+                        )
+                        .into_any_element(),
+                        None => div()
                             .flex_none()
                             .text_size(px(10.5))
                             .text_color(ink(MUTED))
-                            .child(room.members.len().to_string()),
+                            .child(room.members.len().to_string())
+                            .into_any_element(),
+                    })
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.open_room(&id, window, cx)),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_agents(Selection::Room(id.clone()), window, cx)
-                    }))
             }));
         }
         if listed.is_empty() {
@@ -230,10 +246,6 @@ impl Desktop {
             Selection::Agent(name) => match self.agents.agent(name) {
                 Some(agent) => self.agent_page(agent, cx),
                 None => empty_state(icons::ROBOT, self.agents_status()),
-            },
-            Selection::Room(id) => match self.agents.room(id) {
-                Some(room) => self.room_view(room, cx),
-                None => empty_state(icons::DISCUSSION, tr("正在读取群聊…")),
             },
             _ => empty_state(
                 icons::ROBOT,
@@ -290,11 +302,6 @@ impl Desktop {
                                     icon_button("reload-agents", icons::REFRESH, tr("刷新"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.load_agents(cx);
-                                            if let Selection::Room(id) =
-                                                this.agents.panel.selection.clone()
-                                            {
-                                                this.fetch_room_log(&id);
-                                            }
                                         })),
                                 )
                                 .child(
@@ -378,7 +385,7 @@ impl Desktop {
                     })
                     .children(self.agents.rooms.iter().map(|room| {
                         let id = room.id.clone();
-                        let selected = selection == &Selection::Room(room.id.clone());
+                        let selected = false;
                         div()
                             .id(SharedString::from(format!("room-list-{}", room.id)))
                             .flex()
@@ -417,7 +424,7 @@ impl Desktop {
                                 }),
                             ))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_room(&id, window, cx)
+                                this.open_room(&id, window, cx)
                             }))
                     })),
             )
@@ -966,294 +973,859 @@ impl Desktop {
             )
     }
 
-    fn room_view(&self, room: &Room, cx: &mut Context<Self>) -> Div {
+    /// A slim strip naming the agent whose Bot Chat this tab shows.
+    pub(super) fn bot_chat_header(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let name = self.current_bot_chat()?;
+        let agent = self.agents.agent(&name)?;
+        let tag = handle(&agent.name, hermes_taken(&self.agents.roster));
+        let routines = agent.name.clone();
+        Some(
+            strip()
+                .child(self.agent_avatar(agent, 22.))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(13.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(ink(INK))
+                        .child(agent.title.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(ink(MUTED))
+                        .child(format!("@{tag}")),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(ink(MUTED))
+                        .when(!agent.description.is_empty(), |line| {
+                            line.child(format!("· {}", agent.description))
+                        }),
+                )
+                .child(
+                    icon_button("bot-chat-routines", icons::CLOCK, tr("例行任务"))
+                        .size(px(26.))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_agent_routines(&routines, window, cx)
+                        })),
+                )
+                .child(
+                    icon_button("bot-chat-profile", icons::ROBOT, tr("智能体详情"))
+                        .size(px(26.))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_agents(Selection::Agent(name.clone()), window, cx)
+                        })),
+                ),
+        )
+    }
+
+    /// The main area for a group chat tab: header, settings, log.
+    pub(super) fn room_main(&self, id: &str, window: &Window, cx: &mut Context<Self>) -> Div {
+        let Some(room) = self.agents.room(id) else {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .child(empty_state(icons::DISCUSSION, tr("正在读取群聊…")));
+        };
         let feed = self.agents.feeds.get(&room.id);
         let events = feed.map_or(&[][..], |feed| feed.events.as_slice());
+        let state = self.agents.states.get(&room.id);
         let live = replying(events);
-        let busy = self.agents.panel.busy;
-        let available = self.out.is_some() && !busy;
-        let id = room.id.clone();
-        let (stop_id, rename_id, disband_id, save_id, send_id) =
-            (id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
-        let confirm = self.agents.panel.confirm_disband;
-        let replying_names: Vec<String> = live
+        let ui = &self.agents.room_ui;
+        let available = self.out.is_some() && !ui.busy;
+        let (stop_id, rename_id, disband_id, save_id, settings_id) = (
+            room.id.clone(),
+            room.id.clone(),
+            room.id.clone(),
+            room.id.clone(),
+            room.id.clone(),
+        );
+        let handles = room
+            .members
             .iter()
-            .map(|member| room.member_label(member).unwrap_or_else(|| member.clone()))
-            .collect();
-        let header = div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(match &self.agents.panel.rename {
-                        Some(field) => div()
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().flex_1().child(super::text_field(field)))
-                            .child(
-                                action_button("room-rename-save", tr("保存"), available).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        if available {
-                                            this.submit_room_rename(&save_id, cx)
-                                        }
-                                    }),
-                                ),
-                            )
-                            .child(
-                                action_button("room-rename-cancel", tr("取消"), true).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.agents.panel.rename = None;
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
-                        None => div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(15.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(ink(INK))
-                            .child(room.name.clone()),
-                    })
-                    .children((!live.is_empty()).then(|| {
-                        icon_button("room-stop", icons::STOP, tr("停止回复")).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                if this.out.is_some() {
-                                    this.stop_room(&stop_id, cx)
-                                }
-                            },
-                        ))
-                    }))
-                    .child(
-                        icon_button("room-rename", icons::RENAME, tr("改名")).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.start_room_rename(&rename_id, window, cx)
-                            }),
-                        ),
-                    )
-                    .child(
-                        icon_button("room-disband", icons::ARCHIVE, tr("解散群聊")).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                if this.out.is_some() {
-                                    this.disband_room(&disband_id, cx)
-                                }
-                            }),
-                        ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(room.members.iter().map(|member| {
-                        let label = if member.display_name.is_empty() {
-                            member.handle.clone()
-                        } else {
-                            member.display_name.clone()
-                        };
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .pl(px(2.))
-                            .pr_2()
-                            .py(px(2.))
-                            .rounded_full()
-                            .bg(rgb(0xf1f4f9))
-                            .text_size(px(11.))
-                            .text_color(ink(SECONDARY))
-                            .child(self.member_avatar(&member.profile, 16.))
-                            .child(label)
-                            .child(
-                                div()
-                                    .text_color(ink(MUTED))
-                                    .child(format!("@{}", member.handle)),
-                            )
-                    })),
-            )
-            .children(confirm.then(|| {
-                let yes = id.clone();
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(5.))
-                    .bg(rgb(0xfff3f2))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(12.))
-                            .text_color(ink(DANGER))
-                            .child(tr("解散后这个群聊就不能再发消息了，确定吗？")),
-                    )
-                    .child(action_button("room-disband-no", tr("取消"), true).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.agents.panel.confirm_disband = false;
+            .map(|member| format!("@{}", member.handle))
+            .collect::<Vec<_>>()
+            .join("  ");
+        let title = match &ui.rename {
+            Some(field) => div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().w(px(260.)).child(super::text_field(field)))
+                .child(
+                    action_button("room-rename-save", tr("保存"), available).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if available {
+                                this.submit_room_rename(&save_id, cx)
+                            }
+                        },
+                    )),
+                )
+                .child(
+                    action_button("room-rename-cancel", tr("取消"), true).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.agents.room_ui.rename = None;
                             cx.notify();
-                        }),
-                    ))
-                    .child(
-                        action_button("room-disband-yes", tr("解散"), available)
-                            .text_color(ink(DANGER))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.out.is_some() {
-                                    this.disband_room(&yes, cx)
-                                }
-                            })),
-                    )
-            }));
+                        },
+                    )),
+                ),
+            None => div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(13.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(ink(INK))
+                        .child(room.name.clone()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(ink(MUTED))
+                        .child(handles),
+                ),
+        };
+        let settings_open = ui.settings.is_some();
+        let header =
+            strip()
+                .child(div().flex().flex_none().pl(px(3.)).children(
+                    room.members.iter().take(4).map(|member| {
+                        self.member_avatar(&member.profile, 20.)
+                            .ml(px(-3.))
+                            .border_1()
+                            .border_color(rgb(SURFACE))
+                    }),
+                ))
+                .child(title)
+                .children((!live.is_empty()).then(|| {
+                    icon_button("room-stop", icons::STOP, tr("停止回复"))
+                        .size(px(26.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.out.is_some() {
+                                this.stop_room(&stop_id, cx)
+                            }
+                        }))
+                }))
+                .child(
+                    icon_button("room-settings", icons::SETTINGS, tr("群聊设置"))
+                        .size(px(26.))
+                        .when(settings_open, |button| button.bg(rgb(SELECTED)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.toggle_room_settings(&settings_id, window, cx)
+                        })),
+                )
+                .child(
+                    icon_button("room-rename", icons::RENAME, tr("改名"))
+                        .size(px(26.))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_room_rename(&rename_id, window, cx)
+                        })),
+                )
+                .child(
+                    icon_button("room-disband", icons::ARCHIVE, tr("解散群聊"))
+                        .size(px(26.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.out.is_some() {
+                                this.disband_room(&disband_id, cx)
+                            }
+                        })),
+                );
+        let message_size = px(f32::from(self.settings.display.message_size.clamp(12, 20)));
+        let pauses = paused_discussions(events, state.map_or(5, |state| state.max_continues));
         let mut log = div()
             .id("room-log")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px_3()
-            .py_2()
+            .py_3()
             .flex()
             .flex_col()
-            .gap_2();
+            .gap_1()
+            .font(crate::style::conversation_font())
+            .text_size(message_size)
+            .line_height(message_size * 1.5);
         if let Some(feed) = feed {
             log = log.track_scroll(&feed.scroll);
         }
+        let empty = events.iter().all(|event| event.line.is_none())
+            && feed.is_none_or(|feed| !feed.loading);
         log = log
-            .children(
-                (events.iter().all(|event| event.line.is_none())
-                    && feed.is_none_or(|feed| !feed.loading))
-                .then(|| {
-                    quiet(tr(
-                        "还没有消息。发一句话，用 @ 点名某个成员，或者 @all 叫所有人。",
-                    ))
-                    .mt_4()
-                    .text_center()
-                }),
-            )
+            .children(empty.then(|| {
+                div().pt(px(80.)).child(empty_state(
+                    icons::DISCUSSION,
+                    tr("还没有消息。发一句话，用 @ 点名某个成员，或者 @all 叫所有人。"),
+                ))
+            }))
             .children(events.iter().filter_map(|event| {
                 let line = event.line.as_ref()?;
+                let row = div().w_full().px(px(super::TRANSCRIPT_INSET));
+                let id = SharedString::from(format!("room-{}-{}", room.id, event.seq));
                 Some(match line {
-                    Line::User(text) => div().flex().justify_end().pl(px(60.)).child(
+                    Line::User(text) => row.py_1().child(
                         div()
-                            .px_3()
+                            .px(px(super::MESSAGE_INSET))
                             .py_2()
-                            .rounded(px(10.))
+                            .rounded(px(4.))
                             .bg(rgb(USER_MESSAGE_BACKGROUND))
                             .border_1()
                             .border_color(rgb(USER_MESSAGE_BORDER))
-                            .text_size(px(13.))
-                            .line_height(px(20.))
-                            .text_color(ink(INK))
-                            .child(text.clone()),
+                            .line_height((message_size * 1.3).max(px(19.)))
+                            .child(super::markdown(
+                                id,
+                                text.clone().into(),
+                                true,
+                                message_size,
+                                window,
+                            )),
                     ),
-                    Line::Member { member, text } => div()
+                    Line::Member { member, text } => row.py_1().child(
+                        div()
+                            .px(px(super::MESSAGE_INSET))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .font(crate::style::interface_font())
+                                    .child(self.member_avatar(&event.member, 20.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(ink(SECONDARY))
+                                            .child(member.clone()),
+                                    ),
+                            )
+                            .child(div().pl(px(28.)).child(super::markdown(
+                                id,
+                                text.clone().into(),
+                                false,
+                                message_size,
+                                window,
+                            ))),
+                    ),
+                    Line::Status(text) => row.child(
+                        div()
+                            .flex()
+                            .justify_center()
+                            .font(crate::style::interface_font())
+                            .child(quiet(text.clone())),
+                    ),
+                    Line::Paused => {
+                        let pause = pauses.get(&event.seq).copied().unwrap_or(Pause {
+                            count: 0,
+                            actionable: false,
+                        });
+                        let discussion = event.discussion.clone();
+                        let (go, stop) = (room.id.clone(), room.id.clone());
+                        let continuing = self.agents.continuing.contains(&discussion);
+                        row.py_1().child(
+                            notice_card(0xc68723)
+                                .child(div().flex_1().min_w_0().text_color(ink(MUTED)).child(
+                                    if pause.count == 1 {
+                                        crate::i18n::format_text!(
+                                            "已达到轮次上限，在 {} 条消息后暂停",
+                                            "Reached the round limit. Paused after {} message",
+                                            pause.count
+                                        )
+                                    } else {
+                                        crate::i18n::format_text!(
+                                            "已达到轮次上限，在 {} 条消息后暂停",
+                                            "Reached the round limit. Paused after {} messages",
+                                            pause.count
+                                        )
+                                    },
+                                ))
+                                .when(pause.actionable, |card| {
+                                    card.child(
+                                        action_button(
+                                            "room-continue",
+                                            if continuing {
+                                                tr("继续中…")
+                                            } else {
+                                                tr("继续")
+                                            },
+                                            !continuing && self.out.is_some(),
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if this.out.is_some() {
+                                                    this.continue_room(&go, &discussion, cx)
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        control("room-paused-stop", tr("停止")).on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if this.out.is_some() {
+                                                    this.stop_room(&stop, cx)
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        )
+                    }
+                })
+            }));
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(header)
+            .children(
+                ui.confirm_disband
+                    .then(|| self.disband_note(&room.id, available, cx)),
+            )
+            .children(
+                ui.settings
+                    .as_ref()
+                    .map(|settings| self.room_settings_view(room, state, settings, cx)),
+            )
+            .child(log)
+    }
+
+    fn disband_note(&self, id: &str, available: bool, cx: &mut Context<Self>) -> Div {
+        let yes = id.to_owned();
+        div().px(px(super::TRANSCRIPT_INSET)).pt_2().child(
+            notice_card(DANGER)
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(ink(MUTED))
+                        .child(tr("解散后这个群聊就不能再发消息了，确定吗？")),
+                )
+                .child(control("room-disband-no", tr("取消")).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.agents.room_ui.confirm_disband = false;
+                        cx.notify();
+                    },
+                )))
+                .child(
+                    action_button("room-disband-yes", tr("解散"), available)
+                        .text_color(ink(DANGER))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.out.is_some() {
+                                this.disband_room(&yes, cx)
+                            }
+                        })),
+                ),
+        )
+    }
+
+    fn room_settings_view(
+        &self,
+        room: &Room,
+        state: Option<&RoomState>,
+        settings: &RoomSettings,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let modes = state.map_or_else(
+            || vec!["everyone".to_owned(), "lead".to_owned()],
+            |state| state.routing_modes.clone(),
+        );
+        let lead_name = room
+            .member_label(&settings.lead)
+            .unwrap_or_else(|| tr("负责人").to_owned());
+        let options: Vec<(&str, String, &str)> = [
+            (
+                "everyone",
+                tr("所有人回答").to_owned(),
+                tr("和现在一样，每位成员都轮流回答。"),
+            ),
+            (
+                "auto",
+                tr("自动选择回答者").to_owned(),
+                tr("一次快速的模型调用会判断消息是发给谁的。@提及仍直接发给你点名的人。"),
+            ),
+            (
+                "lead",
+                crate::i18n::format_text!("负责人：{}", "Lead: {}", lead_name),
+                tr("由负责人决定谁来处理；@提及和 @everyone 仍直接发给对应成员。"),
+            ),
+        ]
+        .into_iter()
+        .filter(|(mode, _, _)| modes.iter().any(|known| known == mode))
+        .collect();
+        let purpose_len = settings.purpose.read(cx).value().chars().count();
+        let notes_len = settings.notes.read(cx).value().len();
+        let available = self.out.is_some() && !self.agents.room_ui.busy;
+        let save_id = room.id.clone();
+        let mut routing = div().flex().flex_col().gap(px(2.));
+        for (mode, label, hint) in options {
+            let picked = settings.routing == mode;
+            let choose = mode.to_owned();
+            routing = routing.child(
+                div()
+                    .id(SharedString::from(format!("room-routing-{mode}")))
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .px_2()
+                    .py(px(5.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .when(picked, |row| row.bg(rgb(SELECTED)))
+                    .hover(|style| style.bg(rgb(if picked { SELECTED } else { 0xf1f4f9 })))
+                    .child(radio(picked).mt(px(2.)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_size(px(12.5)).text_color(ink(INK)).child(label))
+                            .child(quiet(hint)),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(settings) = this.agents.room_ui.settings.as_mut() {
+                            settings.routing = choose.clone();
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        let leads = (settings.routing == "lead").then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .pl(px(30.))
+                .children(room.members.iter().map(|member| {
+                    let picked = settings.lead == member.member_id;
+                    let id = member.member_id.clone();
+                    let label = room
+                        .member_label(&member.member_id)
+                        .unwrap_or_else(|| member.handle.clone());
+                    div()
+                        .id(SharedString::from(format!(
+                            "room-lead-{}",
+                            member.member_id
+                        )))
                         .flex()
-                        .items_start()
+                        .items_center()
+                        .gap_1()
+                        .pl(px(2.))
+                        .pr_2()
+                        .py(px(2.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(rgb(if picked { ACCENT } else { LINE }))
+                        .bg(rgb(if picked { SELECTED } else { SURFACE }))
+                        .text_size(px(11.5))
+                        .text_color(ink(SECONDARY))
+                        .child(self.member_avatar(&member.profile, 16.))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(settings) = this.agents.room_ui.settings.as_mut() {
+                                settings.lead = id.clone();
+                                cx.notify();
+                            }
+                        }))
+                }))
+        });
+        div().px(px(super::TRANSCRIPT_INSET)).pt_2().child(
+            panel()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .text_size(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(caption(tr("没有点名的消息由谁回答")))
+                        .child(routing)
+                        .children(leads),
+                )
+                .child(
+                    div().flex().gap_3().child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(counted(tr("用途"), purpose_len, PURPOSE_LIMIT))
+                            .child(super::text_field(&settings.purpose)),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(counted(tr("共享笔记"), notes_len, NOTES_LIMIT))
+                        .child(super::text_area(&settings.notes).h(px(76.))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
                         .gap_2()
-                        .pr(px(40.))
-                        .child(self.member_avatar(&event.member, 26.).mt(px(2.)))
+                        .child(
+                            div().flex_1().children(
+                                self.agents
+                                    .room_ui
+                                    .error
+                                    .clone()
+                                    .map(|error| quiet(error).text_color(ink(DANGER))),
+                            ),
+                        )
+                        .child(
+                            action_button("room-settings-cancel", tr("取消"), true).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.agents.room_ui.settings = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            primary("room-settings-save", tr("保存"), available).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    if available {
+                                        this.save_room_settings(&save_id, cx)
+                                    }
+                                }),
+                            ),
+                        ),
+                ),
+        )
+    }
+
+    /// The group chat's composer: the same box as a chat's, minus the tools.
+    pub(super) fn room_composer(&self, id: &str, window: &Window, cx: &mut Context<Self>) -> Div {
+        let feed = self.agents.feeds.get(id);
+        let state = self.agents.states.get(id);
+        let room = self.agents.room(id);
+        let live = feed.map_or_else(Vec::new, |feed| replying(&feed.events));
+        let sending = feed.is_some_and(|feed| feed.sending > 0);
+        let mut stack = div().w_full().flex().flex_col().gap_2();
+        if let (Some(state), Some(room)) = (state, room) {
+            for (index, action) in state.approvals().enumerate() {
+                let member = room
+                    .member_label(string(action, "member_id"))
+                    .unwrap_or_else(|| string(action, "member_id").to_owned());
+                let detail = action["approval"]["description"]
+                    .as_str()
+                    .or_else(|| action["approval"]["command"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let (allow, deny) = (
+                    (id.to_owned(), action.clone()),
+                    (id.to_owned(), action.clone()),
+                );
+                stack = stack.child(
+                    notice_card(0xc68723)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(ink(MUTED))
-                                        .child(member.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .line_height(px(20.))
-                                        .text_color(ink(INK))
-                                        .child(text.clone()),
-                                ),
+                                .truncate()
+                                .text_color(ink(MUTED))
+                                .child(crate::i18n::format_text!(
+                                    "{} 等待批准：{}",
+                                    "{} is waiting for approval: {}",
+                                    member,
+                                    detail
+                                )),
+                        )
+                        .child(
+                            action_button(
+                                SharedString::from(format!("room-allow-{index}")),
+                                tr("允许一次"),
+                                self.out.is_some(),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.answer_room_action(&allow.0, &allow.1, Some("once"), cx)
+                                },
+                            )),
+                        )
+                        .child(
+                            control(SharedString::from(format!("room-deny-{index}")), tr("拒绝"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.answer_room_action(&deny.0, &deny.1, Some("deny"), cx)
+                                })),
                         ),
-                    Line::Status(text) => div()
-                        .flex()
-                        .justify_center()
-                        .child(quiet(text.clone()).text_size(px(10.5))),
-                })
-            }));
-        let composer = self.agents.panel.composer.clone();
-        let sending = feed.is_some_and(|feed| feed.sending > 0);
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(header)
-            .child(log)
-            .children((!replying_names.is_empty()).then(|| {
-                quiet(crate::i18n::format_text!(
-                    "{} 正在回复…",
-                    "{} replying…",
-                    replying_names.join("、")
-                ))
-                .px_3()
-                .pb_1()
-                .text_color(ink(ACCENT))
-            }))
-            .children((!self.agents.groups_driver).then(|| {
-                error_note(tr("网关的群聊服务没有运行，成员暂时不会回复"))
-                    .mx_3()
-                    .mb_1()
-            }))
-            .children(
-                feed.and_then(|feed| feed.error.clone())
-                    .or_else(|| self.agents.panel.error.clone())
-                    .map(|error| error_note(error).mx_3().mb_1()),
-            )
-            .children(composer.map(|composer| {
+                );
+            }
+            for (index, action) in state
+                .pending
+                .iter()
+                .filter(|action| action["kind"] == "retry")
+                .enumerate()
+            {
+                let member = room
+                    .member_label(string(action, "member_id"))
+                    .unwrap_or_else(|| string(action, "member_id").to_owned());
+                let retry = (id.to_owned(), action.clone());
+                stack = stack.child(
+                    notice_card(DANGER)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(ink(MUTED))
+                                .child(crate::i18n::format_text!(
+                                    "{} 的回复失败了",
+                                    "{}'s reply failed",
+                                    member
+                                )),
+                        )
+                        .child(
+                            action_button(
+                                SharedString::from(format!("room-retry-{index}")),
+                                tr("重试"),
+                                self.out.is_some(),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.answer_room_action(&retry.0, &retry.1, None, cx)
+                                },
+                            )),
+                        ),
+                );
+            }
+        }
+        if !self.agents.groups_driver {
+            stack = stack.child(
+                notice_card(DANGER).child(
+                    div()
+                        .flex_1()
+                        .text_color(ink(MUTED))
+                        .child(tr("网关的群聊服务没有运行，成员暂时不会回复")),
+                ),
+            );
+        }
+        let error = feed.and_then(|feed| feed.error.clone()).or_else(|| {
+            self.agents
+                .room_ui
+                .error
+                .clone()
+                .filter(|_| self.agents.room_ui.settings.is_none())
+        });
+        if let Some(error) = error {
+            stack = stack.child(
+                notice_card(DANGER)
+                    .child(div().flex_1().min_w_0().text_color(ink(MUTED)).child(error))
+                    .child(
+                        control("dismiss-room-error", "")
+                            .w(px(24.))
+                            .h(px(24.))
+                            .child(svg_symbol(icons::TAB_CLOSE, 12., MUTED))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.agents.room_ui.error = None;
+                                if let Some(feed) =
+                                    this.agents.feeds.get_mut(&this.agents.room_ui.room)
+                                {
+                                    feed.error = None;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        if let Some(room) = room.filter(|_| !live.is_empty()) {
+            let names: Vec<String> = live
+                .iter()
+                .map(|member| room.member_label(member).unwrap_or_else(|| member.clone()))
+                .collect();
+            stack = stack.child(
                 div()
-                    .flex_none()
+                    .px_1()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .p_2()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(super::text_field(&composer).disabled(self.out.is_none())),
-                    )
-                    .child(
-                        primary(
-                            "room-send",
-                            if sending {
-                                tr("发送中")
-                            } else {
-                                tr("发送")
-                            },
-                            self.out.is_some(),
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                if this.agents.panel.selection == Selection::Room(send_id.clone()) {
-                                    this.send_room_message(window, cx)
-                                }
-                            },
-                        )),
-                    )
-            }))
+                    .text_size(px(11.5))
+                    .text_color(ink(MUTED))
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(ACCENT)))
+                    .child(crate::i18n::format_text!(
+                        "{} 正在回复…",
+                        "{} replying…",
+                        names.join(tr("、"))
+                    )),
+            );
+        }
+        let Some(composer) = self
+            .agents
+            .room_ui
+            .composer
+            .clone()
+            .filter(|_| self.agents.room_ui.room == id)
+        else {
+            return div();
+        };
+        let focused = composer.read(cx).focus_handle(cx).is_focused(window);
+        let has_text = !composer.read(cx).value().trim().is_empty();
+        let can_send = has_text && self.out.is_some();
+        let send = div()
+            .id("room-send")
+            .size(px(26.))
+            .flex_none()
+            .rounded_full()
+            .bg(rgb(if can_send { 0x272d36 } else { 0xdde2e9 }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(can_send, |button| {
+                button.cursor_pointer().hover(|style| style.bg(rgb(ACCENT)))
+            })
+            .tooltip(|window, cx| {
+                gpui_component::tooltip::Tooltip::new(tr("发送（Enter）")).build(window, cx)
+            })
+            .child(svg_symbol(icons::ARROW_UP, 15., SURFACE))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if can_send {
+                    this.send_room_message(window, cx)
+                }
+            }));
+        let input = super::text_field(&composer)
+            .appearance(false)
+            .bordered(false)
+            .bg(gpui::transparent_black())
+            .px_1()
+            .disabled(self.out.is_none());
+        stack = stack.child(
+            panel()
+                .w_full()
+                .rounded(px(6.))
+                .bg(crate::theme::composer(0xf9f9fb).alpha(0.93))
+                .border_color(rgb(if focused { ACCENT } else { LINE }))
+                .when(crate::ambience::enabled(), |panel| {
+                    crate::ambience::panel(panel, crate::ambience::PANEL_CORNERS, true)
+                        .border_color(crate::ambience::edge(focused))
+                })
+                .overflow_hidden()
+                .child(
+                    div()
+                        .min_h(px(35.))
+                        .px_2()
+                        .py(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(div().flex_1().min_w_0().child(input))
+                        .children(sending.then(|| quiet(tr("发送中…"))))
+                        .child(send),
+                ),
+        );
+        div()
+            .w_full()
+            .flex_none()
+            .flex()
+            .justify_center()
+            .px_3()
+            .pb(px(crate::ambience::composer_gap()))
+            .pt_2()
+            .child(stack)
     }
+}
+
+/// A header strip above a chat, in the transcript's own inset.
+fn strip() -> Div {
+    div()
+        .flex_none()
+        .h(px(40.))
+        .px(px(super::TRANSCRIPT_INSET))
+        .flex()
+        .items_center()
+        .gap_2()
+        .border_b_1()
+        .border_color(rgb(LINE))
+}
+
+/// The card the composer uses for a notice: a coloured dot, words, actions.
+fn notice_card(dot: u32) -> Div {
+    panel()
+        .flex()
+        .items_center()
+        .gap_2()
+        .pl_3()
+        .pr_1()
+        .py_1()
+        .min_h(px(32.))
+        .text_size(px(12.))
+        .font(crate::style::interface_font())
+        .child(div().size(px(6.)).flex_none().rounded_full().bg(rgb(dot)))
+}
+
+fn caption(text: &'static str) -> Div {
+    div()
+        .text_size(px(11.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(ink(MUTED))
+        .child(text)
+}
+
+fn counted(label: &'static str, used: usize, limit: usize) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(caption(label))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(ink(if used > limit { DANGER } else { MUTED }))
+                .child(format!("{used}/{limit}")),
+        )
+}
+
+fn radio(on: bool) -> Div {
+    div()
+        .size(px(14.))
+        .flex_none()
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(if on { ACCENT } else { 0xb7bfcc }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .children(on.then(|| div().size(px(6.)).rounded_full().bg(rgb(ACCENT))))
+}
+
+/// A sidebar row's activity dot, with what it means on hover.
+pub(super) fn activity_dot(id: SharedString, activity: Activity) -> Stateful<Div> {
+    let label = activity.label();
+    div()
+        .id(id)
+        .size(px(14.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(label).build(window, cx))
+        .child(
+            div()
+                .size(px(7.))
+                .rounded_full()
+                .bg(rgb(activity.color()))
+                .when(activity == Activity::Working, |dot| dot.opacity(0.75)),
+        )
 }
 
 fn quiet(text: impl Into<SharedString>) -> Div {
@@ -1325,7 +1897,11 @@ fn empty_state(icon: &'static str, text: &'static str) -> Div {
         .child(quiet(text))
 }
 
-fn action_button(id: &'static str, label: &'static str, enabled: bool) -> Stateful<Div> {
+fn action_button(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    enabled: bool,
+) -> Stateful<Div> {
     control(id, label)
         .bg(rgb(SURFACE))
         .border_1()

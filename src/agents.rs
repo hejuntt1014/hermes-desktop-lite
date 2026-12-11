@@ -493,6 +493,8 @@ pub(super) enum Line {
     },
     /// A quiet status line: a turn starting, failing, the room renamed…
     Status(String),
+    /// The discussion hit the gateway's round or message cap and waits.
+    Paused,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -501,6 +503,11 @@ pub(super) struct RoomEvent {
     pub kind: String,
     pub line: Option<Line>,
     pub member: String,
+    pub event_id: String,
+    pub thread: String,
+    /// The user message a member turn, cap or Continue belongs to.
+    pub discussion: String,
+    pub status: String,
 }
 
 impl RoomEvent {
@@ -521,6 +528,17 @@ impl RoomEvent {
                 })
                 .unwrap_or_else(|| member.clone())
         };
+        let names = |key: &str| {
+            payload[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter_map(|id| room.and_then(|room| room.member_label(id)))
+                .collect::<Vec<_>>()
+                .join(tr("、"))
+        };
+        let status = string(payload, "status").to_owned();
         let line = match kind.as_str() {
             "message.user" => Some(Line::User(string(payload, "text").to_owned())),
             "message.member" => Some(Line::Member {
@@ -556,6 +574,34 @@ impl RoomEvent {
             ))),
             "room.members_changed" => Some(Line::Status(tr("成员已更新").to_owned())),
             "room.stop_requested" => Some(Line::Status(tr("已请求停止").to_owned())),
+            "room.activity" if status == "bounded" => Some(Line::Paused),
+            "room.continued" => Some(Line::Status(tr("已继续").to_owned())),
+            "room.context_set" => Some(Line::Status(tr("群聊设置已更新").to_owned())),
+            "room.routed" => Some(Line::Status(if payload["fallback"] == true {
+                tr("无法确定由谁回答，所以所有人都会回答").to_owned()
+            } else if payload["everyone"] == true || names("member_ids").is_empty() {
+                tr("已分配给所有人").to_owned()
+            } else {
+                crate::i18n::format_text!("已分配给 {}", "Assigned to {}", names("member_ids"))
+            })),
+            "room.assignment" => {
+                let lead = room
+                    .and_then(|room| room.member_label(string(payload, "lead_member_id")))
+                    .unwrap_or_else(|| string(payload, "lead_member_id").to_owned());
+                let picked = names("member_ids");
+                Some(Line::Status(
+                    if payload["fallback"] == true || picked.is_empty() {
+                        crate::i18n::format_text!("{} 亲自处理", "{} is handling it", lead)
+                    } else {
+                        crate::i18n::format_text!(
+                            "{} 把这条交给了 {}",
+                            "{} handed this to {}",
+                            lead,
+                            picked
+                        )
+                    },
+                ))
+            }
             _ => None,
         };
         Some(Self {
@@ -563,6 +609,10 @@ impl RoomEvent {
             kind,
             line,
             member,
+            event_id: string(event, "event_id").to_owned(),
+            thread: string(payload, "thread_id").to_owned(),
+            discussion: string(payload, "discussion_event_id").to_owned(),
+            status,
         })
     }
 }
@@ -598,6 +648,310 @@ pub(super) fn replying(events: &[RoomEvent]) -> Vec<String> {
         }
     }
     live
+}
+
+/// A discussion paused at the gateway's cap: how much it said, and whether
+/// Continue still means something. Follows the official desktop's
+/// `pausedDiscussions` (MIT, © 2026 Nous Research).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Pause {
+    pub count: usize,
+    pub actionable: bool,
+}
+
+pub(super) fn paused_discussions(events: &[RoomEvent], max_continues: u64) -> HashMap<u64, Pause> {
+    let bounded = |event: &RoomEvent| event.kind == "room.activity" && event.status == "bounded";
+    let mut said: HashMap<&str, usize> = HashMap::new();
+    let mut grants: HashMap<&str, u64> = HashMap::new();
+    let mut counts: HashMap<u64, usize> = HashMap::new();
+    for event in events {
+        let discussion = event.discussion.as_str();
+        if discussion.is_empty() {
+            continue;
+        }
+        match event.kind.as_str() {
+            "message.member" => *said.entry(discussion).or_default() += 1,
+            "room.continued" => *grants.entry(discussion).or_default() += 1,
+            _ => {}
+        }
+        if bounded(event) {
+            counts.insert(event.seq, said.get(discussion).copied().unwrap_or_default());
+        }
+    }
+    // Backward: a Stop retires every earlier pause, a Continue or later pause
+    // its own discussion's, and a new user message its thread's.
+    let mut moved: HashSet<u64> = HashSet::new();
+    let mut later_discussions: HashSet<&str> = HashSet::new();
+    let mut later_threads: HashSet<&str> = HashSet::new();
+    let mut later_stop = false;
+    for event in events.iter().rev() {
+        let discussion = event.discussion.as_str();
+        let thread = event.thread.as_str();
+        if bounded(event)
+            && (later_stop
+                || later_discussions.contains(discussion)
+                || (!thread.is_empty() && later_threads.contains(thread)))
+        {
+            moved.insert(event.seq);
+        }
+        if event.kind == "room.stop_requested" {
+            later_stop = true;
+        }
+        if !discussion.is_empty() && (event.kind == "room.continued" || bounded(event)) {
+            later_discussions.insert(discussion);
+        }
+        if event.kind == "message.user" && !thread.is_empty() {
+            later_threads.insert(thread);
+        }
+    }
+    let last_stop = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind.as_str(),
+                "room.stop_requested" | "room.members_changed"
+            )
+        })
+        .map(|event| event.seq)
+        .max()
+        .unwrap_or_default();
+    let source: HashMap<&str, u64> = events
+        .iter()
+        .filter(|event| event.kind == "message.user" && !event.event_id.is_empty())
+        .map(|event| (event.event_id.as_str(), event.seq))
+        .collect();
+    let mut last_user_in_thread: HashMap<&str, u64> = HashMap::new();
+    for event in events {
+        if event.kind == "message.user" && !event.thread.is_empty() {
+            last_user_in_thread.insert(event.thread.as_str(), event.seq);
+        }
+    }
+    events
+        .iter()
+        .filter(|event| bounded(event))
+        .map(|event| {
+            let discussion = event.discussion.as_str();
+            let from = source.get(discussion).copied().unwrap_or(event.seq);
+            let fenced = last_stop > from
+                || (!event.thread.is_empty()
+                    && last_user_in_thread
+                        .get(event.thread.as_str())
+                        .copied()
+                        .unwrap_or_default()
+                        > from);
+            let pause = Pause {
+                count: counts.get(&event.seq).copied().unwrap_or_default(),
+                actionable: !discussion.is_empty()
+                    && !fenced
+                    && !moved.contains(&event.seq)
+                    && grants.get(discussion).copied().unwrap_or_default() < max_continues,
+            };
+            (event.seq, pause)
+        })
+        .collect()
+}
+
+/// The room's purpose, shared notes and routing, and what its driver is doing,
+/// from `groups.state`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct RoomState {
+    pub purpose: String,
+    pub notes: String,
+    pub routing: String,
+    pub lead: String,
+    pub working: bool,
+    pub pending: Vec<Value>,
+    pub last_error: Option<String>,
+    pub max_continues: u64,
+    pub routing_modes: Vec<String>,
+}
+
+impl RoomState {
+    pub fn from_wire(response: &Value) -> Self {
+        let context = &response["context"];
+        let driver = &response["driver_status"];
+        let routing = Some(string(context, "routing"))
+            .filter(|routing| !routing.is_empty())
+            .unwrap_or("everyone")
+            .to_owned();
+        Self {
+            purpose: string(context, "purpose").to_owned(),
+            notes: string(context, "notes").to_owned(),
+            routing,
+            lead: string(context, "lead_member_id").to_owned(),
+            working: driver["working"] == true,
+            pending: driver["pending_actions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+            last_error: driver["last_error"]
+                .as_str()
+                .filter(|error| !error.is_empty())
+                .map(str::to_owned),
+            max_continues: driver["max_continues"].as_u64().unwrap_or(5),
+            routing_modes: driver["routing_modes"]
+                .as_array()
+                .map(|modes| {
+                    modes
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["everyone".into(), "lead".into()]),
+        }
+    }
+
+    pub fn approvals(&self) -> impl Iterator<Item = &Value> {
+        self.pending
+            .iter()
+            .filter(|action| action["kind"] == "approval")
+    }
+
+    pub fn failed(&self) -> bool {
+        self.last_error.is_some() || self.pending.iter().any(|action| action["kind"] == "retry")
+    }
+}
+
+/// What a sidebar row's dot says, most urgent first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Activity {
+    NeedsYou,
+    Failed,
+    Working,
+    Unread,
+}
+
+impl Activity {
+    pub fn color(self) -> u32 {
+        match self {
+            Self::NeedsYou => 0xc68723,
+            Self::Failed => 0x9d3c32,
+            Self::Working => 0x2b5fd9,
+            Self::Unread => 0x179f8b,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NeedsYou => tr("需要你处理"),
+            Self::Failed => tr("有成员失败"),
+            Self::Working => tr("工作中"),
+            Self::Unread => tr("有新消息"),
+        }
+    }
+}
+
+/// SOUL.md for a new agent: who it is. The gateway adds the teammate
+/// protocol itself when `bot_mode_protocol` is on; older ones need it here.
+/// Follows the official desktop's `composeSoul` (MIT, © 2026 Nous Research).
+pub(super) fn compose_soul(
+    name: &str,
+    title: &str,
+    description: &str,
+    protocol: Option<(&str, &[&Agent])>,
+) -> String {
+    let shown = if title.is_empty() { name } else { title };
+    let mut lines = vec![format!("# {shown}"), String::new()];
+    if !title.is_empty() {
+        lines.push(format!("**Role:** {title}"));
+    }
+    if !description.is_empty() {
+        lines.push(format!("**Mission:** {description}"));
+    }
+    lines.push(String::new());
+    lines.push(format!(
+        "You are {shown}, a persistent named agent (profile `{name}`) on this machine."
+    ));
+    lines
+        .push("You keep your own memory, skills, and conversation history across sessions.".into());
+    let identity = lines.join("\n");
+    match protocol {
+        Some((handle, teammates)) => {
+            format!("{identity}\n\n{}", protocol_section(handle, teammates))
+        }
+        None => identity,
+    }
+}
+
+fn protocol_section(handle: &str, teammates: &[&Agent]) -> String {
+    let robot = '\u{1F916}';
+    let mut lines: Vec<String> = [
+        "## Messaging other agents",
+        "",
+        "You work alongside other named agents. Every agent (including you) has",
+        "ONE canonical conversation titled \"Bot Chat\" — created with the agent,",
+        "so it always exists. Agent-to-agent messages are delivered straight",
+        "into it, like a DM. To message a teammate, run:",
+        "",
+        "```",
+    ]
+    .iter()
+    .map(|line| (*line).to_owned())
+    .collect();
+    lines.push(format!(
+        "hermes -p <agent-name> chat --in ~ -c \"Bot Chat\" --create-if-missing -Q -q \"Message from {robot} {handle} (@{handle}): your message\""
+    ));
+    lines.extend(
+        [
+            "",
+            "Run the send with background=true and notify_on_complete=true on the",
+            "terminal tool, then finish your turn — the reply arrives later as a",
+            "background process notification. Never block waiting for it.",
+            "```",
+            "",
+            "(`--in ~ -c \"Bot Chat\" --create-if-missing` resumes their canonical",
+            "conversation in the home workspace, creating it if the target has no",
+        ]
+        .iter()
+        .map(|line| (*line).to_owned()),
+    );
+    lines.push(format!(
+        "\"Bot Chat\" yet. `-Q` keeps output clean. Always open with the"
+    ));
+    lines.push(format!(
+        "\"Message from {robot} {handle} (@{handle}):\" prefix so they know"
+    ));
+    lines.extend(
+        [
+            "who is talking (the @handle lets the app show your avatar to them).",
+            "Their reply prints to stdout — relay the relevant part back to the",
+            "user, and say which agent it came from.)",
+            "",
+        ]
+        .iter()
+        .map(|line| (*line).to_owned()),
+    );
+    lines.push(format!(
+        "If a message in YOUR chat starts with \"Message from {robot} <name>\", it is"
+    ));
+    lines.extend(
+        [
+            "a teammate messaging you, not the user. Answer it directly — your reply",
+            "reaches them via their own delivery — and use the same command if you",
+            "need to start a conversation yourself.",
+            "",
+            "When the user writes @<agent-name> or says \"ask <name> to ...\" /",
+            "\"tell <name> ...\", that is a handoff: message that agent, wait for the",
+            "reply, and report back.",
+            "",
+            "The roster grows over time — run `hermes profile list` for the LIVE",
+            "teammate list before a handoff. Teammates when you were created:",
+        ]
+        .iter()
+        .map(|line| (*line).to_owned()),
+    );
+    if teammates.is_empty() {
+        lines.push("- (none yet)".into());
+    }
+    for mate in teammates {
+        if mate.description.is_empty() {
+            lines.push(format!("- `{}`", mate.name));
+        } else {
+            lines.push(format!("- `{}` — {}", mate.name, mate.description));
+        }
+    }
+    lines.join("\n")
 }
 
 /// A roster for `groups.create`: unique handles, none of them reserved.
@@ -640,7 +994,6 @@ pub(super) enum Selection {
     None,
     Agent(String),
     NewAgent,
-    Room(String),
     NewRoom,
 }
 
@@ -664,12 +1017,8 @@ pub(super) struct Panel {
     pub selection: Selection,
     pub agent_form: Option<AgentForm>,
     pub room_form: Option<RoomForm>,
-    pub composer: Option<gpui::Entity<gpui_component::input::InputState>>,
-    composer_events: Option<gpui::Subscription>,
-    pub rename: Option<gpui::Entity<gpui_component::input::InputState>>,
     pub busy: bool,
     pub error: Option<SharedString>,
-    pub confirm_disband: bool,
 }
 
 impl Default for Panel {
@@ -679,15 +1028,34 @@ impl Default for Panel {
             selection: Selection::None,
             agent_form: None,
             room_form: None,
-            composer: None,
-            composer_events: None,
-            rename: None,
             busy: false,
             error: None,
-            confirm_disband: false,
         }
     }
 }
+
+/// The group chat open in the main area: its composer and header controls.
+#[derive(Default)]
+pub(super) struct RoomUi {
+    pub room: String,
+    pub composer: Option<gpui::Entity<gpui_component::input::InputState>>,
+    _composer_events: Option<gpui::Subscription>,
+    pub rename: Option<gpui::Entity<gpui_component::input::InputState>>,
+    pub settings: Option<RoomSettings>,
+    pub busy: bool,
+    pub error: Option<SharedString>,
+    pub confirm_disband: bool,
+}
+
+pub(super) struct RoomSettings {
+    pub routing: String,
+    pub lead: String,
+    pub purpose: gpui::Entity<gpui_component::input::InputState>,
+    pub notes: gpui::Entity<gpui_component::input::TextareaState>,
+}
+
+pub(super) const PURPOSE_LIMIT: usize = 500;
+pub(super) const NOTES_LIMIT: usize = 4096;
 
 #[derive(Default)]
 pub(super) struct Agents {
@@ -707,7 +1075,15 @@ pub(super) struct Agents {
     pub seatable: Vec<String>,
     pub rooms: Vec<Room>,
     pub feeds: HashMap<String, Feed>,
+    pub states: HashMap<String, RoomState>,
+    pub room_ui: RoomUi,
+    /// Discussions whose Continue is on its way.
+    pub continuing: HashSet<String>,
     pub routines: HashMap<String, Vec<Routine>>,
+    /// The gateway adds the teammate protocol to every prompt itself.
+    pub protocol_injected: bool,
+    default_soul: Option<String>,
+    soul_checked: HashSet<String>,
     poll: Option<Task<()>>,
 }
 
@@ -768,6 +1144,13 @@ pub(super) enum AgentCall {
     Log(String),
     Send(String),
     RoomAction(String),
+    State(String),
+    Context(String),
+    Continue { room: String, discussion: String },
+    Approve(String),
+    DefaultSoul,
+    Describe(String),
+    Soul,
 }
 
 impl Desktop {
@@ -775,6 +1158,8 @@ impl Desktop {
         self.agents.ready = false;
         self.agents.groups_capable = None;
         self.agents.avatar_requests.clear();
+        self.agents.default_soul = None;
+        self.agents.soul_checked.clear();
         self.load_agents(cx);
         self.call(
             "groups.capabilities",
@@ -868,6 +1253,9 @@ impl Desktop {
                         .collect();
                     self.agents.ready = true;
                     self.agents.failed = false;
+                    self.agents.protocol_injected = response["bot_mode_protocol"] == true;
+                    self.seed_agent_seen(cx);
+                    self.backfill_souls();
                     for agent in &self.agents.roster {
                         for id in [&agent.chat, &agent.chat_tip].into_iter().flatten() {
                             self.agents.bot_chats.insert(id.clone(), agent.name.clone());
@@ -940,7 +1328,9 @@ impl Desktop {
                     Call::Agents(AgentCall::Configure(name.clone())),
                 );
                 self.agents.panel.agent_form = None;
-                self.agents.panel.selection = Selection::Agent(name);
+                self.agents.panel.selection = Selection::Agent(name.clone());
+                // Its persona is already in place; nothing to backfill.
+                self.agents.soul_checked.insert(name);
                 cx.notify();
             }
             AgentCall::ChatCreate(profile) => {
@@ -1044,6 +1434,19 @@ impl Desktop {
                     self.agents
                         .feeds
                         .retain(|id, _| self.agents.rooms.iter().any(|room| &room.id == id));
+                    self.agents
+                        .states
+                        .retain(|id, _| self.agents.rooms.iter().any(|room| &room.id == id));
+                    let ids: Vec<String> = self
+                        .agents
+                        .rooms
+                        .iter()
+                        .map(|room| room.id.clone())
+                        .collect();
+                    for id in &ids {
+                        self.fetch_room_state(id);
+                    }
+                    self.sync_room_tabs(window, cx);
                 }
                 cx.notify();
             }
@@ -1058,8 +1461,9 @@ impl Desktop {
                     }
                     self.agents.panel.room_form = None;
                     self.agents.panel.error = None;
+                    self.agents.panel.selection = Selection::None;
                     if let Some(window) = window {
-                        self.select_room(&id, window, cx);
+                        self.open_room(&id, window, cx);
                     }
                 }
                 cx.notify();
@@ -1094,6 +1498,9 @@ impl Desktop {
                     feed.scroll.scroll_to_bottom();
                 }
                 let again = std::mem::take(&mut feed.again) || full;
+                if self.active_room().as_deref() == Some(id.as_str()) {
+                    self.mark_room_seen(&id, cx);
+                }
                 if again {
                     self.fetch_room_log(&id);
                 }
@@ -1110,18 +1517,17 @@ impl Desktop {
                 cx.notify();
             }
             AgentCall::RoomAction(id) => {
-                self.agents.panel.busy = false;
-                self.agents.panel.confirm_disband = false;
+                self.agents.room_ui.busy = false;
+                self.agents.room_ui.confirm_disband = false;
                 if let Some(error) = error {
-                    self.agents.panel.error = Some(rpc_error(error).into());
+                    self.agents.room_ui.error = Some(rpc_error(error).into());
                 } else {
-                    self.agents.panel.error = None;
+                    self.agents.room_ui.error = None;
                     if response.get("tombstone").is_some() {
                         self.agents.rooms.retain(|room| room.id != id);
                         self.agents.feeds.remove(&id);
-                        if self.agents.panel.selection == Selection::Room(id.clone()) {
-                            self.agents.panel.selection = Selection::None;
-                        }
+                        self.agents.states.remove(&id);
+                        self.sync_room_tabs(window, cx);
                     } else if let Some(room) = Room::from_wire(&response["room"]) {
                         if let Some(existing) =
                             self.agents.rooms.iter_mut().find(|r| r.id == room.id)
@@ -1138,6 +1544,123 @@ impl Desktop {
                 );
                 cx.notify();
             }
+            AgentCall::State(id) => {
+                if error.is_none() && response.is_object() {
+                    self.agents
+                        .states
+                        .insert(id, RoomState::from_wire(response));
+                    cx.notify();
+                }
+            }
+            AgentCall::Context(id) => {
+                self.agents.room_ui.busy = false;
+                if let Some(error) = error {
+                    self.agents.room_ui.error = Some(rpc_error(error).into());
+                } else {
+                    self.agents.room_ui.error = None;
+                    self.agents.room_ui.settings = None;
+                }
+                self.fetch_room_state(&id);
+                self.fetch_room_log(&id);
+                cx.notify();
+            }
+            AgentCall::Continue { room, discussion } => {
+                self.agents.continuing.remove(&discussion);
+                if let Some(error) = error {
+                    self.agents.room_ui.error = Some(rpc_error(error).into());
+                }
+                self.fetch_room_log(&room);
+                cx.notify();
+            }
+            AgentCall::Approve(id) => {
+                self.agents.room_ui.busy = false;
+                if let Some(error) = error {
+                    self.agents.room_ui.error = Some(rpc_error(error).into());
+                }
+                self.fetch_room_state(&id);
+                self.fetch_room_log(&id);
+                cx.notify();
+            }
+            AgentCall::DefaultSoul => {
+                if error.is_none() {
+                    self.agents.default_soul = Some(string(response, "soul").trim().to_owned());
+                    self.backfill_souls();
+                }
+            }
+            AgentCall::Describe(name) => {
+                let Some(default) = self.agents.default_soul.clone() else {
+                    return;
+                };
+                let soul = string(response, "soul").trim().to_owned();
+                // Only a persona nobody wrote: the default's copy, or none.
+                if error.is_none() && (soul.is_empty() || soul == default) {
+                    if let Some(agent) = self.agents.agent(&name).cloned() {
+                        let soul = self.soul_for(&agent.name, &agent.title, &agent.description);
+                        self.call(
+                            "profiles.configure",
+                            json!({"name": name, "soul": soul}),
+                            Call::Agents(AgentCall::Soul),
+                        );
+                    }
+                }
+            }
+            AgentCall::Soul => {}
+        }
+    }
+
+    /// The persona a new or unwritten agent gets.
+    fn soul_for(&self, name: &str, title: &str, description: &str) -> String {
+        let shown = if title == name { "" } else { title };
+        if self.agents.protocol_injected {
+            return compose_soul(name, shown, description, None);
+        }
+        let taken = hermes_taken(&self.agents.roster);
+        let mates: Vec<&Agent> = self
+            .agents
+            .roster
+            .iter()
+            .filter(|agent| agent.enlisted && agent.name != name)
+            .collect();
+        compose_soul(
+            name,
+            shown,
+            description,
+            Some((&handle(name, taken), &mates)),
+        )
+    }
+
+    /// Agents that still carry the default persona (cloned from the default
+    /// profile) get their own, once per connection.
+    fn backfill_souls(&mut self) {
+        if self.agents.default_soul.is_none() {
+            let Some(default) = self.agents.roster.iter().find(|agent| agent.is_default) else {
+                return;
+            };
+            let default = default.name.clone();
+            if self.agents.soul_checked.insert(String::new()) {
+                self.call(
+                    "profiles.describe",
+                    json!({"name": default}),
+                    Call::Agents(AgentCall::DefaultSoul),
+                );
+            }
+            return;
+        }
+        let names: Vec<String> = self
+            .agents
+            .roster
+            .iter()
+            .filter(|agent| agent.enlisted && !agent.is_default)
+            .map(|agent| agent.name.clone())
+            .filter(|name| !self.agents.soul_checked.contains(name))
+            .collect();
+        for name in names {
+            self.agents.soul_checked.insert(name.clone());
+            self.call(
+                "profiles.describe",
+                json!({"name": name}),
+                Call::Agents(AgentCall::Describe(name)),
+            );
         }
     }
 
@@ -1155,7 +1678,18 @@ impl Desktop {
                 self.fetch_room_log(&id);
             }
         }
-        if self.agents_visible() && self.agents.groups_capable == Some(true) {
+        let known: Vec<String> = self
+            .agents
+            .rooms
+            .iter()
+            .map(|room| room.id.clone())
+            .collect();
+        for id in known {
+            if named.as_ref().is_none_or(|named| named.contains(&id)) {
+                self.fetch_room_state(&id);
+            }
+        }
+        if self.agents.groups_capable == Some(true) {
             self.call(
                 "groups.list",
                 json!({"limit": 100}),
@@ -1267,7 +1801,8 @@ impl Desktop {
         if self.current_bot_chat().is_none() {
             return false;
         }
-        self.banner = Some(tr("Bot Chat 不会重开新会话，已改为压缩上下文").into());
+        self.notice =
+            Some(tr("这个聊天不会重置：Bot Chat 是一段连续的对话，已改为压缩上下文").into());
         self.send_text("/compress".to_owned(), Vec::new(), None, None, window, cx);
         cx.notify();
         true
@@ -1403,7 +1938,6 @@ impl Desktop {
         match selection {
             Selection::NewAgent => self.start_agent_form(None, window, cx),
             Selection::NewRoom => self.start_room_form(window, cx),
-            Selection::Room(id) => self.select_room(&id, window, cx),
             other => {
                 self.agents.panel.selection = other;
                 self.refresh_agent_routines(cx);
@@ -1420,8 +1954,6 @@ impl Desktop {
         self.agents.panel.open = false;
         self.agents.panel.agent_form = None;
         self.agents.panel.room_form = None;
-        self.agents.panel.rename = None;
-        self.agents.panel.confirm_disband = false;
         self.workspace_focus.focus(window, cx);
         cx.notify();
     }
@@ -1431,34 +1963,7 @@ impl Desktop {
         self.agents.panel.agent_form = None;
         self.agents.panel.room_form = None;
         self.agents.panel.error = None;
-        self.agents.panel.confirm_disband = false;
         self.refresh_agent_routines(cx);
-        cx.notify();
-    }
-
-    pub(super) fn select_room(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.agents.panel.selection = Selection::Room(id.to_owned());
-        self.agents.panel.agent_form = None;
-        self.agents.panel.room_form = None;
-        self.agents.panel.error = None;
-        self.agents.panel.confirm_disband = false;
-        self.agents.panel.rename = None;
-        let composer = cx.new(|cx| {
-            gpui_component::input::InputState::new(window, cx)
-                .placeholder(tr("发消息，用 @ 点名某个成员，@all 叫所有人"))
-        });
-        self.agents.panel.composer_events = Some(cx.subscribe_in(
-            &composer,
-            window,
-            |this, _, event, window, cx| {
-                if let gpui_component::input::InputEvent::PressEnter { shift: false, .. } = event {
-                    this.send_room_message(window, cx);
-                }
-            },
-        ));
-        composer.update(cx, |field, cx| field.focus(window, cx));
-        self.agents.panel.composer = Some(composer);
-        self.fetch_room_log(id);
         cx.notify();
     }
 
@@ -1590,6 +2095,12 @@ impl Desktop {
                 params["clone_from"] = json!(default.name);
             }
         }
+        // Its own persona, so it does not introduce itself as the default.
+        params["soul"] = json!(self.soul_for(
+            &name,
+            meta["title"].as_str().unwrap_or_default(),
+            meta["description"].as_str().unwrap_or_default(),
+        ));
         self.agents.panel.error = None;
         self.agents.panel.busy = self.call(
             "profiles.create",
@@ -1773,10 +2284,13 @@ impl Desktop {
     }
 
     pub(super) fn send_room_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Selection::Room(id) = self.agents.panel.selection.clone() else {
+        let Some(id) = self.active_room() else {
             return;
         };
-        let Some(composer) = self.agents.panel.composer.clone() else {
+        if self.agents.room_ui.room != id {
+            return;
+        }
+        let Some(composer) = self.agents.room_ui.composer.clone() else {
             return;
         };
         let text = composer.read(cx).value().trim().to_owned();
@@ -1797,10 +2311,58 @@ impl Desktop {
     }
 
     pub(super) fn stop_room(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.agents.panel.busy = self.call(
+        self.agents.room_ui.busy = self.call(
             "groups.stop",
             json!({"room_id": id, "cancel_id": uuid::Uuid::new_v4().simple().to_string()}),
             Call::Agents(AgentCall::RoomAction(id.to_owned())),
+        );
+        cx.notify();
+    }
+
+    pub(super) fn continue_room(&mut self, id: &str, discussion: &str, cx: &mut Context<Self>) {
+        if self.agents.continuing.contains(discussion) {
+            return;
+        }
+        let sent = self.call(
+            "groups.continue",
+            json!({"room_id": id, "discussion_event_id": discussion}),
+            Call::Agents(AgentCall::Continue {
+                room: id.to_owned(),
+                discussion: discussion.to_owned(),
+            }),
+        );
+        if sent {
+            self.agents.continuing.insert(discussion.to_owned());
+        }
+        cx.notify();
+    }
+
+    /// Answers a member's approval request, or retries a failed turn.
+    pub(super) fn answer_room_action(
+        &mut self,
+        id: &str,
+        action: &Value,
+        choice: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut params = json!({
+            "room_id": id,
+            "member_id": action["member_id"],
+            "task_id": action["task_id"],
+            "execution_generation": action["execution_generation"],
+        });
+        let method = match choice {
+            Some(choice) => {
+                params["choice"] = json!(choice);
+                params["request_id"] = action["request_id"].clone();
+                "groups.approve"
+            }
+            None => "groups.retry",
+        };
+        self.agents.room_ui.busy = self.call(
+            method,
+            params,
+            Call::Agents(AgentCall::Approve(id.to_owned())),
         );
         cx.notify();
     }
@@ -1816,16 +2378,18 @@ impl Desktop {
             .room(id)
             .map(|room| room.name.clone())
             .unwrap_or_default();
-        self.agents.panel.rename = Some(cx.new(|cx| {
+        let field = cx.new(|cx| {
             let mut state = gpui_component::input::InputState::new(window, cx);
             state.set_value(current, window, cx);
             state
-        }));
+        });
+        field.update(cx, |field, cx| field.focus(window, cx));
+        self.agents.room_ui.rename = Some(field);
         cx.notify();
     }
 
     pub(super) fn submit_room_rename(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(field) = self.agents.panel.rename.take() else {
+        let Some(field) = self.agents.room_ui.rename.take() else {
             return;
         };
         let name = field.read(cx).value().trim().to_owned();
@@ -1833,7 +2397,7 @@ impl Desktop {
             cx.notify();
             return;
         }
-        self.agents.panel.busy = self.call(
+        self.agents.room_ui.busy = self.call(
             "groups.rename",
             json!({"room_id": id, "event_id": uuid::Uuid::new_v4().simple().to_string(), "name": name}),
             Call::Agents(AgentCall::RoomAction(id.to_owned())),
@@ -1842,17 +2406,358 @@ impl Desktop {
     }
 
     pub(super) fn disband_room(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.agents.panel.confirm_disband {
-            self.agents.panel.confirm_disband = true;
+        if !self.agents.room_ui.confirm_disband {
+            self.agents.room_ui.confirm_disband = true;
             cx.notify();
             return;
         }
-        self.agents.panel.busy = self.call(
+        self.agents.room_ui.busy = self.call(
             "groups.disband",
             json!({"room_id": id}),
             Call::Agents(AgentCall::RoomAction(id.to_owned())),
         );
         cx.notify();
+    }
+
+    // ── Group settings ──────────────────────────────────────────────────
+
+    pub(super) fn toggle_room_settings(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agents.room_ui.settings.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let state = self.agents.states.get(id).cloned().unwrap_or_default();
+        let purpose = cx.new(|cx| {
+            let mut field = gpui_component::input::InputState::new(window, cx)
+                .placeholder(tr("用一句话说明这个群聊的用途"));
+            field.set_value(state.purpose.clone(), window, cx);
+            field
+        });
+        let notes = cx.new(|cx| {
+            let mut field = gpui_component::input::TextareaState::new(window, cx)
+                .placeholder(tr("每位成员都应记住的事项"));
+            field.set_value(state.notes.clone(), window, cx);
+            field
+        });
+        let lead = Some(state.lead.clone())
+            .filter(|lead| !lead.is_empty())
+            .or_else(|| {
+                self.agents
+                    .room(id)
+                    .and_then(|room| room.members.first())
+                    .map(|member| member.member_id.clone())
+            })
+            .unwrap_or_default();
+        self.agents.room_ui.settings = Some(RoomSettings {
+            routing: state.routing.clone(),
+            lead,
+            purpose,
+            notes,
+        });
+        self.agents.room_ui.rename = None;
+        self.agents.room_ui.confirm_disband = false;
+        cx.notify();
+    }
+
+    pub(super) fn save_room_settings(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(settings) = self.agents.room_ui.settings.as_ref() else {
+            return;
+        };
+        if self.agents.room_ui.busy {
+            return;
+        }
+        let purpose = settings.purpose.read(cx).value().trim().to_owned();
+        let notes = settings.notes.read(cx).value().trim().to_owned();
+        if purpose.chars().count() > PURPOSE_LIMIT {
+            self.agents.room_ui.error = Some(tr("用途最多 500 个字").into());
+            cx.notify();
+            return;
+        }
+        if notes.len() > NOTES_LIMIT {
+            self.agents.room_ui.error = Some(tr("共享笔记最多 4 KB").into());
+            cx.notify();
+            return;
+        }
+        let mut params = json!({
+            "room_id": id,
+            "event_id": uuid::Uuid::new_v4().simple().to_string(),
+            "purpose": purpose,
+            "notes": notes,
+            "routing": settings.routing,
+        });
+        if settings.routing == "lead" {
+            params["lead_member_id"] = json!(settings.lead);
+        }
+        self.agents.room_ui.error = None;
+        self.agents.room_ui.busy = self.call(
+            "groups.context",
+            params,
+            Call::Agents(AgentCall::Context(id.to_owned())),
+        );
+        cx.notify();
+    }
+
+    // ── Group chat tabs ─────────────────────────────────────────────────
+
+    /// The group chat the active tab shows.
+    pub(super) fn active_room(&self) -> Option<String> {
+        let workspace = self.workspace()?;
+        let active = workspace.active_tab.as_deref()?;
+        workspace
+            .tabs
+            .iter()
+            .find(|tab| tab.id == active)
+            .and_then(|tab| tab.room_id())
+            .map(str::to_owned)
+    }
+
+    /// Opens a group chat in a tab of its own, like any chat.
+    pub(super) fn open_room(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_agents(window, cx);
+        let name = self
+            .agents
+            .room(id)
+            .map(|room| room.name.clone())
+            .unwrap_or_else(|| tr("群聊").to_owned());
+        let profile = self.active_profile().to_owned();
+        let tab = crate::settings::ChatTab::room(id, &name, &profile);
+        let tab_id = tab.id.clone();
+        let workspace = self.workspace_mut();
+        if !workspace.tabs.iter().any(|existing| existing.id == tab_id) {
+            workspace.tabs.push(tab);
+        }
+        self.select_tab(&tab_id, window, cx);
+    }
+
+    /// Called when a room tab becomes active.
+    pub(super) fn enter_room(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_room_composer(id, window, cx);
+        if let Some(composer) = self.agents.room_ui.composer.clone() {
+            composer.update(cx, |field, cx| field.focus(window, cx));
+        }
+        self.fetch_room_log(id);
+        self.fetch_room_state(id);
+        self.mark_room_seen(id, cx);
+    }
+
+    pub(super) fn ensure_room_composer(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agents.room_ui.room == id && self.agents.room_ui.composer.is_some() {
+            return;
+        }
+        let composer = cx.new(|cx| {
+            gpui_component::input::InputState::new(window, cx)
+                .placeholder(tr("发消息，用 @ 点名某个成员，@all 叫所有人"))
+        });
+        let events = cx.subscribe_in(&composer, window, |this, _, event, window, cx| {
+            if let gpui_component::input::InputEvent::PressEnter { shift: false, .. } = event {
+                this.send_room_message(window, cx);
+            }
+        });
+        self.agents.room_ui = RoomUi {
+            room: id.to_owned(),
+            composer: Some(composer),
+            _composer_events: Some(events),
+            ..RoomUi::default()
+        };
+        if !self.agents.feeds.contains_key(id) {
+            self.fetch_room_log(id);
+            self.fetch_room_state(id);
+        }
+    }
+
+    pub(super) fn fetch_room_state(&mut self, id: &str) {
+        self.call(
+            "groups.state",
+            json!({"room_id": id}),
+            Call::Agents(AgentCall::State(id.to_owned())),
+        );
+    }
+
+    /// Keeps room tabs' titles current and closes the tabs of rooms that are gone.
+    fn sync_room_tabs(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let rooms: HashMap<String, String> = self
+            .agents
+            .rooms
+            .iter()
+            .map(|room| (room.id.clone(), room.name.clone()))
+            .collect();
+        let Some(workspace) = self.workspace() else {
+            return;
+        };
+        let gone: Vec<String> = workspace
+            .tabs
+            .iter()
+            .filter(|tab| tab.room_id().is_some_and(|id| !rooms.contains_key(id)))
+            .map(|tab| tab.id.clone())
+            .collect();
+        let renamed = workspace.tabs.iter().any(|tab| {
+            tab.room_id()
+                .and_then(|id| rooms.get(id))
+                .is_some_and(|name| name != &tab.title)
+        });
+        if renamed {
+            for tab in &mut self.workspace_mut().tabs {
+                if let Some(name) = tab.room_id().and_then(|id| rooms.get(id)) {
+                    tab.title = name.clone();
+                }
+            }
+            self.persist(cx);
+        }
+        if let Some(window) = window {
+            for tab in gone {
+                self.close_chat_tabs(&tab, super::TabClose::Current, window, cx);
+            }
+        }
+        // A room tab restored at launch rendered before the gateway answered, so its first fetch went nowhere.
+        if let Some(id) = self.active_room().filter(|id| rooms.contains_key(id))
+            && self
+                .agents
+                .feeds
+                .get(&id)
+                .is_none_or(|feed| !feed.loading && feed.cursor == 0 && feed.events.is_empty())
+        {
+            self.fetch_room_log(&id);
+            self.fetch_room_state(&id);
+        }
+        let latest: Vec<(String, u64)> = self
+            .agents
+            .rooms
+            .iter()
+            .map(|room| (room.id.clone(), room.latest_seq))
+            .collect();
+        let seen = &mut self.workspace_mut().room_seen;
+        let mut changed = false;
+        for (id, seq) in latest {
+            if !seen.contains_key(&id) {
+                seen.insert(id, seq);
+                changed = true;
+            }
+        }
+        seen.retain(|id, _| rooms.contains_key(id));
+        if changed {
+            self.persist(cx);
+        }
+    }
+
+    pub(super) fn mark_room_seen(&mut self, id: &str, cx: &mut Context<Self>) {
+        let latest = self
+            .agents
+            .room(id)
+            .map(|room| room.latest_seq)
+            .into_iter()
+            .chain(self.agents.feeds.get(id).map(|feed| feed.cursor))
+            .max()
+            .unwrap_or_default();
+        let seen = self
+            .workspace_mut()
+            .room_seen
+            .entry(id.to_owned())
+            .or_default();
+        if *seen < latest {
+            *seen = latest;
+            self.persist(cx);
+        }
+    }
+
+    /// An agent's Bot Chat counts as read up to now the first time it is seen,
+    /// and whenever its tab is open.
+    fn seed_agent_seen(&mut self, cx: &mut Context<Self>) {
+        let current = self.current_bot_chat();
+        let rows: Vec<(String, f64)> = self
+            .agents
+            .roster
+            .iter()
+            .filter(|agent| agent.enlisted)
+            .map(|agent| (agent.name.clone(), agent.last_active))
+            .collect();
+        let seen = &mut self.workspace_mut().agent_seen;
+        let mut changed = false;
+        for (name, active) in rows {
+            let entry = seen.entry(name.clone()).or_insert_with(|| {
+                changed = true;
+                active
+            });
+            if (current.as_deref() == Some(name.as_str()) || *entry > active) && *entry != active {
+                *entry = active;
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist(cx);
+        }
+    }
+
+    pub(super) fn mark_agent_seen(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(active) = self.agents.agent(name).map(|agent| agent.last_active) else {
+            return;
+        };
+        let seen = self
+            .workspace_mut()
+            .agent_seen
+            .entry(name.to_owned())
+            .or_default();
+        if *seen < active {
+            *seen = active;
+            self.persist(cx);
+        }
+    }
+
+    pub(super) fn agent_activity(&self, agent: &Agent) -> Option<Activity> {
+        let session = agent
+            .chat_tip
+            .iter()
+            .chain(agent.chat.iter())
+            .find_map(|id| self.sessions.get(id));
+        if session.is_some_and(|session| !session.prompts.is_empty()) {
+            return Some(Activity::NeedsYou);
+        }
+        if agent.working
+            || self.agent_opening(&agent.name)
+            || session.is_some_and(|session| session.running)
+        {
+            return Some(Activity::Working);
+        }
+        let current = self.current_bot_chat();
+        let seen = self
+            .workspace()
+            .and_then(|workspace| workspace.agent_seen.get(&agent.name).copied())
+            .unwrap_or(agent.last_active);
+        (current.as_deref() != Some(agent.name.as_str()) && agent.last_active > seen + 0.5)
+            .then_some(Activity::Unread)
+    }
+
+    pub(super) fn room_activity(&self, room: &Room) -> Option<Activity> {
+        let state = self.agents.states.get(&room.id);
+        if state.is_some_and(|state| state.approvals().next().is_some()) {
+            return Some(Activity::NeedsYou);
+        }
+        if state.is_some_and(RoomState::failed) {
+            return Some(Activity::Failed);
+        }
+        let live = self
+            .agents
+            .feeds
+            .get(&room.id)
+            .is_some_and(|feed| !replying(&feed.events).is_empty());
+        if live || state.is_some_and(|state| state.working) {
+            return Some(Activity::Working);
+        }
+        let seen = self
+            .workspace()
+            .and_then(|workspace| workspace.room_seen.get(&room.id).copied())
+            .unwrap_or(room.latest_seq);
+        (self.active_room().as_deref() != Some(room.id.as_str()) && room.latest_seq > seen)
+            .then_some(Activity::Unread)
     }
 }
 
@@ -2064,6 +2969,155 @@ mod tests {
         let mut all = events.clone();
         all.push(settled);
         assert!(replying(&all).is_empty());
+    }
+
+    fn event(seq: u64, kind: &str, payload: Value) -> RoomEvent {
+        let mut wire =
+            json!({"seq": seq, "kind": kind, "actor": {"kind": "gateway"}, "payload": payload});
+        if kind == "message.user" {
+            wire["event_id"] = wire["payload"]["thread_id"].clone();
+        }
+        RoomEvent::from_wire(&wire, None).unwrap()
+    }
+
+    #[test]
+    fn pauses_count_messages_and_retire_like_official() {
+        let member = |seq, d: &str| {
+            event(
+                seq,
+                "message.member",
+                json!({"member_id": "a", "text": "x", "discussion_event_id": d, "thread_id": d}),
+            )
+        };
+        let bounded = |seq, d: &str| {
+            event(
+                seq,
+                "room.activity",
+                json!({"status": "bounded", "reason_code": "max_rounds", "thread_id": d, "discussion_event_id": d}),
+            )
+        };
+        let mut events = vec![
+            event(1, "message.user", json!({"text": "go", "thread_id": "d1"})),
+            member(2, "d1"),
+            member(3, "d1"),
+            bounded(4, "d1"),
+        ];
+        assert_eq!(events[3].line, Some(Line::Paused));
+        let pauses = paused_discussions(&events, 5);
+        assert_eq!(
+            pauses[&4],
+            Pause {
+                count: 2,
+                actionable: true
+            }
+        );
+        // A Continue retires that pause; the next cap counts on from there.
+        events.push(event(
+            5,
+            "room.continued",
+            json!({"discussion_event_id": "d1", "thread_id": "d1", "grant": 1}),
+        ));
+        events.push(member(6, "d1"));
+        events.push(bounded(7, "d1"));
+        let pauses = paused_discussions(&events, 5);
+        assert!(!pauses[&4].actionable);
+        assert_eq!(
+            pauses[&7],
+            Pause {
+                count: 3,
+                actionable: true
+            }
+        );
+        // Out of Continues.
+        assert!(!paused_discussions(&events, 1)[&7].actionable);
+        // A newer message in the thread fences it.
+        events.push(event(
+            8,
+            "message.user",
+            json!({"text": "new", "thread_id": "d1"}),
+        ));
+        assert!(!paused_discussions(&events, 5)[&7].actionable);
+    }
+
+    #[test]
+    fn routing_events_name_members() {
+        let room = Room::from_wire(&json!({
+            "room_id": "r", "name": "Team",
+            "members": [
+                {"member_id": "ops", "profile": "ops", "handle": "ops", "display_name": "Ops"},
+                {"member_id": "res", "profile": "res", "handle": "res", "display_name": "Res"},
+            ],
+        }))
+        .unwrap();
+        let line = |payload: Value, kind: &str| {
+            RoomEvent::from_wire(
+                &json!({"seq": 1, "kind": kind, "payload": payload}),
+                Some(&room),
+            )
+            .unwrap()
+            .line
+        };
+        assert_eq!(
+            line(
+                json!({"member_ids": ["ops"], "everyone": false, "fallback": false}),
+                "room.routed"
+            ),
+            Some(Line::Status("已分配给 Ops".into()))
+        );
+        assert_eq!(
+            line(
+                json!({"member_ids": [], "everyone": true, "fallback": true}),
+                "room.routed"
+            ),
+            Some(Line::Status("无法确定由谁回答，所以所有人都会回答".into()))
+        );
+        assert_eq!(
+            line(
+                json!({"lead_member_id": "ops", "member_ids": ["res"]}),
+                "room.assignment"
+            ),
+            Some(Line::Status("Ops 把这条交给了 Res".into()))
+        );
+    }
+
+    #[test]
+    fn room_state_reads_context_and_driver() {
+        let state = RoomState::from_wire(&json!({
+            "context": {"purpose": "Ship", "notes": "", "routing": "auto", "lead_member_id": ""},
+            "driver_status": {"working": true, "pending_actions": [{"kind": "approval", "member_id": "ops"}],
+                "max_continues": 5, "routing_modes": ["everyone", "lead", "auto"]},
+        }));
+        assert_eq!(state.routing, "auto");
+        assert!(state.working);
+        assert_eq!(state.approvals().count(), 1);
+        assert!(!state.failed());
+        let old = RoomState::from_wire(&json!({"context": {}, "driver_status": {}}));
+        assert_eq!(old.routing, "everyone");
+        assert_eq!(old.routing_modes, ["everyone", "lead"]);
+    }
+
+    #[test]
+    fn soul_matches_official_identity() {
+        assert_eq!(
+            compose_soul("research", "Research Buddy", "Finds sources", None),
+            "# Research Buddy\n\n**Role:** Research Buddy\n**Mission:** Finds sources\n\nYou are Research Buddy, a persistent named agent (profile `research`) on this machine.\nYou keep your own memory, skills, and conversation history across sessions."
+        );
+        let plain = compose_soul("ops", "", "", None);
+        assert!(plain.starts_with("# ops\n\n\nYou are ops,"));
+        let mate = agent("research", Some("Research Buddy"));
+        let with = compose_soul("ops", "", "", Some(("ops", &[&mate])));
+        assert!(with.contains("## Messaging other agents"));
+        assert!(with.contains("Message from \u{1F916} ops (@ops)"));
+        assert!(with.ends_with("- `research`"));
+    }
+
+    #[test]
+    fn room_tabs_are_not_drafts() {
+        let tab = crate::settings::ChatTab::room("room-1", "Team", "default");
+        assert_eq!(tab.room_id(), Some("room-1"));
+        assert!(!tab.is_draft());
+        assert_eq!(tab.display_title(), "Team");
+        assert!(crate::settings::ChatTab::draft().is_draft());
     }
 
     #[test]

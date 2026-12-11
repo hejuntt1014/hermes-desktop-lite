@@ -554,10 +554,25 @@ impl Render for Desktop {
         });
         let settings = connecting.then(|| self.gateway_settings(window, cx));
         let showing_chat = !connecting;
-        let content = showing_chat.then(|| self.chat_transcript.clone().cached(
-            gpui::StyleRefinement::default().flex_1().min_h_0().min_w_0()
-        ));
-        let composer = showing_chat.then(|| self.composer_panel(window, cx));
+        let room = showing_chat.then(|| self.active_room()).flatten();
+        if let Some(room) = &room {
+            self.ensure_room_composer(room, window, cx);
+        }
+        let chat_header = showing_chat
+            .then(|| room.is_none().then(|| self.bot_chat_header(cx)).flatten())
+            .flatten();
+        let content = showing_chat.then(|| match &room {
+            Some(room) => self.room_main(room, window, cx).into_any_element(),
+            None => self
+                .chat_transcript
+                .clone()
+                .cached(gpui::StyleRefinement::default().flex_1().min_h_0().min_w_0())
+                .into_any_element(),
+        });
+        let composer = showing_chat.then(|| match &room {
+            Some(room) => self.room_composer(room, window, cx),
+            None => self.composer_panel(window, cx),
+        });
         let pet_layer = (showing_chat && !self.control_panel_open()).then(|| self.pane_pet.clone());
         let snow_on = |surface| winter.then(|| crate::ambience::anchor(surface));
         let page = div()
@@ -791,9 +806,32 @@ impl Render for Desktop {
                                         }),
                                     ))
                             }))
+                            .children(self.notice.as_ref().map(|notice| {
+                                div()
+                                    .flex_none()
+                                    .px_4()
+                                    .py_1()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .bg(rgb(0xf2f4f7))
+                                    .border_b_1()
+                                    .border_color(rgb(LINE))
+                                    .text_color(ink(SECONDARY))
+                                    .text_sm()
+                                    .child(div().size(px(6.)).flex_none().rounded_full().bg(rgb(MUTED)))
+                                    .child(div().flex_1().child(notice.clone()))
+                                    .child(control("dismiss-notice", tr("知道了")).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.notice = None;
+                                            cx.notify();
+                                        }),
+                                    ))
+                            }))
                             .children(settings)
                             .when(showing_chat, |this| {
-                                this.children(content)
+                                this.children(chat_header)
+                                    .children(content)
                                     .children(composer)
                                     .children(
                                         self.transcript_find

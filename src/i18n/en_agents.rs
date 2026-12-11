@@ -65,9 +65,6 @@ pub(super) fn translate(source: &str) -> &str {
         "Bot Chat 不会重开新会话，正在压缩上下文…" => {
             "Bot Chat doesn't start over, so I'm compacting it instead…"
         }
-        "Bot Chat 不会重开新会话，已改为压缩上下文" => {
-            "Bot Chat doesn't start over, so it was compacted instead"
-        }
         "Bot Chat 不会重开新会话，连上后可以用 /compact 压缩上下文" => {
             "Bot Chat doesn't start over. Once connected, use /compact to compact it"
         }
@@ -102,6 +99,44 @@ pub(super) fn translate(source: &str) -> &str {
         "群聊已创建" => "Group created",
         "成员已更新" => "Members updated",
         "已请求停止" => "Stop requested",
+        "已继续" => "Continued",
+        "群聊设置已更新" => "Group settings updated",
+        "无法确定由谁回答，所以所有人都会回答" => {
+            "Couldn't tell who should answer, so everyone will"
+        }
+        "已分配给所有人" => "Assigned to everyone",
+        "、" => ", ",
+        "需要你处理" => "Needs you",
+        "有成员失败" => "A member failed",
+        "工作中" => "Working",
+        "有新消息" => "New messages",
+        "用途最多 500 个字" => "The purpose can be 500 characters at most",
+        "共享笔记最多 4 KB" => "Shared notes can be 4 KB at most",
+        "用一句话说明这个群聊的用途" => "Say in one line what this group is for",
+        "每位成员都应记住的事项" => "Things every member should remember",
+        "这个聊天不会重置：Bot Chat 是一段连续的对话，已改为压缩上下文" => {
+            "This chat never resets. Bot Chat is one continuous conversation, so it was compacted instead"
+        }
+        "智能体详情" => "Agent details",
+        "群聊设置" => "Group settings",
+        "继续中…" => "Continuing…",
+        "所有人回答" => "Everyone answers",
+        "和现在一样，每位成员都轮流回答。" => {
+            "Same as now: every member answers in turn."
+        }
+        "自动选择回答者" => "Pick who answers automatically",
+        "一次快速的模型调用会判断消息是发给谁的。@提及仍直接发给你点名的人。" => {
+            "A quick model call decides who the message is for. @mentions still go straight to the people you name."
+        }
+        "负责人" => "Lead",
+        "由负责人决定谁来处理；@提及和 @everyone 仍直接发给对应成员。" => {
+            "The lead decides who handles it. @mentions and @everyone still go straight to those members."
+        }
+        "没有点名的消息由谁回答" => "Who answers a message that names nobody",
+        "用途" => "Purpose",
+        "共享笔记" => "Shared notes",
+        "发送中…" => "Sending…",
+        "这个智能体的 Bot Chat" => "This agent's Bot Chat",
         _ => source,
     }
 }

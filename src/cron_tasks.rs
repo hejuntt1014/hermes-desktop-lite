@@ -462,9 +462,15 @@ impl Desktop {
         let prompt = job
             .and_then(|job| job.prompt.as_deref())
             .unwrap_or_default();
+        // An agent's own routine reports into its Bot Chat, as on the
+        // official desktop.
+        let agent_profile = self
+            .agents
+            .agent(&self.cron.profile)
+            .is_some_and(|agent| agent.enlisted && !agent.is_default);
         let deliver = job
             .and_then(|job| job.deliver.as_deref())
-            .unwrap_or("local");
+            .unwrap_or(if agent_profile { "bot-chat" } else { "local" });
         let editor = CronEditor {
             id: job.map(|job| job.id.clone()),
             name: cx.new(|cx| InputState::new(window, cx).default_value(name.to_owned())),

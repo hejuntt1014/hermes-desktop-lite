@@ -194,7 +194,7 @@ impl Desktop {
         } else if let Some(tab) = workspace
             .tabs
             .iter()
-            .find(|tab| tab.id == key && tab.session.is_none())
+            .find(|tab| tab.id == key && tab.is_draft())
             && !self
                 .pending
                 .values()

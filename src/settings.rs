@@ -451,6 +451,12 @@ pub struct Workspace {
     pub cron_expanded: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub agents_collapsed: bool,
+    /// The last activity seen in each agent's Bot Chat and each group chat,
+    /// so the sidebar can mark what is new.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_seen: BTreeMap<String, f64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub room_seen: BTreeMap<String, u64>,
     pub pending_submissions: BTreeMap<String, Prepared>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub followups: BTreeMap<String, Vec<Prepared>>,
@@ -531,13 +537,34 @@ pub struct ChatTab {
     pub profile: String,
 }
 
+const ROOM_TAB: &str = "room:";
+
 impl ChatTab {
     pub fn display_title(&self) -> &str {
-        if self.session.is_none() {
+        if self.session.is_none() && self.room_id().is_none() {
             tr("新会话")
         } else {
             &self.title
         }
+    }
+
+    /// A tab showing a gateway group chat rather than a session.
+    pub fn room(id: &str, name: &str, profile: &str) -> Self {
+        Self {
+            id: format!("{ROOM_TAB}{id}"),
+            session: None,
+            title: name.to_owned(),
+            profile: profile.to_owned(),
+        }
+    }
+
+    pub fn room_id(&self) -> Option<&str> {
+        self.id.strip_prefix(ROOM_TAB).filter(|_| self.session.is_none())
+    }
+
+    /// A tab the composer can type a new chat into.
+    pub fn is_draft(&self) -> bool {
+        self.session.is_none() && self.room_id().is_none()
     }
 
     pub fn draft() -> Self {
@@ -557,7 +584,7 @@ impl Workspace {
             .tabs
             .iter()
             .find(|tab| {
-                tab.session.is_none()
+                tab.is_draft()
                     && !self.drafts.contains_key(&tab.id)
                     && !self.draft_files.contains_key(&tab.id)
                     && !self.draft_launch.contains_key(&tab.id)
@@ -576,6 +603,7 @@ impl Workspace {
 
     pub fn remember_closed(&mut self, tab: ChatTab) {
         if tab.session.is_some()
+            || tab.room_id().is_some()
             || self.drafts.contains_key(&tab.id)
             || self.draft_files.contains_key(&tab.id)
             || self.draft_launch.contains_key(&tab.id)
@@ -601,7 +629,7 @@ impl Workspace {
             let index = self
                 .tabs
                 .iter()
-                .position(|tab| tab.session.is_none())
+                .position(ChatTab::is_draft)
                 .unwrap_or_else(|| {
                     self.tabs.push(ChatTab::draft());
                     self.tabs.len() - 1

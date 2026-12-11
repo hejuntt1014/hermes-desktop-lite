@@ -351,6 +351,8 @@ pub struct Desktop {
     status: &'static str,
     gateway_version: Option<String>,
     banner: Option<SharedString>,
+    /// A neutral note above the transcript, for news that is not a problem.
+    notice: Option<SharedString>,
     pet_build: Option<pet_controller::ArtKey>,
     chat_transcript: Entity<view::ChatTranscript>,
     pane_pet: Entity<pet_view::PanePet>,
@@ -481,6 +483,7 @@ impl Desktop {
             gateway_panel,
             settings,
             banner,
+            notice: None,
             gateway: None,
             connection: None,
             device: Default::default(),
@@ -991,7 +994,9 @@ impl Desktop {
             self.reset_scroll();
             self.stage_reading_restore();
         }
-        if let Some(key) = tab.session {
+        if let Some(room) = tab.room_id() {
+            self.enter_room(room, window, cx);
+        } else if let Some(key) = tab.session {
             self.prefetch_history(&key, cx);
             self.attach(&key, false);
             if !unchanged {
@@ -1003,6 +1008,9 @@ impl Desktop {
             self.sync_list();
             if self.pending_reading.is_some() {
                 self.older_history(cx);
+            }
+            if let Some(agent) = self.agents.chat_owner(&key).map(str::to_owned) {
+                self.mark_agent_seen(&agent, cx);
             }
         } else {
             self.composer
