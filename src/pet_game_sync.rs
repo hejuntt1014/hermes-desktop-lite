@@ -1,7 +1,8 @@
 //! The games the brain made live on the gateway next to the pet's sheet, in
-//! `pets/<slug>/games/<id>/` (`game.json` + `index.html`). Every device lists
-//! that folder now and then, fetches what changed into a local cache and
-//! drops what was deleted (`"gone": true`, so other devices hear of it).
+//! `pets/<slug>/games/<id>/` (`game.json`, `index.html` and whatever else the
+//! page loads). Every device lists that folder now and then, fetches the
+//! folders that changed into a local cache and drops what was deleted
+//! (`"gone": true`, so other devices hear of it).
 
 use std::{
     path::Path,
@@ -12,7 +13,12 @@ use std::{
 use gpui::Context;
 use serde_json::Value;
 
-use crate::{pet::PET_PROFILE, pet_games::{self, Game}};
+use crate::{
+    gateway::Gateway,
+    pet::PET_PROFILE,
+    pet_game_files::{self, DEPTH_MAX, FILES_MAX, FOLDER_MAX, LIB_PREFIX},
+    pet_games::{self, Game},
+};
 
 use super::Desktop;
 
@@ -40,9 +46,14 @@ fn load_cache(dir: &Path) -> Vec<Game> {
         .flatten()
         .filter_map(|entry| {
             let folder = entry.file_name().to_string_lossy().into_owned();
+            if folder.contains(".part-") {
+                return None;
+            }
             let manifest = std::fs::read_to_string(entry.path().join("game.json")).ok()?;
             let page = std::fs::read_to_string(entry.path().join("index.html")).ok()?;
-            Game::parse(&manifest, Arc::from(page), &folder, false)
+            let mut game = Game::parse(&manifest, Arc::from(page), &folder, false)?;
+            game.folder = Some(entry.path());
+            Some(game)
         })
         .collect();
     games.sort_by(|a, b| a.id.cmp(&b.id));
@@ -53,9 +64,79 @@ fn load_cache(dir: &Path) -> Vec<Game> {
 struct Fetched {
     /// Every game folder the gateway has (ids), when it could be listed.
     present: Vec<String>,
-    /// New or newer games: (id, manifest, page).
-    changed: Vec<(String, String, String)>,
+    /// New or newer games: (folder, manifest, page, its other files).
+    changed: Vec<(String, String, String, Vec<(String, Vec<u8>)>)>,
     gone: Vec<String>,
+}
+
+/// A game folder on the gateway: its page and every other file (paths
+/// relative to the folder), within the size and count limits. `game.json`
+/// is read on its own; hidden files and a stray `_lib/` are left out.
+async fn fetch_folder(gateway: &Gateway, root: &str) -> anyhow::Result<(String, Vec<(String, Vec<u8>)>)> {
+    let mut queue = vec![(String::new(), 0usize)];
+    let mut paths = Vec::new();
+    while let Some((relative, depth)) = queue.pop() {
+        let path = if relative.is_empty() { root.to_owned() } else { format!("{root}/{relative}") };
+        let listing = gateway.api(reqwest::Method::GET, "api/fs/list", &[("path", path), ("profile", PET_PROFILE.to_owned())], None).await?;
+        for entry in listing["entries"].as_array().into_iter().flatten() {
+            let Some(name) = entry["name"].as_str() else { continue };
+            let child = if relative.is_empty() { name.to_owned() } else { format!("{relative}/{name}") };
+            if pet_game_files::clean_path(&child).as_deref() != Some(child.as_str()) || format!("{child}/").starts_with(LIB_PREFIX) {
+                continue;
+            }
+            if entry["isDirectory"] == true {
+                if depth + 1 < DEPTH_MAX {
+                    queue.push((child, depth + 1));
+                }
+            } else if child != "game.json" {
+                paths.push(child);
+            }
+        }
+        anyhow::ensure!(paths.len() <= FILES_MAX, "more than {FILES_MAX} files");
+    }
+    anyhow::ensure!(paths.iter().any(|path| path == "index.html"), "no index.html");
+    let mut total = 0u64;
+    let mut page = String::new();
+    let mut files = Vec::new();
+    for path in paths {
+        let left = FOLDER_MAX.saturating_sub(total) as usize;
+        let bytes = gateway.workspace_preview_bytes(&format!("{root}/{path}"), "", PET_PROFILE, left, |_, _| {}).await?;
+        total += bytes.len() as u64;
+        if path == "index.html" {
+            page = String::from_utf8(bytes)?;
+        } else {
+            files.push((path, bytes));
+        }
+    }
+    anyhow::ensure!(!page.trim().is_empty(), "empty index.html");
+    Ok((page, files))
+}
+
+/// Replace this device's copy of a game folder in one step.
+fn store_folder(target: &Path, manifest: &str, page: &str, files: &[(String, Vec<u8>)]) -> std::io::Result<()> {
+    let parent = target.parent().ok_or(std::io::ErrorKind::NotFound)?;
+    let name = target.file_name().ok_or(std::io::ErrorKind::NotFound)?.to_string_lossy();
+    let staging = parent.join(format!("{name}.part-{}", uuid::Uuid::new_v4().simple()));
+    let written = (|| {
+        std::fs::create_dir_all(&staging)?;
+        std::fs::write(staging.join("game.json"), manifest)?;
+        std::fs::write(staging.join("index.html"), page)?;
+        for (path, bytes) in files {
+            let file = staging.join(path);
+            if let Some(folder) = file.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
+            std::fs::write(file, bytes)?;
+        }
+        if target.exists() {
+            std::fs::remove_dir_all(target)?;
+        }
+        std::fs::rename(&staging, target)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    written
 }
 
 impl Desktop {
@@ -134,8 +215,9 @@ impl Desktop {
                 if known.iter().any(|(id, version)| *id == stub.id && *version == stub.version) {
                     continue;
                 }
-                if let Ok(Some(page)) = gateway.read_text(&format!("{root}/{folder}/index.html"), PET_PROFILE).await {
-                    fetched.changed.push((folder, manifest, page));
+                match fetch_folder(&gateway, &format!("{root}/{folder}")).await {
+                    Ok((page, files)) => fetched.changed.push((folder, manifest, page, files)),
+                    Err(error) => eprintln!("pet game {folder} not fetched: {error:#}"),
                 }
             }
             anyhow::Ok((slug, fetched))
@@ -165,13 +247,13 @@ impl Desktop {
         let dir = self.pet_cache_dir("pet-games").map(|dir| dir.join(slug));
         let mut remote = std::mem::take(&mut self.pet.games.remote);
         remote.retain(|game| fetched.present.contains(&game.id) && !fetched.gone.contains(&game.id));
-        for (folder, manifest, page) in fetched.changed {
-            let Some(game) = Game::parse(&manifest, Arc::from(page.as_str()), &folder, false) else { continue };
+        for (folder, manifest, page, files) in fetched.changed {
+            let Some(mut game) = Game::parse(&manifest, Arc::from(page.as_str()), &folder, false) else { continue };
             if let Some(dir) = &dir {
-                let dir = dir.join(&game.id);
-                if std::fs::create_dir_all(&dir).is_ok() {
-                    let _ = std::fs::write(dir.join("game.json"), &manifest);
-                    let _ = std::fs::write(dir.join("index.html"), &page);
+                let target = dir.join(&game.id);
+                match store_folder(&target, &manifest, &page, &files) {
+                    Ok(()) => game.folder = Some(target),
+                    Err(error) => eprintln!("pet game {} not cached: {error:#}", game.id),
                 }
             }
             remote.retain(|known| known.id != game.id);

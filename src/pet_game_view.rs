@@ -142,7 +142,7 @@ enum Surface {
 /// Everything needed to build the page's web view (sendable to its thread).
 #[cfg(any(windows, target_os = "macos"))]
 struct Recipe {
-    page: Arc<str>,
+    assets: Arc<crate::pet_game_files::Assets>,
     bridge: String,
     inbox: Inbox,
     background: u32,
@@ -604,7 +604,7 @@ fn shadow() -> Vec<gpui::BoxShadow> {
 
 #[cfg(any(windows, target_os = "macos"))]
 fn build_view<W: wry::raw_window_handle::HasWindowHandle>(parent: &W, recipe: Recipe) -> anyhow::Result<(wry::WebView, wry::WebContext)> {
-    let Recipe { page, bridge, inbox, background, at, size: (width, height) } = recipe;
+    let Recipe { assets, bridge, inbox, background, at, size: (width, height) } = recipe;
     use wry::{
         Rect, WebViewBuilder,
         dpi::{LogicalPosition, LogicalSize},
@@ -614,19 +614,18 @@ fn build_view<W: wry::raw_window_handle::HasWindowHandle>(parent: &W, recipe: Re
     let mut context = wry::WebContext::new(Some(dir));
     let [r, g, b] = rgb(background);
     let builder = WebViewBuilder::new_with_web_context(&mut context)
-        .with_custom_protocol("petgame".into(), move |_, request| {
-            let path = request.uri().path();
-            let (status, body): (u16, std::borrow::Cow<'static, [u8]>) = if matches!(path, "" | "/" | "/index.html") {
-                (200, page.as_bytes().to_vec().into())
-            } else {
-                (404, b"not found".to_vec().into())
-            };
-            Response::builder()
-                .status(status)
-                .header(CONTENT_TYPE, "text/html; charset=utf-8")
-                .header("Content-Security-Policy", pet_games::CSP)
-                .body(body)
-                .unwrap_or_else(|_| Response::new(Vec::new().into()))
+        .with_asynchronous_custom_protocol("petgame".into(), move |_, request, responder| {
+            // Folder files and libraries may need the gateway or the network:
+            // answer off the web view's thread.
+            let assets = assets.clone();
+            let path = request.uri().path().to_owned();
+            let _ = std::thread::Builder::new().name("pet-game-file".into()).spawn(move || {
+                let response = match assets.get(&path) {
+                    Some((body, kind)) => Response::builder().status(200).header(CONTENT_TYPE, kind).body(body.into_owned()),
+                    None => Response::builder().status(404).header(CONTENT_TYPE, "text/plain").body(b"not found".to_vec()),
+                };
+                responder.respond(response.unwrap_or_else(|_| Response::new(Vec::new())));
+            });
         })
         .with_initialization_script(bridge)
         .with_ipc_handler(move |request| {
@@ -861,6 +860,15 @@ impl Desktop {
             .unwrap_or_default()
     }
 
+    /// What the page may load: its folder and the libraries (this device's
+    /// cache, then the gateway's shared copy, then CDNs).
+    fn pet_game_assets(&self, game: &Game, page: Arc<str>) -> crate::pet_game_files::Assets {
+        use crate::pet_game_files::{Assets, Libs};
+        let local = crate::settings::Settings::config_dir().ok().map(|dir| dir.join("pet-libs"));
+        let gateway = self.gateway.clone().map(|gateway| (gateway, self.runtime.clone(), format!("{}/.lib", self.pet_pets_root())));
+        Assets { page, folder: game.folder.clone(), libs: Arc::new(Libs::new(local, gateway)) }
+    }
+
     fn pet_game_bridge(&self, game: &Game, base: Option<&str>) -> String {
         let palette = self.pet_game_palette();
         let soul = self.settings.display.pet.souls.get(&self.pet_slug());
@@ -1018,7 +1026,7 @@ impl Desktop {
         let inbox = session.inbox.clone();
         #[cfg(any(windows, target_os = "macos"))]
         let recipe = Recipe {
-            page: game.page.clone(),
+            assets: Arc::new(self.pet_game_assets(&game, game.page.clone())),
             bridge: self.pet_game_bridge(&game, None),
             inbox,
             background: self.pet_game_palette().panel,
@@ -1060,9 +1068,11 @@ impl Desktop {
     /// No web view to embed: serve the page locally and open the browser.
     fn pet_game_in_browser(&mut self, mut session: Session, cx: &mut Context<Self>) -> bool {
         let game = session.game.clone();
-        let page = game.page.clone();
-        let bridge_for = |base: &str| pet_games::with_bridge(&page, &self.pet_game_bridge(&game, Some(base)));
-        match Server::start(bridge_for, session.inbox.clone()) {
+        let assets_for = |base: &str| {
+            let page = pet_games::with_bridge(&game.page, &self.pet_game_bridge(&game, Some(base)));
+            self.pet_game_assets(&game, Arc::from(page))
+        };
+        match Server::start(assets_for, session.inbox.clone()) {
             Ok(server) => {
                 cx.open_url(&server.url);
                 session.surface = Surface::Browser(server);

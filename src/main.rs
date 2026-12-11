@@ -36,6 +36,7 @@ mod pet_roam;
 mod pet_rules;
 mod pet_bundle;
 mod pet_games;
+mod pet_game_files;
 mod pet_game_server;
 mod reasoning;
 mod session;

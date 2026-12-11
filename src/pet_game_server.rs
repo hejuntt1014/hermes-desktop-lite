@@ -1,7 +1,10 @@
 //! A pet game in the default browser, for systems without a web view Lite
 //! can embed (Linux, or Windows without WebView2). A tiny HTTP server on
-//! 127.0.0.1 serves the page with its bridge under a random path; the page
-//! posts its messages back and long-polls for replies. Only std.
+//! 127.0.0.1 serves the game (its page with the bridge, its other files and
+//! the libraries it asks for) under a random path; the page posts its
+//! messages back and long-polls for replies. Only std.
+
+use crate::pet_game_files::Assets;
 
 use std::{
     collections::VecDeque,
@@ -18,7 +21,7 @@ use std::{
 pub type Inbox = Arc<Mutex<VecDeque<String>>>;
 
 struct Shared {
-    page: String,
+    assets: Assets,
     token: String,
     inbox: Inbox,
     outbox: Mutex<VecDeque<String>>,
@@ -35,15 +38,15 @@ pub struct Server {
 }
 
 impl Server {
-    /// Serve `page` (with its bridge already inlined by the caller once the
-    /// base address is known).
-    pub fn start(page: impl FnOnce(&str) -> String, inbox: Inbox) -> std::io::Result<Self> {
+    /// Serve the game `assets` builds (with the bridge already inlined in the
+    /// page by the caller once the base address is known).
+    pub fn start(assets: impl FnOnce(&str) -> Assets, inbox: Inbox) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
         let token = uuid::Uuid::new_v4().simple().to_string();
         let base = format!("http://127.0.0.1:{port}/{token}");
         let shared = Arc::new(Shared {
-            page: page(&base),
+            assets: assets(&base),
             token,
             inbox,
             outbox: Mutex::new(VecDeque::new()),
@@ -112,7 +115,6 @@ fn serve(stream: TcpStream, shared: &Shared) {
         return respond(&stream, "404 Not Found", "text/plain", b"not found");
     };
     match (method.as_str(), route) {
-        ("GET", "/" | "" | "/index.html") => respond(&stream, "200 OK", "text/html; charset=utf-8", shared.page.as_bytes()),
         ("POST", "/ipc") if length <= 64 * 1024 => {
             let mut body = vec![0; length];
             if reader.read_exact(&mut body).is_ok()
@@ -141,17 +143,27 @@ fn serve(stream: TcpStream, shared: &Shared) {
             shared.seen.lock().map(|mut seen| *seen = Instant::now()).ok();
             respond(&stream, "200 OK", "application/json", serde_json::Value::from(list).to_string().as_bytes());
         }
+        ("GET" | "HEAD", route) => match shared.assets.get(route) {
+            Some((body, kind)) if method == "HEAD" => respond_head(&stream, kind, body.len()),
+            Some((body, kind)) => respond(&stream, "200 OK", kind, &body),
+            None => respond(&stream, "404 Not Found", "text/plain", b"not found"),
+        },
         _ => respond(&stream, "404 Not Found", "text/plain", b"not found"),
     }
 }
 
 fn respond(mut stream: &TcpStream, status: &str, kind: &str, body: &[u8]) {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nContent-Security-Policy: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len(),
-        crate::pet_games::CSP
     );
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+fn respond_head(mut stream: &TcpStream, kind: &str, length: usize) {
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {length}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+    let _ = stream.write_all(head.as_bytes());
     let _ = stream.flush();
 }

@@ -1,19 +1,20 @@
-//! Games the pet plays with the owner. A game is one self-contained HTML page
-//! plus a small manifest (`game.json`). Lite ships a few; the brain writes
-//! more into `pets/<slug>/games/<id>/` on the gateway with its `pet-games`
-//! skill. A page talks to Lite only through the `pet` object the bridge
-//! script defines. Pure: no UI, no I/O.
+//! Games the pet plays with the owner. A game is a folder: a manifest
+//! (`game.json`), the page Lite opens (`index.html`) and any other files the
+//! page loads. Lite ships a few; the brain writes more into
+//! `pets/<slug>/games/<id>/` on the gateway with its `pet-games` skill. A
+//! page talks to Lite through the `pet` object the bridge script defines.
+//! Pure: no UI, no I/O.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub const SKILL_MD: &str = include_str!("../assets/pet/GAMES.md");
-/// Largest page Lite runs.
-pub const PAGE_MAX: usize = 1024 * 1024;
+/// Largest page Lite runs (the whole folder has the same limit).
+pub const PAGE_MAX: usize = crate::pet_game_files::FOLDER_MAX as usize;
 /// Largest `pet.save` record kept per game.
-pub const SAVE_MAX: usize = 16 * 1024;
+pub const SAVE_MAX: usize = 256 * 1024;
 /// Content size limits (logical px).
 const MIN_W: f32 = 320.;
 const MAX_W: f32 = 960.;
@@ -37,6 +38,9 @@ pub struct Game {
     /// replaces it).
     pub builtin: bool,
     pub page: Arc<str>,
+    /// This device's copy of the game's folder, for the files the page
+    /// loads besides itself (none for built-ins).
+    pub folder: Option<PathBuf>,
 }
 
 /// A game id: short lowercase ASCII, safe as a folder name.
@@ -99,6 +103,7 @@ impl Game {
             builtin,
             id: stub.id,
             page,
+            folder: None,
         })
     }
 
@@ -334,9 +339,6 @@ pub fn with_bridge(page: &str, bridge: &str) -> String {
     }
 }
 
-/// Only the page's own origin: no network, no outside scripts or images.
-pub const CSP: &str = "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; connect-src 'self'; form-action 'none'; frame-ancestors 'none'";
-
 // ---------------------------------------------------------------------------
 // What the brain hears
 // ---------------------------------------------------------------------------
@@ -377,12 +379,12 @@ pub fn errors_note(game: &Game, slug: &str, errors: &[String], english: bool) ->
     let errors = errors.join(" | ");
     if english {
         format!(
-            "Your game “{}” hit errors while your owner played it: {errors}. When you have a moment, fix $HERMES_HOME/pets/{slug}/games/{id}/index.html (pet-games skill) and raise \"version\" in its game.json by one.",
+            "Your game “{}” hit errors while your owner played it: {errors}. When you have a moment, fix the game in $HERMES_HOME/pets/{slug}/games/{id}/ (pet-games skill) and raise \"version\" in its game.json by one.",
             game.name(true)
         )
     } else {
         format!(
-            "你做的游戏「{}」在主人玩的时候报错了：{errors}。有空按 pet-games 技能修好 $HERMES_HOME/pets/{slug}/games/{id}/index.html，并把它 game.json 里的 version 加一。",
+            "你做的游戏「{}」在主人玩的时候报错了：{errors}。有空按 pet-games 技能修好 $HERMES_HOME/pets/{slug}/games/{id}/ 里的游戏，并把它 game.json 里的 version 加一。",
             game.name(false)
         )
     }
