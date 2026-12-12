@@ -535,6 +535,7 @@ impl Render for Desktop {
         self.schedule_cache_tick(cx);
         self.sync_mcp_scope(cx);
         self.sync_provider_scope(window, cx);
+        self.sync_skills_scope(window, cx);
         let winter = self.ambient_effect().is_some();
         crate::ambience::set_thinking(
             self.selected
