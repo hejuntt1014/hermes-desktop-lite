@@ -1,5 +1,39 @@
 pub(super) fn translate(source: &str) -> &str {
     match source {
+        "暂存" => "Stage",
+        "取消暂存" => "Unstage",
+        "还原…" => "Revert…",
+        "全部暂存" => "Stage all",
+        "全部取消暂存" => "Unstage all",
+        "全部还原…" => "Revert all…",
+        "确认还原" => "Revert file",
+        "确认全部还原" => "Revert all",
+        "还原整个仓库的全部变更？未跟踪的文件和文件夹会被删除，此操作无法撤销。" => {
+            "Discard all changes in this repository? Untracked files and folders will be deleted. This cannot be undone."
+        }
+        "提交变更…" => "Commit…",
+        "提交预览" => "Commit preview",
+        "仅显示部分提交预览" => "Only part of the commit preview is shown.",
+        "提交变更" => "Commit",
+        "请输入提交说明" => "Enter a commit message",
+        "没有已暂存的变更，将暂存并提交所有变更，包括未跟踪的文件。" => {
+            "Nothing is staged. All changes will be staged and committed, including untracked files."
+        }
+        "正在提交变更…" => "Committing…",
+        "已提交变更" => "Changes committed",
+        "仅提交已暂存的变更，不包含未跟踪的文件。" => "Only staged changes will be committed. Untracked files are excluded.",
+        "推送" => "Push",
+        "已推送分支" => "Branch pushed",
+        "创建拉取请求" => "Create pull request",
+        "已创建拉取请求" => "Pull request created",
+        "正在执行 Git 操作…" => "Running Git operation…",
+        "Git 操作失败" => "Git operation failed",
+        "无效的 Git 文件路径" => "Invalid Git file path",
+        "无法读取提交预览" => "Could not load the commit preview",
+        "当前分支已更改，请刷新后重试" => "The branch changed. Refresh and try again.",
+        "工作区变更已更新，请重新审查" => "The working tree changed. Review the changes again.",
+        "网关未返回有效的拉取请求链接" => "The gateway did not return a valid pull request link",
+        "网关未确认 Git 操作" => "The gateway did not confirm the Git operation",
         "项目" => "Projects",
         "已归档项目" => "Archived projects",
         "刷新项目" => "Refresh projects",
