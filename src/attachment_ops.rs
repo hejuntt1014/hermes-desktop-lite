@@ -152,6 +152,15 @@ impl Desktop {
     }
 
     pub(super) fn start_eager_attachment(&mut self, key: &str, cx: &mut Context<Self>) {
+        // Room files use groups.attachment.upload at send time.
+        if self.workspace().is_some_and(|ws| {
+            ws.tabs
+                .iter()
+                .chain(&ws.closed_tabs)
+                .any(|tab| tab.id == key && tab.room_id().is_some())
+        }) {
+            return;
+        }
         let Some(workspace) = self.workspace().filter(|_| self.out.is_some()) else {
             return;
         };

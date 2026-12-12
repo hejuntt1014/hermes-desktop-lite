@@ -44,6 +44,8 @@ mod cron_view;
 mod model_picker_view;
 #[path = "profile_editor_view.rs"]
 mod profile_editor_view;
+#[path = "projects_view.rs"]
+mod projects_view;
 #[path = "sidebar_list.rs"]
 mod sidebar_list;
 #[path = "sidebar_tree.rs"]
@@ -55,6 +57,8 @@ pub(super) use sidebar_list::SidebarList;
 mod chat_markdown;
 #[path = "composer_status.rs"]
 mod composer_status;
+#[path = "composer_controls.rs"]
+mod composer_controls;
 #[path = "composer_tools.rs"]
 mod composer_tools;
 #[path = "tab_view.rs"]
@@ -531,7 +535,11 @@ impl Render for ChatTranscript {
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.schedule_cache_tick(cx);
-        self.sync_mcp_scope(cx);
+        self.sync_mcp_scope(window, cx);
+        self.sync_provider_scope(window, cx);
+        self.sync_skills_scope(window, cx);
+        self.sync_toolsets_scope(window, cx);
+        self.sync_messaging_scope(window, cx);
         let winter = self.ambient_effect().is_some();
         crate::ambience::set_thinking(
             self.selected
@@ -558,6 +566,7 @@ impl Render for Desktop {
         if let Some(room) = &room {
             self.ensure_room_composer(room, window, cx);
         }
+        self.sync_screens(room.as_deref(), cx);
         let chat_header = showing_chat
             .then(|| room.is_none().then(|| self.bot_chat_header(cx)).flatten())
             .flatten();
@@ -608,7 +617,9 @@ impl Render for Desktop {
                     this.finish_pane_resize(cx);
                 }),
             )
-            .key_context(if self.queue_editor.is_some() {
+            .key_context(if self.agents.screens.sudo.is_some() {
+                "HermesLite HermesSessionDialog"
+            } else if self.queue_editor.is_some() {
                 "HermesLite HermesQueueEditOpen"
             } else if rewriting {
                 "HermesLite HermesRewriteOpen"
@@ -620,7 +631,11 @@ impl Render for Desktop {
                 "HermesLite HermesImagePreview"
             } else if self.settings_open {
                 "HermesLite HermesSettingsOpen"
-            } else if self.session_dialog.is_some() {
+            } else if self.session_dialog.is_some()
+                || self.session_import.is_some()
+                || self.projects.dialog.is_some()
+                || self.cwd_picker.is_some()
+            {
                 "HermesLite HermesSessionDialog"
             } else if self.profile_editor.open {
                 "HermesLite HermesProfilesOpen"
@@ -683,7 +698,10 @@ impl Render for Desktop {
             .on_action(
                 cx.listener(|this, _: &ToggleFiles, window, cx| this.toggle_files(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &CloseFiles, window, cx| this.close_files(window, cx)))
+            .on_action(cx.listener(|this, _: &CloseFiles, window, cx| this.escape_files(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::SaveWorkspaceFile, window, cx| {
+                this.save_file_edit(window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &ToggleSettings, window, cx| {
                     this.toggle_settings(window, cx)
@@ -833,6 +851,7 @@ impl Render for Desktop {
                                 this.children(chat_header)
                                     .children(content)
                                     .children(composer)
+                                    .children(self.terminal_pane(window, cx))
                                     .children(
                                         self.transcript_find
                                             .open
@@ -856,8 +875,16 @@ impl Render for Desktop {
             self.profile_editor_overlay(window, cx),
         ];
         let voice_notice = self.voice_stop_notice(cx);
+        // A gateway password request can arrive after another overlay opened.
+        // Keep the focused, masked field above it.
+        let dialog = self.session_dialog_overlay(window, cx);
+        let (dialog, sudo) = if self.agents.screens.sudo.is_some() {
+            (None, dialog)
+        } else {
+            (dialog, None)
+        };
         let upper = [
-            self.session_dialog_overlay(window, cx),
+            dialog,
             self.settings_overlay(window, cx),
             self.palette_element(window, cx),
             self.image_overlay(window, cx),
@@ -866,6 +893,7 @@ impl Render for Desktop {
             self.queue_editor_panel(window, cx),
             self.pet_generator_overlay(window, cx),
             self.pet_persona_overlay(window, cx),
+            sudo,
         ];
         // The front snow is painted over the whole desktop, dialogs included.
         crate::ambience::desktop_rendered(lower.iter().chain(&upper).any(Option::is_some));
@@ -1148,7 +1176,7 @@ impl Desktop {
                 )
             })
             .when(!connecting, |bar| {
-                let chrome_width = 37. * 5.
+                let chrome_width = 37. * if self.terminal_available() { 6. } else { 5. }
                     + 28.
                     + if client_chrome {
                         CAPTION_BUTTON_WIDTH * 3.
@@ -1181,6 +1209,20 @@ impl Desktop {
                         .on_click(
                             cx.listener(|this, _, window, cx| this.toggle_review(window, cx)),
                         ),
+                )
+            })
+            .when(!connecting && self.terminal_available(), |bar| {
+                let label = if self.gateway.as_ref().is_some_and(|gateway| gateway.is_local()) {
+                    tr("本地终端")
+                } else {
+                    tr("网关终端")
+                };
+                bar.child(
+                    chrome("title-terminal", svg_symbol(icons::TERMINAL, 16., MUTED))
+                        .aria_label(label)
+                        .when(self.terminal_open(), |button| button.bg(rgb(SELECTED)))
+                        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx))),
                 )
             })
             .child(
@@ -1252,6 +1294,9 @@ impl Desktop {
                             WindowControlArea::Min => window.minimize_window(),
                             WindowControlArea::Max => toggle_maximized(window),
                             WindowControlArea::Close => {
+                                if this.protect_file_edits(cx) {
+                                    return;
+                                }
                                 this.finish_pane_resize(cx);
                                 this.record_window(window);
                                 this.remember_reading();
@@ -2056,6 +2101,134 @@ impl Desktop {
         )
     }
 
+    fn draft_attachments(
+        &self,
+        files: &[std::path::PathBuf],
+        upload: Option<&crate::upload_progress::Display>,
+        may_edit_files: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        div()
+            .id("draft-attachments")
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .max_h(px(88.))
+            .overflow_y_scroll()
+            .px_2()
+            .pt_2()
+            .children(upload.filter(|upload| !files.contains(&upload.path)).map(|upload| upload_card(upload, cx)))
+            .children(files.iter().enumerate().map(|(index, path)| {
+                if let Some(upload) = upload.filter(|upload| &upload.path == path) {
+                    return upload_card(upload, cx).into_any_element();
+                }
+                let name = file_name(path);
+                let draft_session = self.selected.as_ref().and_then(|key| self.sessions.get(key));
+                let upload_error = draft_session.and_then(|session| session.draft_upload_errors.get(path));
+                let staged = draft_session.is_some_and(|session| session.staged_draft_files.contains_key(path));
+                let tooltip = SharedString::from(upload_error.cloned().unwrap_or_else(|| name.clone()));
+                let picture = is_image_file(path);
+                let thumbnail = self.media.draft_thumbnail(path);
+                let path = path.clone();
+                let chip = if picture {
+                    let image_path = path.clone();
+                    div().relative().flex_none().child(
+                        Button::new("preview-draft-image")
+                            .ghost()
+                            .compact()
+                            .h(px(38.))
+                            .pl(px(4.))
+                            .pr(px(if may_edit_files { 21. } else { 8. }))
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(rgb(0xdce4ef))
+                            .bg(rgba(0xffffffbb))
+                            .hover(|button| button.bg(rgb(0xecf3ff)).border_color(rgb(0xc8daf6)))
+                            .cursor_pointer()
+                            .when(!self.media.is_open(), |button| {
+                                button.tooltip(crate::i18n::format_text!(
+                                    "预览图片 · {name}",
+                                    "Preview image · {name}"
+                                ))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .w(px(37.))
+                                            .h(px(28.))
+                                            .flex_none()
+                                            .rounded(px(4.))
+                                            .bg(rgb(0xf0f3f8))
+                                            .overflow_hidden()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(if let Some(thumbnail) = thumbnail {
+                                                super::media_view::image_on_checkerboard(thumbnail)
+                                                    .into_any_element()
+                                            } else {
+                                                symbol(icons::PHOTO, 15.).into_any_element()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .max_w(px(139.))
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .text_color(ink(SECONDARY))
+                                            .child(name),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_draft_image(image_path.clone(), window, cx);
+                            })),
+                    )
+                } else {
+                    file_chip(name.into())
+                        .when(staged, |chip| chip.child(svg_symbol(icons::TASK_CHECK, 10., MUTED)))
+                        .children(upload_error.map(|_| div().flex_none().text_color(ink(DANGER)).child(tr("上传失败，发送时重试"))))
+                };
+                chip.id(("draft-file", index))
+                    .when(!picture, |chip| {
+                        chip.tooltip(move |window, cx| {
+                            Tooltip::new(tooltip.clone()).build(window, cx)
+                        })
+                    })
+                    .when(may_edit_files, |chip| {
+                        chip.child(
+                            div()
+                                .id("remove-file")
+                                .size(px(18.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(3.))
+                                .cursor_pointer()
+                                .when(picture, |button| {
+                                    button
+                                        .absolute()
+                                        .top(px(3.))
+                                        .right(px(3.))
+                                        .rounded_full()
+                                        .bg(rgba(0xffffffea))
+                                })
+                                .hover(|style| style.bg(rgb(0xdee7f5)))
+                                .child(svg_symbol(icons::TAB_CLOSE, 8., MUTED))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_file(&path, cx);
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            }))
+    }
+
     fn composer_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
         let session = self
@@ -2113,10 +2286,23 @@ impl Desktop {
             .unwrap_or_default();
         let workspace = session
             .filter(|session| !session.branch.is_empty() || !session.cwd.is_empty())
-            .map(|session| (session.branch.clone(), session.cwd.clone()));
+            .map(|session| (session.branch.clone(), session.cwd.clone()))
+            .or_else(|| {
+                if self.selected.is_some() {
+                    return None;
+                }
+                let cwd = self.active_workspace_scope()?.cwd;
+                (!cwd.is_empty()).then(|| (SharedString::default(), cwd))
+            });
+        let has_controls = !self.work_monitor.controls_unavailable
+            && session.is_some_and(|s| s.attached && s.controls.snapshot.present());
         let status_grip = session_id
-            .filter(|_| workspace.is_some() || has_queue)
+            .filter(|_| workspace.is_some() || has_queue || has_controls)
             .map(|id| self.composer_status_grip(id.to_owned(), collapsed, has_queue, cx));
+        let controls = session_id
+            .zip(session)
+            .filter(|_| has_controls && !collapsed)
+            .map(|(key, session)| self.composer_controls(key, session, cx));
         let tasks = session_id
             .zip(session)
             .and_then(|(key, session)| self.composer_todos(key, session, cx));
@@ -2244,6 +2430,8 @@ impl Desktop {
             );
         }
         stack = stack
+            .children(self.teammate_waits(cx))
+            .children(controls)
             .children(tasks)
             .children(work)
             .children(queue)
@@ -2274,125 +2462,7 @@ impl Desktop {
         let upload = self.selected.as_ref()
             .and_then(|key| self.sessions.get(key)?.upload.as_ref())
             .filter(|upload| upload.started.elapsed() >= std::time::Duration::from_millis(180));
-        let attachments = div()
-            .id("draft-attachments")
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .items_center()
-            .max_h(px(88.))
-            .overflow_y_scroll()
-            .px_2()
-            .pt_2()
-            .children(upload.filter(|upload| !files.contains(&upload.path)).map(|upload| upload_card(upload, cx)))
-            .children(files.iter().enumerate().map(|(index, path)| {
-                if let Some(upload) = upload.filter(|upload| &upload.path == path) {
-                    return upload_card(upload, cx).into_any_element();
-                }
-                let name = file_name(path);
-                let draft_session = self.selected.as_ref().and_then(|key| self.sessions.get(key));
-                let upload_error = draft_session.and_then(|session| session.draft_upload_errors.get(path));
-                let staged = draft_session.is_some_and(|session| session.staged_draft_files.contains_key(path));
-                let tooltip = SharedString::from(upload_error.cloned().unwrap_or_else(|| name.clone()));
-                let picture = is_image_file(path);
-                let thumbnail = self.media.draft_thumbnail(path);
-                let path = path.clone();
-                let chip = if picture {
-                    let image_path = path.clone();
-                    div().relative().flex_none().child(
-                        Button::new("preview-draft-image")
-                            .ghost()
-                            .compact()
-                            .h(px(38.))
-                            .pl(px(4.))
-                            .pr(px(if may_edit_files { 21. } else { 8. }))
-                            .rounded(px(7.))
-                            .border_1()
-                            .border_color(rgb(0xdce4ef))
-                            .bg(rgba(0xffffffbb))
-                            .hover(|button| button.bg(rgb(0xecf3ff)).border_color(rgb(0xc8daf6)))
-                            .cursor_pointer()
-                            .when(!self.media.is_open(), |button| {
-                                button.tooltip(crate::i18n::format_text!(
-                                    "预览图片 · {name}",
-                                    "Preview image · {name}"
-                                ))
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .w(px(37.))
-                                            .h(px(28.))
-                                            .flex_none()
-                                            .rounded(px(4.))
-                                            .bg(rgb(0xf0f3f8))
-                                            .overflow_hidden()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(if let Some(thumbnail) = thumbnail {
-                                                super::media_view::image_on_checkerboard(thumbnail)
-                                                    .into_any_element()
-                                            } else {
-                                                symbol(icons::PHOTO, 15.).into_any_element()
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .max_w(px(139.))
-                                            .truncate()
-                                            .text_size(px(11.))
-                                            .text_color(ink(SECONDARY))
-                                            .child(name),
-                                    ),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_draft_image(image_path.clone(), window, cx);
-                            })),
-                    )
-                } else {
-                    file_chip(name.into())
-                        .when(staged, |chip| chip.child(svg_symbol(icons::TASK_CHECK, 10., MUTED)))
-                        .children(upload_error.map(|_| div().flex_none().text_color(ink(DANGER)).child(tr("上传失败，发送时重试"))))
-                };
-                chip.id(("draft-file", index))
-                    .when(!picture, |chip| {
-                        chip.tooltip(move |window, cx| {
-                            Tooltip::new(tooltip.clone()).build(window, cx)
-                        })
-                    })
-                    .when(may_edit_files, |chip| {
-                        chip.child(
-                            div()
-                                .id("remove-file")
-                                .size(px(18.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(3.))
-                                .cursor_pointer()
-                                .when(picture, |button| {
-                                    button
-                                        .absolute()
-                                        .top(px(3.))
-                                        .right(px(3.))
-                                        .rounded_full()
-                                        .bg(rgba(0xffffffea))
-                                })
-                                .hover(|style| style.bg(rgb(0xdee7f5)))
-                                .child(svg_symbol(icons::TAB_CLOSE, 8., MUTED))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.remove_file(&path, cx);
-                                })),
-                        )
-                    })
-                    .into_any_element()
-            }));
+        let attachments = self.draft_attachments(&files, upload, may_edit_files, cx);
         let label = if stop_only {
             tr("停止")
         } else if pasting {
@@ -2401,7 +2471,7 @@ impl Desktop {
             tr("上传附件中")
         } else if self.creating() || loading {
             tr("请稍候")
-        } else if queueing {
+        } else if queueing && !super::slash_menu::is_side_prompt(&composer_text) {
             tr("加入队列")
         } else {
             tr("发送")
@@ -2781,6 +2851,99 @@ fn file_chip(name: SharedString) -> Div {
         .child(div().min_w_0().truncate().child(name))
 }
 
+fn reaction_picker(
+    target: super::message_reactions::Target,
+    selected: Option<SharedString>,
+    owner: gpui::WeakEntity<Desktop>,
+    open: gpui::Entity<bool>,
+) -> impl IntoElement {
+    use gpui_component::popover::Popover;
+
+    Popover::new("message-reactions")
+        .anchor(gpui::Anchor::BottomRight)
+        .p_1()
+        .on_open_change(move |show, _, cx| open.update(cx, |value, _| *value = *show))
+        .trigger(
+            Button::new("react-message")
+                .ghost()
+                .small()
+                .compact()
+                .size(px(22.))
+                .tooltip(tr("添加表情回应"))
+                .child(svg_symbol(icons::PLUS, 14., MUTED)),
+        )
+        .content(move |_, _, cx| {
+            let menu = cx.entity().downgrade();
+            div().flex().items_center().gap(px(2.)).children(
+                super::message_reactions::QUICK.into_iter().enumerate().map(|(i, emoji)| {
+                    let owner = owner.clone();
+                    let target = target.clone();
+                    let menu = menu.clone();
+                    div()
+                        .id(("reaction-choice", i))
+                        .size(px(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_size(px(16.))
+                        .line_height(px(20.))
+                        .when(selected.as_deref() == Some(emoji), |choice| choice.bg(rgb(SELECTED)))
+                        .hover(|choice| choice.bg(rgb(USER_MESSAGE_BORDER)))
+                        .child(emoji)
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let _ = menu.update(cx, |menu, cx| menu.dismiss(window, cx));
+                            let _ = owner.update(cx, |this, cx| this.react(&target, Some(emoji), cx));
+                        })
+                }),
+            )
+        })
+}
+
+fn reaction_badges(
+    pair: super::message_reactions::Pair,
+    target: Option<super::message_reactions::Target>,
+    owner: gpui::WeakEntity<Desktop>,
+) -> Option<Div> {
+    if pair.user.is_none() && pair.agent.is_none() {
+        return None;
+    }
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .h(px(23.))
+            .px(px(MESSAGE_INSET))
+            .text_size(px(14.))
+            .line_height(px(20.))
+            .children(pair.user.map(|emoji| {
+                let label = if target.is_some() { tr("移除我的表情回应") } else { tr("我的表情回应") };
+                div()
+                    .id("user-reaction")
+                    .px_1()
+                    .rounded(px(4.))
+                    .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                    .child(emoji)
+                    .when_some(target, |badge, target| {
+                        badge.cursor_pointer().hover(|style| style.bg(rgb(SELECTED)))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let _ = owner.update(cx, |this, cx| this.react(&target, None, cx));
+                            })
+                    })
+            }))
+            .children(pair.agent.map(|emoji| {
+                div()
+                    .id("agent-reaction")
+                    .px_1()
+                    .tooltip(|window, cx| Tooltip::new(tr("智能体的表情回应")).build(window, cx))
+                    .child(emoji)
+            })),
+    )
+}
+
 fn message_body(
     id: SharedString,
     row_index: usize,
@@ -2893,6 +3056,13 @@ fn message_body(
     } else {
         (None, rewrite)
     };
+    let (pair, target) = desktop.read(cx).message_reactions(row_index);
+    let open = window.use_keyed_state(format!("{id}-reacting"), cx, |_, _| false);
+    let show_actions = target.is_some() && *open.read(cx);
+    let picker = target.clone().map(|target| {
+        reaction_picker(target, pair.user.clone(), desktop.downgrade(), open)
+    });
+    let badges = reaction_badges(pair, target, desktop.downgrade());
     let footer = div()
         .h(px(23.))
         .flex()
@@ -2901,8 +3071,9 @@ fn message_body(
         .gap_2()
         .pl_1()
         .pr(px(4.))
-        .invisible()
-        .group_hover("message", |style| style.visible())
+        .when(!show_actions, |actions| {
+            actions.invisible().group_hover("message", |style| style.visible())
+        })
         .children(duration.map(|milliseconds| {
             let duration = crate::session_timing::format_duration(milliseconds);
             div()
@@ -2960,6 +3131,7 @@ fn message_body(
                         })
                 }),
         )
+        .children(picker)
         .children(branch)
         .children(edit)
         .children(action)
@@ -2972,6 +3144,7 @@ fn message_body(
             .when(has_body, |message| message.child(body))
             .children(attachments)
             .children(media)
+            .children(badges.filter(|_| !editing))
             .children((!editing).then(|| {
                 footer
                     .absolute()
@@ -2987,7 +3160,7 @@ fn message_body(
             .group("message")
             .when(has_body, |message| message.child(body))
             .children(media)
-            .child(footer)
+            .child(div().flex().items_center().children(badges).child(footer.flex_1()))
             .into_any_element()
     }
 }
@@ -3521,7 +3694,10 @@ fn escape_markdown(value: &str) -> SharedString {
 }
 
 fn command_receipt_row(receipt: &crate::command_receipt::CommandReceipt, index: usize) -> Div {
-    let command = format!("/{}", receipt.command);
+    let command = match &receipt.task_id {
+        Some(id) => format!("/{} · {id}", receipt.command),
+        None => format!("/{}", receipt.command),
+    };
     let output = SharedString::from(receipt.output.clone());
     let multiline = output.contains('\n') || output.chars().take(150).count() == 150;
     let name = div()

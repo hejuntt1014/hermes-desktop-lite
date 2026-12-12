@@ -3,11 +3,167 @@
 
 pub(super) fn translate(source: &str) -> &str {
     match source {
+        "屏幕" => "Screen",
+        "查看屏幕" => "View screen",
+        "自动打开屏幕" => "Auto-open Screen",
+        "仅观看" => "View only",
+        "接管屏幕" => "Take control",
+        "你正在控制" => "You’re in control",
+        "交还给智能体" => "Hand back to agent",
+        "其他用户已接管屏幕" => "Another viewer took control",
+        "其他用户已接管屏幕，正在重新连接…" => "Another viewer took control. Reconnecting…",
+        "启动" => "Start",
+        "正在启动…" => "Starting…",
+        "已停止" => "Stopped",
+        "用户正在控制，预览已暂停" => "User in control · Preview paused",
+        "运行中 · 智能体控制" => "Running · Agent in control",
+        "未安装桌面运行环境" => "Desktop runtime missing",
+        "安装桌面运行环境" => "Install desktop runtime",
+        "将在网关主机上运行以下命令，可能需要 sudo 密码。" => {
+            "The gateway host will run this command and may ask for its sudo password."
+        }
+        "请在网关上手动安装桌面运行环境。" => "Install the desktop runtime manually on the gateway.",
+        "安装日志" => "Installation log",
+        "已取消安装" => "Installation cancelled",
+        "安装失败，请查看安装日志。" => "Installation failed. Check the installation log.",
+        "sudo 密码" => "sudo password",
+        "请输入网关主机的 sudo 密码以继续安装。密码将发送到该网关。" => {
+            "Enter the gateway host’s sudo password to continue. It will be sent to this gateway."
+        }
+        "继续安装" => "Continue installation",
+        "等待队友回复" => "Waiting on teammates",
+        "已接收" => "Picked up",
+        "结果未知" => "Outcome unknown",
+        "忽略通知" => "Dismiss notice",
+        "无法刷新，显示的是上次的状态。" => "Couldn’t refresh. Showing the last known status.",
+        "队友可能已经执行了请求。请先打开聊天查看，避免重复发送。" => {
+            "The teammate may have already acted. Check their chat before asking again."
+        }
+        "模型服务商拒绝了访问请求" => "Model provider denied access",
+        "模型服务额度已用完" => "Provider quota exhausted",
+        "模型服务请求过于频繁" => "Provider rate limit reached",
+        "无法连接模型服务" => "Model provider unreachable",
+        "尚未配置模型" => "No model configured",
+        "模型不可用" => "Model unavailable",
+        "上下文已满" => "Context full",
+        "无法读取队友的模型凭据" => "Couldn’t read the teammate’s model credentials",
+        "队友已离线" => "Teammate offline",
+        "队友未及时接收" => "Teammate didn’t pick it up in time",
+        "投递超时" => "Delivery timed out",
+        "智能体已被阻止" => "Agent blocked",
+        "未知错误" => "Unknown error",
+        "管理成员" => "Manage members",
+        "保存成员" => "Save members",
+        "请等群聊空闲后再修改成员" => "Wait until the group is idle to change members",
+        "回复" => "Reply",
+        "取消回复" => "Cancel reply",
+        "你" => "You",
+        "附件不能为空，每个最多 15 MB，合计最多 25 MB" => {
+            "Use non-empty files up to 15 MB each and 25 MB in total"
+        }
+        "群聊一次最多发送 8 个附件" => "Send up to 8 attachments at a time in a group",
+        "群聊概览" => "Group overview",
+        "空闲" => "Idle",
+        "共享图片" => "Shared images",
+        "共享文件" => "Shared files",
+        "共享链接" => "Shared links",
+        "尚未设置用途" => "No purpose set",
+        "待处理事项" => "Pending decisions",
+        "等待批准" => "Awaiting approval",
+        "调整群聊概览宽度，双击恢复默认" => {
+            "Resize group overview, double-click to reset"
+        }
+        "已停滞" => "Stalled",
+        "暂时不可用" => "Unavailable",
+        "正在停止" => "Stopping",
+        "任务统计" => "Task totals",
+        "定时消息投递地址" => "Scheduled delivery address",
+        "复制投递地址" => "Copy delivery address",
+        "丢弃任务" => "Discard task",
+        "确认丢弃" => "Confirm discard",
+        "无法核实具体操作" => "Operation unavailable for review",
+        "消息尚未确认，重试会使用同一条消息" => {
+            "Delivery unconfirmed. Retry uses the same message ID."
+        }
+        "无法保存群聊草稿" => "Could not save the group draft",
+        "粘贴文件" => "Paste files",
+        "剪贴板中没有文件路径" => "No file paths on the clipboard",
         "智能体" => "Agents",
         "智能体和群聊" => "Agents and groups",
         "管理智能体和群聊" => "Manage agents and groups",
+        "搜索智能体和群聊" => "Search agents and groups",
+        "筛选智能体和群聊" => "Filter agents and groups",
+        "没有匹配的结果" => "No matches",
+        "类型" => "Type",
+        "全部类型" => "All types",
+        "活跃度" => "Activity",
+        "不限时间" => "Any time",
+        "当前活跃" => "Active now",
+        "近 7 天活跃" => "Active in the last 7 days",
+        "近 7 天未活跃" => "Inactive for 7 days",
+        "清除筛选" => "Clear filters",
+        "智能体操作" => "Agent actions",
+        "移到分组" => "Move to section",
+        "未分组" => "Unassigned",
+        "新建分组" => "New section",
+        "管理分组" => "Manage section",
+        "重命名分组" => "Rename section",
+        "分组名称" => "Section name",
+        "上移" => "Move up",
+        "下移" => "Move down",
+        "删除分组" => "Delete section",
+        "只删除分组，保留其中的智能体。" => "The agents will stay on the list without a section.",
+        "智能体列表保存失败，请刷新后重试" => "Couldn’t save the roster. Refresh and try again.",
+        "复制智能体" => "Duplicate agent",
+        "无法读取原智能体的头像" => "Could not read the original agent’s avatar",
+        "没有可用的副本名称" => "No available name for the copy",
+        "配置档案操作" => "Profile actions",
+        "无效的配置档案名称" => "Invalid profile name",
+        "重命名配置档案" => "Rename profile",
+        "删除配置档案" => "Delete profile",
+        "导入配置档案" => "Import profile",
+        "显示名称" => "Display name",
+        "默认配置档案只能修改显示名称，标识仍为 default。" => {
+            "Only the display name can change. The default profile keeps its ID, default."
+        }
+        "请输入显示名称" => "Enter a display name",
+        "请输入要删除的配置档案名称" => "Enter the name of the profile to delete",
+        "导出到网关" => "Export to gateway",
+        "下载配置档案…" => "Download profile…",
+        "已导出到网关" => "Exported to gateway",
+        "网关未返回配置档案压缩包" => "The gateway did not return a profile archive",
+        "请检查网关上的压缩包路径，并使用未被占用的档案名称。" => {
+            "Check the archive path on the gateway and choose an unused profile name."
+        }
+        "配置档案已下载" => "Profile downloaded",
+        "复制压缩包路径" => "Copy archive path",
+        "请输入网关上的压缩包路径" => "Enter the archive path on the gateway",
+        "网关上的 .tar.gz 文件路径" => "Path to a .tar.gz file on the gateway",
+        "请选择可信的压缩包，路径必须在网关所在的机器上。" => {
+            "Use a trusted archive on the machine running the gateway."
+        }
+        "档案名称（留空则使用压缩包中的名称）" => "Profile name (leave blank to use the archived name)",
+        "网关未确认配置档案操作" => "The gateway did not confirm the profile operation",
+        "当前网关不支持此操作" => "This gateway does not support this action",
+        "配置档案正在使用中，请稍后重试" => "Profile in use. Try again later.",
+        "请等 SOUL.md 加载完成并保存修改后再试。" => {
+            "Wait for SOUL.md to load and save any changes first."
+        }
+        "正在处理…" => "Working…",
         "新建智能体" => "New agent",
         "编辑智能体" => "Edit agent",
+        "正在读取智能体设置…" => "Loading agent settings…",
+        "智能体资料" => "Agent details",
+        "提供商" => "Provider",
+        "默认模型" => "Default model",
+        "请同时填写提供商和默认模型" => "Enter both a provider and a default model",
+        "搜索技能" => "Search skills",
+        "没有匹配的技能" => "No matching skills",
+        "工具集" => "Toolsets",
+        "全选或全不选会恢复网关的默认工具集。" => {
+            "Selecting all or none restores the gateway’s default toolsets."
+        }
+        "MCP 服务器" => "MCP servers",
         "新建群聊" => "New group",
         "创建群聊" => "Create group",
         "群聊" => "Groups",

@@ -6,8 +6,8 @@
 //! that a registry, and `profiles.list` reports it as `canonical_session`).
 //! As on the official desktop, every profile on the gateway is an agent; the
 //! default one shows as "Hermes". `ui_meta["hermes-bots"]` in `profile.yaml`
-//! only holds how an agent looks and whether it is hidden. Lite writes it when
-//! someone creates, edits or hides an agent, never just for opening a chat.
+//! holds its appearance and roster preferences. Lite never writes it just
+//! for opening a chat.
 //! (A gateway turns on agent-to-agent messaging once any profile carries it.)
 //!
 //! The mention rules and the identification note follow the official desktop's
@@ -27,8 +27,18 @@ use gpui::{AppContext as _, Context, RenderImage, SharedString, Task, Window};
 use serde_json::{Map, Value, json};
 
 use crate::session::{Summary, string};
+use crate::settings::{PendingRoomPost, RoomDraft, RoomReply};
 
+use super::agent_config::{AgentConfig, ModelConfirmation};
+use super::group_files::{Download, Previews, RoomFile, RoomPost};
 use super::{Call, Desktop, rpc_error};
+
+#[path = "agent_deliveries.rs"]
+pub(super) mod deliveries;
+#[path = "agent_duplicate.rs"]
+mod duplicate;
+#[path = "agent_roster.rs"]
+pub(super) mod roster;
 
 pub(super) const BOT_CHAT_TITLE: &str = "Bot Chat";
 const META_KEY: &str = "hermes-bots";
@@ -62,6 +72,9 @@ pub(super) struct Agent {
     pub chat_tip: Option<String>,
     pub preview: String,
     pub last_active: f64,
+    // Separate from the Bot Chat timestamp used for unread markers.
+    latest_session_at: f64,
+    latest_preview: String,
     pub previous_names: Vec<String>,
     pub working: bool,
     meta: Map<String, Value>,
@@ -131,12 +144,18 @@ impl Agent {
             },
             is_default: row["is_default"] == true,
             has_avatar: row["has_avatar"] == true,
-            model: string(row, "model").to_owned(),
+            model: string(row, "model").trim().to_owned(),
             provider: string(row, "provider").to_owned(),
             chat,
             chat_tip,
             preview,
             last_active,
+            latest_session_at: last_active.max(
+                row["last_session"]["last_active"]
+                    .as_f64()
+                    .unwrap_or_default(),
+            ),
+            latest_preview: string(&row["last_session"], "preview").to_owned(),
             previous_names: row["previous_names"]
                 .as_array()
                 .into_iter()
@@ -146,7 +165,9 @@ impl Agent {
                 .collect(),
             // Workers heartbeat at least once a minute while they run.
             working: worker_active > 0. && now - worker_active < 90.,
-            meta_revision: row["ui_meta_revisions"][META_KEY].as_u64(),
+            meta_revision: row["ui_meta_revisions"]
+                .as_object()
+                .map(|_| row["ui_meta_revisions"][META_KEY].as_u64().unwrap_or(0)),
             meta,
         })
     }
@@ -193,6 +214,10 @@ impl Agent {
         if !block.contains_key("title") {
             block.insert("title".into(), json!(self.title));
         }
+        self.meta_request(block)
+    }
+
+    fn meta_request(&self, block: Map<String, Value>) -> Value {
         let mut patch = json!({"name": self.name, "ui_meta": {META_KEY: block}});
         if let Some(revision) = self.meta_revision {
             patch["ui_meta_expected_revisions"] = json!({META_KEY: revision});
@@ -435,6 +460,7 @@ pub(super) fn valid_profile_name(name: &str) -> bool {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Member {
+    pub wire: Value,
     pub member_id: String,
     pub profile: String,
     pub handle: String,
@@ -446,7 +472,7 @@ pub(super) struct Room {
     pub id: String,
     pub name: String,
     pub members: Vec<Member>,
-    pub revision: u64,
+    pub revision: Option<u64>,
     pub latest_seq: u64,
     pub updated_at: f64,
 }
@@ -465,13 +491,14 @@ impl Room {
                 .into_iter()
                 .flatten()
                 .map(|member| Member {
+                    wire: member.clone(),
                     member_id: string(member, "member_id").to_owned(),
                     profile: string(member, "profile").to_owned(),
                     handle: string(member, "handle").to_owned(),
                     display_name: string(member, "display_name").to_owned(),
                 })
                 .collect(),
-            revision: row["revision"].as_u64().unwrap_or_default(),
+            revision: row["revision"].as_u64(),
             latest_seq: row["latest_seq"].as_u64().unwrap_or_default(),
             updated_at: row["updated_at"].as_f64().unwrap_or_default(),
         })
@@ -507,6 +534,9 @@ pub(super) enum Line {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct RoomEvent {
+    pub scheduled: Option<String>,
+    pub round: Option<u64>,
+    pub files: Vec<RoomFile>,
     pub seq: u64,
     pub kind: String,
     pub line: Option<Line>,
@@ -566,12 +596,101 @@ impl RoomTools {
     }
 }
 
+/// A member identifies the discussion explicitly. A further user post in the
+/// same thread has no parent id, so show the thread opener as context.
+pub(super) fn room_quotes(events: &[RoomEvent]) -> HashMap<u64, &RoomEvent> {
+    let mut discussions = HashMap::new();
+    let mut roots = HashMap::new();
+    let mut quotes = HashMap::new();
+    for event in events {
+        if event.kind == "message.user" {
+            if !event.thread.is_empty() {
+                if let Some(root) = roots.get(event.thread.as_str()) {
+                    quotes.insert(event.seq, *root);
+                }
+                roots.entry(event.thread.as_str()).or_insert(event);
+            }
+            if !event.event_id.is_empty() {
+                discussions.insert(event.event_id.as_str(), event);
+            }
+        } else if event.kind == "message.member"
+            && let Some(parent) = discussions.get(event.discussion.as_str())
+        {
+            quotes.insert(event.seq, *parent);
+        }
+    }
+    quotes
+}
+
+impl PendingRoomPost {
+    fn matches_receipt(&self, response: &Value) -> bool {
+        response["client_event_id"].as_str() == Some(self.id.as_str())
+            && response
+                .get("accepted")
+                .is_none_or(|accepted| accepted.as_bool() == Some(true))
+    }
+
+    fn logged(&self, events: &[RoomEvent]) -> bool {
+        use sha2::{Digest, Sha256};
+        // gateway.hosted_rooms.user_event_id uses a server-owned namespace.
+        let digest: String = Sha256::digest(self.id.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let id = format!("user:{digest}");
+        events
+            .iter()
+            .any(|e| e.kind == "message.user" && e.event_id == id)
+    }
+
+    pub(super) fn request(&self, room: &str) -> Value {
+        json!({"room_id":room,"event_id":self.id,"payload":self.payload})
+    }
+}
+
 impl RoomEvent {
+    pub fn reply(&self) -> Option<RoomReply> {
+        let (author, text) = match self.line.as_ref()? {
+            Line::User(text) => (
+                self.scheduled
+                    .clone()
+                    .unwrap_or_else(|| tr("你").to_owned()),
+                text,
+            ),
+            Line::Member { member, text } => (member.clone(), text),
+            _ => return None,
+        };
+        let quote = text
+            .trim()
+            .lines()
+            .next()
+            .or_else(|| self.files.first().map(|f| f.name.as_str()))?
+            .chars()
+            .take(160)
+            .collect();
+        (!self.thread.is_empty()).then(|| RoomReply {
+            thread: self.thread.clone(),
+            author,
+            quote,
+        })
+    }
+
     pub fn from_wire(event: &Value, room: Option<&Room>) -> Option<Self> {
         let seq = event["seq"].as_u64()?;
         let kind = string(event, "kind").to_owned();
         let payload = &event["payload"];
         let actor = &event["actor"];
+        let actor_id = string(actor, "id");
+        let scheduled = (kind == "message.user"
+            && actor["kind"] == "user"
+            && (actor_id.starts_with("cron:") || actor_id.starts_with("cron-notice:")))
+        .then(|| {
+            actor["display_name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(actor_id)
+                .to_owned()
+        });
         let member = Some(string(payload, "member_id"))
             .filter(|id| !id.is_empty())
             .or_else(|| Some(string(actor, "id")).filter(|id| !id.is_empty()))
@@ -665,6 +784,14 @@ impl RoomEvent {
             .flatten();
         Some(Self {
             seq,
+            scheduled,
+            round: payload["round_index"].as_u64(),
+            files: payload["attachments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(RoomFile::parse)
+                .collect(),
             kind,
             line,
             member,
@@ -688,6 +815,27 @@ fn failure_text(error: &Value) -> String {
             .to_owned(),
         _ => "?".into(),
     }
+}
+
+/// Web links only. Local paths and other URI schemes are never launch targets.
+pub(super) fn shared_links(events: &[RoomEvent]) -> Vec<&str> {
+    static WEB: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"(?i)https?://[^\s<>()\[\]"']+"#).unwrap());
+    let mut seen = HashSet::new();
+    let mut links = Vec::new();
+    for event in events.iter().rev() {
+        if let Some(Line::User(text) | Line::Member { text, .. }) = &event.line {
+            for found in WEB.find_iter(text) {
+                let link = found
+                    .as_str()
+                    .trim_end_matches(['.', ',', ';', ':', '!', '?', '。', '，', '！', '）']);
+                if seen.insert(link) && url::Url::parse(link).is_ok_and(|u| u.has_host()) {
+                    links.push(link);
+                }
+            }
+        }
+    }
+    links
 }
 
 /// Members whose turn has started and not yet ended, in the order they started.
@@ -815,6 +963,9 @@ pub(super) fn paused_discussions(events: &[RoomEvent], max_continues: u64) -> Ha
 /// from `groups.state`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct RoomState {
+    pub counts: HashMap<String, u64>,
+    pub activity: Option<Vec<Value>>,
+    pub max_rounds: Option<u64>,
     pub purpose: String,
     pub notes: String,
     pub routing: String,
@@ -839,7 +990,21 @@ impl RoomState {
             notes: string(context, "notes").to_owned(),
             routing,
             lead: string(context, "lead_member_id").to_owned(),
-            working: driver["working"] == true,
+            working: driver["working"] == true
+                || driver["member_activity"]
+                    .as_array()
+                    .is_some_and(|rows| !rows.is_empty())
+                || ["queued", "running", "stopping"]
+                    .iter()
+                    .any(|&k| driver["counts"][k].as_u64().unwrap_or(0) > 0),
+            counts: driver["counts"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, n)| Some((key.clone(), n.as_u64()?)))
+                .collect(),
+            activity: driver["member_activity"].as_array().cloned(),
+            max_rounds: driver["max_rounds"].as_u64().filter(|n| *n > 0),
             pending: driver["pending_actions"]
                 .as_array()
                 .cloned()
@@ -870,6 +1035,205 @@ impl RoomState {
 
     pub fn failed(&self) -> bool {
         self.last_error.is_some() || self.pending.iter().any(|action| action["kind"] == "retry")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MemberPhase {
+    Idle,
+    Queued,
+    Running,
+    Stalled,
+    Stopping,
+    Failed,
+    Settled,
+    Cancelled,
+    Unavailable,
+}
+
+impl MemberPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => tr("空闲"),
+            Self::Queued => tr("排队中"),
+            Self::Running => tr("运行中"),
+            Self::Stalled => tr("已停滞"),
+            Self::Stopping => tr("正在停止"),
+            Self::Failed => tr("失败"),
+            Self::Settled => tr("已完成"),
+            Self::Cancelled => tr("已取消"),
+            Self::Unavailable => tr("暂时不可用"),
+        }
+    }
+
+    pub fn live(self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Running | Self::Stalled | Self::Stopping
+        )
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RoomProgress {
+    pub members: HashMap<String, MemberPhase>,
+    pub round: Option<u64>,
+}
+
+impl RoomProgress {
+    pub fn read(
+        events: &[RoomEvent],
+        state: Option<&RoomState>,
+        reply: Option<&RoomReply>,
+        now: f64,
+    ) -> Self {
+        let mut progress = Self::default();
+        let discussions: HashMap<_, _> = events
+            .iter()
+            .filter(|e| e.kind == "message.user")
+            .map(|e| (e.thread.as_str(), e.event_id.as_str()))
+            .collect();
+        // Counts include retained tasks from older discussions. Only the log
+        // can identify a member's last outcome in a current discussion.
+        for event in events {
+            if event.member.is_empty()
+                || (!event.discussion.is_empty()
+                    && discussions.get(event.thread.as_str()).copied()
+                        != Some(event.discussion.as_str()))
+            {
+                continue;
+            }
+            let phase = match event.kind.as_str() {
+                "turn.failed" => MemberPhase::Failed,
+                "turn.settled" => MemberPhase::Settled,
+                "turn.cancelled" => MemberPhase::Cancelled,
+                "turn.deferred" | "member.unavailable" => MemberPhase::Unavailable,
+                _ => continue,
+            };
+            progress.members.insert(event.member.clone(), phase);
+        }
+        let Some(rows) = state.and_then(|s| s.activity.as_ref()) else {
+            for id in replying(events) {
+                progress.members.insert(id, MemberPhase::Running);
+            }
+            return progress;
+        };
+        let focus = reply.map(|r| r.thread.as_str()).or_else(|| {
+            events
+                .iter()
+                .rev()
+                .find(|e| e.kind == "message.user")
+                .map(|e| e.thread.as_str())
+        });
+        // A running thread wins over a queued one. Prefer the focused
+        // thread among equal candidates.
+        let owner = rows
+            .iter()
+            .max_by_key(|row| {
+                (
+                    row["status"] != "queued",
+                    row["thread_id"].as_str() == focus,
+                )
+            })
+            .and_then(|row| row["thread_id"].as_str());
+        for row in rows {
+            let id = string(row, "member_id");
+            if id.is_empty() {
+                continue;
+            }
+            let last = row["progress_at"]
+                .as_f64()
+                .or_else(|| row["started_at"].as_f64());
+            let phase = match string(row, "status") {
+                "queued" => MemberPhase::Queued,
+                "stopping" => MemberPhase::Stopping,
+                "failed" => MemberPhase::Failed,
+                "settled" => MemberPhase::Settled,
+                "stalled" => MemberPhase::Stalled,
+                _ if last.is_some_and(|t| now - t >= 120.) => MemberPhase::Stalled,
+                _ => MemberPhase::Running,
+            };
+            if row["thread_id"].as_str() == owner {
+                progress.round = progress
+                    .round
+                    .max(row["round_index"].as_u64().map(|r| r.saturating_add(1)));
+            }
+            if phase != MemberPhase::Queued || !progress.members.get(id).is_some_and(|p| p.live()) {
+                progress.members.insert(id.to_owned(), phase);
+            }
+        }
+        if !rows.is_empty()
+            && progress.round.is_none()
+            && let Some(thread) = owner.or(focus)
+        {
+            progress.round = events
+                .iter()
+                .rev()
+                .find(|e| {
+                    e.thread == thread
+                        && e.round.is_some()
+                        && discussions.get(thread).copied() == Some(e.discussion.as_str())
+                })
+                .and_then(|e| e.round)
+                .map(|r| r.saturating_add(1));
+        }
+        progress
+    }
+
+    pub fn busy(&self) -> bool {
+        self.members.values().any(|p| p.live())
+    }
+}
+
+/// The gateway can send a tool label in place of a shell command. Only
+/// that form may use the description as the operation to authorize.
+pub(super) fn approval_operation(action: &Value) -> Option<&str> {
+    let approval = &action["approval"];
+    let command = string(approval, "command").trim();
+    if command.is_empty() {
+        return None;
+    }
+    if command.starts_with('<')
+        && command
+            .split_once('>')
+            .is_some_and(|(_, tail)| tail.starts_with(" ("))
+    {
+        let description = string(approval, "description").trim();
+        return (!description.is_empty()).then_some(description);
+    }
+    Some(command)
+}
+
+pub(super) fn action_method(action: &Value, choice: Option<&str>) -> Option<&'static str> {
+    if string(action, "member_id").trim().is_empty()
+        || string(action, "task_id").trim().is_empty()
+        || action["execution_generation"].as_u64().unwrap_or(0) == 0
+    {
+        return None;
+    }
+    match (string(action, "kind"), choice) {
+        ("retry", None) => Some("groups.retry"),
+        ("discard", None) => Some("groups.discard"),
+        ("approval", Some(choice @ ("once" | "deny"))) => {
+            let approval = &action["approval"];
+            let request = string(action, "request_id");
+            if request.trim().is_empty()
+                || ["request_id", "prompt_id"].iter().any(|&k| {
+                    approval
+                        .get(k)
+                        .is_some_and(|v| !v.is_null() && v.as_str() != Some(request))
+                })
+                || !approval["choices"]
+                    .as_array()?
+                    .iter()
+                    .any(|v| v.as_str() == Some(choice))
+                || (choice == "once" && approval_operation(action).is_none())
+            {
+                return None;
+            }
+            Some("groups.approve")
+        }
+        _ => None,
     }
 }
 
@@ -1038,12 +1402,14 @@ pub(super) fn room_members(picked: &[&Agent], hermes_taken: bool) -> Vec<Value> 
 
 #[derive(Default)]
 pub(super) struct Feed {
+    pub previews: Previews,
+    pub post_error: Option<SharedString>,
     pub events: Vec<RoomEvent>,
     pub cursor: u64,
     pub loading: bool,
     pub again: bool,
     pub error: Option<SharedString>,
-    pub sending: usize,
+    pub sending: Option<String>,
     pub scroll: gpui::ScrollHandle,
 }
 
@@ -1065,6 +1431,40 @@ pub(super) struct AgentForm {
     pub clone_default: bool,
     /// Editing this agent; `None` creates one.
     pub editing: Option<String>,
+    pub appearance: Map<String, Value>,
+    pub loading_config: bool,
+    pub config: Option<AgentConfig>,
+    pub confirmation: Option<ModelConfirmation>,
+}
+
+fn appearance(
+    name: &str,
+    title: &str,
+    description: &str,
+    color: Option<u32>,
+) -> Map<String, Value> {
+    let mut fields = Map::new();
+    fields.insert(
+        "title".into(),
+        json!(if title.is_empty() { name } else { title }),
+    );
+    fields.insert(
+        "description".into(),
+        json!((!description.is_empty()).then_some(description)),
+    );
+    fields.insert("color".into(), json!(color.map(color_text)));
+    fields
+}
+
+impl AgentForm {
+    pub fn current_appearance(&self, cx: &gpui::App) -> Map<String, Value> {
+        appearance(
+            self.name.read(cx).value().trim(),
+            self.title.read(cx).value().trim(),
+            self.description.read(cx).value().trim(),
+            self.color,
+        )
+    }
 }
 
 pub(super) struct RoomForm {
@@ -1075,6 +1475,8 @@ pub(super) struct RoomForm {
 pub(super) struct Panel {
     pub open: bool,
     pub selection: Selection,
+    // The selected profile and its resolved model when profiles.list has no pin.
+    detail_model: Option<(String, String)>,
     pub agent_form: Option<AgentForm>,
     pub room_form: Option<RoomForm>,
     pub busy: bool,
@@ -1086,6 +1488,7 @@ impl Default for Panel {
         Self {
             open: false,
             selection: Selection::None,
+            detail_model: None,
             agent_form: None,
             room_form: None,
             busy: false,
@@ -1097,6 +1500,9 @@ impl Default for Panel {
 /// The group chat open in the main area: its composer and header controls.
 #[derive(Default)]
 pub(super) struct RoomUi {
+    pub discard: Option<Value>,
+    pub overview: bool,
+    pub overview_width: Option<u16>,
     pub room: String,
     pub composer: Option<gpui::Entity<gpui_component::input::InputState>>,
     _composer_events: Vec<gpui::Subscription>,
@@ -1141,7 +1547,97 @@ pub(super) fn mention_token(text: &str, cursor: usize) -> Option<(std::ops::Rang
     Some((start..cursor + tail, word.to_owned()))
 }
 
+/// Keep the roster and revision together while polling updates the live room.
+pub(super) struct MemberEditor {
+    pub room: Room,
+    pub picked: HashSet<String>,
+    pub candidates: Vec<Value>,
+    event_id: String,
+}
+
+impl MemberEditor {
+    fn new(room: &Room, agents: &Agents) -> Self {
+        let additions: Vec<_> = agents
+            .roster
+            .iter()
+            .filter(|agent| {
+                agents.seatable.contains(&agent.name)
+                    && !room.members.iter().any(|m| {
+                        m.member_id.eq_ignore_ascii_case(&agent.name)
+                            || (m.wire["target"]["kind"] != "peer" && m.profile == agent.name)
+                    })
+            })
+            .collect();
+        let mut candidates: Vec<_> = room.members.iter().map(|m| m.wire.clone()).collect();
+        candidates.extend(
+            room_members(&additions, hermes_taken(&agents.roster))
+                .into_iter()
+                .filter(|row| {
+                    !room
+                        .members
+                        .iter()
+                        .any(|m| m.handle.eq_ignore_ascii_case(string(row, "handle")))
+                }),
+        );
+        Self {
+            room: room.clone(),
+            picked: room.members.iter().map(|m| m.member_id.clone()).collect(),
+            candidates,
+            event_id: uuid::Uuid::new_v4().simple().to_string(),
+        }
+    }
+
+    pub fn toggle(&mut self, id: &str) {
+        if !self.picked.remove(id) && self.picked.len() < MAX_MEMBERS {
+            self.picked.insert(id.to_owned());
+        }
+        self.event_id = uuid::Uuid::new_v4().simple().to_string();
+    }
+
+    pub fn request(&self, agents: &Agents) -> Option<Value> {
+        let revision = self.room.revision?;
+        if !(MIN_MEMBERS..=MAX_MEMBERS).contains(&self.picked.len())
+            || (self.picked.len() == self.room.members.len()
+                && self
+                    .room
+                    .members
+                    .iter()
+                    .all(|m| self.picked.contains(&m.member_id)))
+            || self
+                .room
+                .members
+                .iter()
+                .any(|m| m.wire["target"]["kind"] == "peer" && !self.picked.contains(&m.member_id))
+        {
+            return None;
+        }
+        let members: Vec<_> = self
+            .candidates
+            .iter()
+            .filter(|row| self.picked.contains(string(row, "member_id")))
+            .collect();
+        for row in &members {
+            if !self
+                .room
+                .members
+                .iter()
+                .any(|m| m.member_id == string(row, "member_id"))
+                && !agents
+                    .seatable
+                    .iter()
+                    .any(|name| name == string(row, "profile"))
+            {
+                return None;
+            }
+        }
+        Some(
+            json!({"room_id":self.room.id, "event_id":self.event_id, "expected_revision":revision, "members":members}),
+        )
+    }
+}
+
 pub(super) struct RoomSettings {
+    pub editor: Option<MemberEditor>,
     pub routing: String,
     pub lead: String,
     pub purpose: gpui::Entity<gpui_component::input::InputState>,
@@ -1153,7 +1649,9 @@ pub(super) const NOTES_LIMIT: usize = 4096;
 
 #[derive(Default)]
 pub(super) struct Agents {
+    pub screens: super::screen::Screens,
     pub roster: Vec<Agent>,
+    pub organization: roster::Organization,
     pub ready: bool,
     pub failed: bool,
     pub loading: bool,
@@ -1161,11 +1659,18 @@ pub(super) struct Agents {
     avatar_requests: HashSet<String>,
     /// Stored ids of every Bot Chat this window has seen.
     pub bot_chats: HashMap<String, String>,
+    pub deliveries: HashMap<String, deliveries::Receipts>,
+    deliveries_unsupported: bool,
     opening: HashSet<String>,
     pub panel: Panel,
+    describe_unsupported: bool,
+    create_unsupported: bool,
+    assets_unsupported: bool,
+    pub configure_unsupported: bool,
     pub groups_capable: Option<bool>,
     /// The gateway can run members' turns (rooms can be read without it).
     pub groups_driver: bool,
+    pub methods: HashSet<String>,
     pub seatable: Vec<String>,
     pub rooms: Vec<Room>,
     pub feeds: HashMap<String, Feed>,
@@ -1198,12 +1703,27 @@ impl Agents {
         self.roster.iter().find(|agent| agent.name == name)
     }
 
+    pub fn detail_model<'a>(&'a self, agent: &'a Agent) -> &'a str {
+        if !agent.model.is_empty() {
+            return &agent.model;
+        }
+        if let Some((name, model)) = &self.panel.detail_model
+            && name == &agent.name
+            && !model.is_empty()
+        {
+            return model;
+        }
+        self.roster
+            .iter()
+            .find(|a| a.is_default)
+            .map_or("", |a| a.model.as_str())
+    }
+
     pub fn room(&self, id: &str) -> Option<&Room> {
         self.rooms.iter().find(|room| room.id == id)
     }
 
-    /// Agents the lists show: every profile that is not hidden, most recent
-    /// first.
+    /// Visible agents, pinned first and then by recent activity.
     pub fn listed(&self) -> Vec<&Agent> {
         self.sorted(false)
     }
@@ -1220,41 +1740,70 @@ impl Agents {
             .filter(|agent| agent.hidden == hidden)
             .collect();
         agents.sort_by(|a, b| {
-            b.last_active
-                .partial_cmp(&a.last_active)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            b.pinned()
+                .cmp(&a.pinned())
+                .then_with(|| b.roster_time().total_cmp(&a.roster_time()))
                 .then_with(|| a.title.cmp(&b.title))
         });
         agents
     }
 
+    /// The current registry id or compression tip, excluding historical ids.
+    pub fn canonical_chat_owner(&self, session: &str) -> Option<&str> {
+        self.roster
+            .iter()
+            .find(|agent| agent.is_chat(session))
+            .map(|agent| agent.name.as_str())
+    }
+
     pub fn chat_owner(&self, session: &str) -> Option<&str> {
-        self.bot_chats.get(session).map(String::as_str).or_else(|| {
-            self.roster
-                .iter()
-                .find(|agent| agent.is_chat(session))
-                .map(|agent| agent.name.as_str())
-        })
+        self.bot_chats
+            .get(session)
+            .map(String::as_str)
+            .or_else(|| self.canonical_chat_owner(session))
     }
 }
 
 pub(super) enum AgentCall {
     Roster,
+    Deliveries(String),
+    Duplicate(Box<duplicate::Duplicate>),
+    Organize,
     Avatar(String),
     SetAvatar(String),
     Configure(String),
-    Create { name: String, meta: Value },
+    EditorDescribe(gpui::EntityId),
+    DetailModel(String),
+    EditorModels(gpui::EntityId),
+    SaveEdit(gpui::EntityId, Value),
+    Create {
+        name: String,
+        meta: Value,
+    },
     ChatCreate(String),
-    ChatTitle { profile: String, stored: String },
+    ChatTitle {
+        profile: String,
+        stored: String,
+    },
     Capabilities,
     Rooms,
     RoomCreate(String),
+    Members(String),
     Log(String),
-    Send(String),
+    Upload(Box<RoomPost>),
+    Download(Box<Download>),
+    Send {
+        room: String,
+        event: String,
+        retry: bool,
+    },
     RoomAction(String),
     State(String),
     Context(String),
-    Continue { room: String, discussion: String },
+    Continue {
+        room: String,
+        discussion: String,
+    },
     Approve(String),
     DefaultSoul,
     Describe(String),
@@ -1264,7 +1813,17 @@ pub(super) enum AgentCall {
 impl Desktop {
     pub(super) fn agents_connected(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.agents.ready = false;
+        self.agents.describe_unsupported = false;
+        self.agents.panel.detail_model = None;
+        self.agents.create_unsupported = false;
+        self.agents.assets_unsupported = false;
+        self.agents.configure_unsupported = false;
+        self.agents.deliveries_unsupported = false;
+        for feed in self.agents.deliveries.values_mut() {
+            feed.stale = true;
+        }
         self.agents.groups_capable = None;
+        self.agents.methods.clear();
         self.agents.avatar_requests.clear();
         self.agents.default_soul = None;
         self.agents.soul_checked.clear();
@@ -1275,13 +1834,21 @@ impl Desktop {
             Call::Agents(AgentCall::Capabilities),
         );
         self.agents.poll = Some(cx.spawn(async move |view, cx| {
+            let mut ticks = 0;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(30))
-                    .await;
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                ticks = (ticks + 1) % 6;
                 if view
                     .update(cx, |this, cx| {
-                        if this.out.is_some() && this.agents_visible() {
+                        this.poll_deliveries();
+                        this.poll_screens(ticks == 0);
+                        if let Some(room) = this.active_room()
+                            && this.agents.states.get(&room).is_some_and(|s| s.working)
+                            && this.agents.methods.contains("groups.state")
+                        {
+                            this.fetch_room_state(&room);
+                        }
+                        if ticks == 0 && this.out.is_some() && this.agents_visible() {
                             this.load_agents(cx);
                         }
                     })
@@ -1294,7 +1861,9 @@ impl Desktop {
     }
 
     pub(super) fn agents_visible(&self) -> bool {
-        self.agents.panel.open || self.sidebar_open
+        // A newly created teammate may still be missing from the local roster
+        // when its receipt appears, even with the sidebar closed.
+        self.agents.panel.open || self.sidebar_open || self.current_bot_chat().is_some()
     }
 
     pub(super) fn sidebar_agents(&self) -> bool {
@@ -1313,8 +1882,41 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(super) fn refresh_profile_rosters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_profiles(window, cx);
+        self.agents.organization.stale_poll |= self.agents.loading;
+        self.load_agents(cx);
+    }
+
+    pub(super) fn retire_agent_name(&mut self, old: &str, new: Option<&str>) {
+        self.agents.screens.forget(old);
+        self.agents.roster.retain(|agent| agent.name != old);
+        self.agents.avatar_requests.remove(old);
+        self.agents.avatars.remove(old);
+        self.agents.routines.remove(old);
+        self.agents.deliveries.remove(old);
+        if self.agents.soul_checked.remove(old)
+            && let Some(name) = new
+        {
+            self.agents.soul_checked.insert(name.to_owned());
+        }
+        self.agents.bot_chats.retain(|_, owner| {
+            if owner != old {
+                return true;
+            }
+            let Some(name) = new else { return false };
+            *owner = name.to_owned();
+            true
+        });
+        if matches!(&self.agents.panel.selection, Selection::Agent(name) if name == old) {
+            self.agents.panel.selection =
+                new.map_or(Selection::None, |name| Selection::Agent(name.to_owned()));
+            self.agents.panel.agent_form = None;
+        }
+    }
+
     pub(super) fn load_agents(&mut self, _cx: &mut Context<Self>) {
-        if self.agents.loading || self.out.is_none() {
+        if self.agents.loading || self.agents.organization.saving() || self.out.is_none() {
             return;
         }
         self.agents.loading = self.call(
@@ -1349,12 +1951,41 @@ impl Desktop {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if error.is_some_and(|error| error["code"] == -32601) {
+            match &call {
+                AgentCall::EditorDescribe(_)
+                | AgentCall::DetailModel(_)
+                | AgentCall::Describe(_)
+                | AgentCall::DefaultSoul => {
+                    self.agents.describe_unsupported = true;
+                }
+                AgentCall::Create { .. } => self.agents.create_unsupported = true,
+                AgentCall::Avatar(_) | AgentCall::SetAvatar(_) => self.agents.assets_unsupported = true,
+                AgentCall::SaveEdit(..)
+                | AgentCall::Configure(_)
+                | AgentCall::Organize
+                | AgentCall::Soul => {
+                    self.agents.configure_unsupported = true;
+                }
+                _ => {}
+            }
+        }
         match call {
+            AgentCall::Deliveries(sender) => {
+                self.finish_deliveries(&sender, response, error, cx);
+            }
+            AgentCall::Duplicate(copy) => self.duplicate_reply(copy, response, error, window, cx),
+            AgentCall::Organize => self.finish_roster_write(response, error, cx),
             AgentCall::Roster => {
                 self.agents.loading = false;
+                if std::mem::take(&mut self.agents.organization.stale_poll) {
+                    self.load_agents(cx);
+                    return;
+                }
                 if error.is_some() {
                     self.agents.failed = true;
                 } else if let Some(rows) = response["profiles"].as_array() {
+                    let first_roster = !self.agents.ready;
                     let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.;
                     self.agents.roster = rows
                         .iter()
@@ -1363,12 +1994,16 @@ impl Desktop {
                     self.agents.ready = true;
                     self.agents.failed = false;
                     self.agents.protocol_injected = response["bot_mode_protocol"] == true;
+                    self.adopt_roster_sections(cx);
                     self.seed_agent_seen(cx);
                     self.backfill_souls();
                     for agent in &self.agents.roster {
                         for id in [&agent.chat, &agent.chat_tip].into_iter().flatten() {
                             self.agents.bot_chats.insert(id.clone(), agent.name.clone());
                         }
+                    }
+                    if first_roster {
+                        self.poll_deliveries();
                     }
                     let wanted: Vec<_> = self
                         .agents
@@ -1387,7 +2022,7 @@ impl Desktop {
                             Call::Agents(AgentCall::Avatar(name)),
                         );
                     }
-                    self.refresh_agent_routines(cx);
+                    self.refresh_agent_details(cx);
                 }
                 cx.notify();
             }
@@ -1406,12 +2041,34 @@ impl Desktop {
                 cx.spawn(async move |view, cx| {
                     if let Ok(Ok(image)) = job.await {
                         let _ = view.update(cx, |this, cx| {
-                            this.agents.avatars.insert(name, image);
-                            cx.notify();
+                            if this.agents.avatar_requests.contains(&name)
+                                && this.agents.agent(&name).is_some_and(|a| a.has_avatar)
+                            {
+                                this.agents.avatars.insert(name, image);
+                                cx.notify();
+                            }
                         });
                     }
                 })
                 .detach();
+            }
+            AgentCall::EditorDescribe(id) => {
+                self.agent_config_snapshot(id, response, error, window, cx);
+            }
+            AgentCall::DetailModel(name) => {
+                let model = string(&response["model"], "default").trim();
+                if error.is_none()
+                    && !model.is_empty()
+                    && let Some((profile, value)) = &mut self.agents.panel.detail_model
+                    && *profile == name
+                {
+                    *value = model.to_owned();
+                    cx.notify();
+                }
+            }
+            AgentCall::EditorModels(id) => self.agent_model_options(id, response, cx),
+            AgentCall::SaveEdit(id, patch) => {
+                self.finish_agent_edit(id, patch, response, error, cx)
             }
             AgentCall::SetAvatar(name) | AgentCall::Configure(name) => {
                 self.agents.panel.busy = false;
@@ -1509,6 +2166,14 @@ impl Desktop {
                         .iter()
                         .all(|method| methods.is_empty() || methods.contains(method));
                 self.agents.groups_capable = Some(capable);
+                if !capable {
+                    self.agents.organization.kind = roster::Kind::All;
+                }
+                self.agents.methods = methods
+                    .into_iter()
+                    .filter(|_| capable)
+                    .map(str::to_owned)
+                    .collect();
                 self.agents.groups_driver = response["driver"] != false;
                 self.agents.seatable = response["seatable_profiles"]
                     .as_array()
@@ -1556,6 +2221,20 @@ impl Desktop {
                         self.fetch_room_state(id);
                     }
                     self.sync_room_tabs(window, cx);
+                    if let Some(id) = self.active_room()
+                        && self
+                            .agents
+                            .feeds
+                            .get(&id)
+                            .is_some_and(|f| !f.loading && f.cursor > 0)
+                        && (self.pending_room_post(&id).is_some()
+                            || self
+                                .agents
+                                .room(&id)
+                                .is_some_and(|r| self.agents.feeds[&id].cursor < r.latest_seq))
+                    {
+                        self.fetch_room_log(&id);
+                    }
                 }
                 cx.notify();
             }
@@ -1607,22 +2286,115 @@ impl Desktop {
                     feed.scroll.scroll_to_bottom();
                 }
                 let again = std::mem::take(&mut feed.again) || full;
+                if let Some(pending) = self.pending_room_post(&id)
+                    && self
+                        .agents
+                        .feeds
+                        .get(&id)
+                        .is_some_and(|f| pending.logged(&f.events))
+                {
+                    let event = pending.id.clone();
+                    self.room_post_confirmed(&id, &event, window, cx);
+                }
                 if self.active_room().as_deref() == Some(id.as_str()) {
                     self.mark_room_seen(&id, cx);
                 }
                 if again {
                     self.fetch_room_log(&id);
+                } else {
+                    self.load_room_preview(&id, None);
                 }
                 cx.notify();
             }
-            AgentCall::Send(id) => {
-                if let Some(feed) = self.agents.feeds.get_mut(&id) {
-                    feed.sending = feed.sending.saturating_sub(1);
-                    if let Some(error) = error {
-                        feed.error = Some(rpc_error(error).into());
+            AgentCall::Download(download) => self.room_downloaded(*download, response, error, cx),
+            AgentCall::Upload(mut post) => {
+                if self
+                    .agents
+                    .feeds
+                    .get(&post.room)
+                    .and_then(|f| f.sending.as_ref())
+                    != Some(&post.id)
+                {
+                    return;
+                }
+                if let Some(error) = error {
+                    self.post_failed(&post.room, rpc_error(error), cx);
+                } else if let Some(file) = RoomFile::parse(response) {
+                    post.manifest.push(file);
+                    self.continue_post(*post, cx);
+                } else {
+                    self.post_failed(&post.room, tr("无法读取附件").into(), cx);
+                }
+            }
+            AgentCall::Send { room, event, retry } => {
+                let Some(pending) = self.pending_room_post(&room).filter(|p| p.id == event) else {
+                    return;
+                };
+                if error.is_none() && pending.matches_receipt(response) {
+                    self.room_post_confirmed(&room, &event, window, cx);
+                } else {
+                    // A refusal of the retry says nothing about an earlier
+                    // request whose receipt was lost.
+                    if !retry && error.is_some_and(|e| e["data"]["admitted"] == false) {
+                        self.workspace_mut()
+                            .room_drafts
+                            .entry(room.clone())
+                            .or_default()
+                            .pending = None;
+                        self.persist(cx);
+                    }
+                    self.post_failed(
+                        &room,
+                        error
+                            .map(rpc_error)
+                            .unwrap_or_else(|| tr("未收到网关确认").to_owned()),
+                        cx,
+                    );
+                }
+                self.fetch_room_log(&room);
+                self.fetch_room_state(&room);
+                cx.notify();
+            }
+            AgentCall::Members(id) => {
+                let ui = &mut self.agents.room_ui;
+                if ui.room == id {
+                    ui.busy = false;
+                    ui.error = error.map(|error| {
+                        if error["data"]["reason"] == "room_membership_busy"
+                            || error["message"] == "room_membership_busy"
+                        {
+                            tr("请等群聊空闲后再修改成员").into()
+                        } else {
+                            rpc_error(error).into()
+                        }
+                    });
+                }
+                if error.is_none() {
+                    if let Some(room) = Room::from_wire(&response["room"]).filter(|r| r.id == id) {
+                        if ui.room == id
+                            && let Some(settings) = &mut ui.settings
+                        {
+                            settings.editor = None;
+                            if !room.members.iter().any(|m| m.member_id == settings.lead) {
+                                settings.lead = room
+                                    .members
+                                    .first()
+                                    .map(|m| m.member_id.clone())
+                                    .unwrap_or_default();
+                            }
+                        }
+                        if let Some(old) = self.agents.rooms.iter_mut().find(|r| r.id == id) {
+                            *old = room;
+                        }
                     }
                 }
+                self.fetch_room_state(&id);
                 self.fetch_room_log(&id);
+                self.call(
+                    "groups.list",
+                    json!({"limit":100}),
+                    Call::Agents(AgentCall::Rooms),
+                );
                 cx.notify();
             }
             AgentCall::RoomAction(id) => {
@@ -1655,9 +2427,17 @@ impl Desktop {
             }
             AgentCall::State(id) => {
                 if error.is_none() && response.is_object() {
-                    self.agents
-                        .states
-                        .insert(id, RoomState::from_wire(response));
+                    let state = RoomState::from_wire(response);
+                    let ui = &mut self.agents.room_ui;
+                    if ui.room == id
+                        && ui
+                            .discard
+                            .as_ref()
+                            .is_some_and(|a| !state.pending.contains(a))
+                    {
+                        ui.discard = None;
+                    }
+                    self.agents.states.insert(id, state);
                     cx.notify();
                 }
             }
@@ -1682,9 +2462,9 @@ impl Desktop {
                 cx.notify();
             }
             AgentCall::Approve(id) => {
-                self.agents.room_ui.busy = false;
-                if let Some(error) = error {
-                    self.agents.room_ui.error = Some(rpc_error(error).into());
+                if self.agents.room_ui.room == id {
+                    self.agents.room_ui.busy = false;
+                    self.agents.room_ui.error = error.map(|e| rpc_error(e).into());
                 }
                 self.fetch_room_state(&id);
                 self.fetch_room_log(&id);
@@ -1760,7 +2540,8 @@ impl Desktop {
             .agents
             .roster
             .iter()
-            .filter(|agent| agent.enlisted && !agent.is_default)
+            // Filing a plain profile must never rewrite its persona.
+            .filter(|agent| agent.enlisted && !agent.is_default && !agent.only_roster_meta())
             .map(|agent| agent.name.clone())
             .filter(|name| !self.agents.soul_checked.contains(name))
             .collect();
@@ -1963,14 +2744,35 @@ impl Desktop {
             .collect()
     }
 
-    // ── Routines ────────────────────────────────────────────────────────
+    // ── Agent details ──────────────────────────────────────────────────
 
-    fn refresh_agent_routines(&mut self, cx: &mut Context<Self>) {
+    fn describe_agent_model(&mut self, name: &str, fallback: String) {
+        self.agents.panel.detail_model = Some((name.to_owned(), fallback));
+        if !self.agents.describe_unsupported {
+            self.call(
+                "profiles.describe",
+                json!({"name": name}),
+                Call::Agents(AgentCall::DetailModel(name.to_owned())),
+            );
+        }
+    }
+
+    fn refresh_agent_details(&mut self, cx: &mut Context<Self>) {
         let Selection::Agent(name) = self.agents.panel.selection.clone() else {
             return;
         };
         if !self.agents.panel.open {
             return;
+        }
+        // profiles.list reads the raw file. Resolve inherited settings with
+        // profiles.describe once per selection, even as the roster refreshes.
+        if self.agents.agent(&name).is_some_and(|a| a.model.is_empty()) {
+            let cached = self.agents.panel.detail_model.as_ref();
+            if cached.is_none_or(|(id, _)| id != &name) {
+                self.describe_agent_model(&name, String::new());
+            }
+        } else {
+            self.agents.panel.detail_model = None;
         }
         let Some(gateway) = self.gateway.clone() else {
             return;
@@ -2009,8 +2811,10 @@ impl Desktop {
                 })
                 .collect();
             let _ = view.update(cx, |this, cx| {
-                this.agents.routines.insert(name, routines);
-                cx.notify();
+                if this.agents.agent(&name).is_some() {
+                    this.agents.routines.insert(name, routines);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -2040,7 +2844,9 @@ impl Desktop {
             return;
         }
         self.close_cron(window, cx);
-        self.close_files(window, cx);
+        if !self.close_files(window, cx) {
+            return;
+        }
         self.close_review(window, cx);
         self.close_palette(window, cx);
         self.close_profile_editor(window, cx);
@@ -2052,7 +2858,7 @@ impl Desktop {
             Selection::NewRoom => self.start_room_form(window, cx),
             other => {
                 self.agents.panel.selection = other;
-                self.refresh_agent_routines(cx);
+                self.refresh_agent_details(cx);
             }
         }
         self.workspace_focus.focus(window, cx);
@@ -2063,7 +2869,11 @@ impl Desktop {
         if !self.agents.panel.open {
             return;
         }
+        if let Selection::Agent(profile) = &self.agents.panel.selection {
+            self.agents.screens.dismiss(profile, std::time::Instant::now());
+        }
         self.agents.panel.open = false;
+        self.agents.panel.detail_model = None;
         self.agents.panel.agent_form = None;
         self.agents.panel.room_form = None;
         self.workspace_focus.focus(window, cx);
@@ -2075,7 +2885,7 @@ impl Desktop {
         self.agents.panel.agent_form = None;
         self.agents.panel.room_form = None;
         self.agents.panel.error = None;
-        self.refresh_agent_routines(cx);
+        self.refresh_agent_details(cx);
         cx.notify();
     }
 
@@ -2113,12 +2923,27 @@ impl Desktop {
             }
             state
         });
+        let loading_config = agent.as_ref().is_some_and(|agent| {
+            !self.agents.describe_unsupported
+                && self.call(
+                    "profiles.describe",
+                    json!({"name": agent.name}),
+                    Call::Agents(AgentCall::EditorDescribe(title.entity_id())),
+                )
+        });
         self.agents.panel.agent_form = Some(AgentForm {
             name,
             title,
             description,
             color: agent.as_ref().and_then(|agent| agent.color),
             clone_default: true,
+            appearance: agent
+                .as_ref()
+                .map(|a| appearance(&a.name, &a.title, &a.description, a.color))
+                .unwrap_or_default(),
+            loading_config,
+            config: None,
+            confirmation: None,
             editing: agent.map(|agent| agent.name),
         });
         if self
@@ -2143,41 +2968,26 @@ impl Desktop {
             return;
         }
         let name = form.name.read(cx).value().trim().to_owned();
-        let title = form.title.read(cx).value().trim().to_owned();
-        let description = form.description.read(cx).value().trim().to_owned();
-        let mut fields = Map::new();
-        fields.insert(
-            "title".into(),
-            json!(if title.is_empty() {
-                name.clone()
-            } else {
-                title
-            }),
-        );
-        fields.insert(
-            "description".into(),
-            if description.is_empty() {
-                Value::Null
-            } else {
-                json!(description)
-            },
-        );
-        fields.insert(
-            "color".into(),
-            form.color
-                .map_or(Value::Null, |color| json!(color_text(color))),
-        );
+        let mut fields = form.current_appearance(cx);
         if let Some(editing) = form.editing.clone() {
             let Some(agent) = self.agents.agent(&editing) else {
                 return;
             };
-            let patch = agent.meta_patch(fields);
-            self.agents.panel.busy = self.call(
-                "profiles.configure",
-                patch,
-                Call::Agents(AgentCall::Configure(editing)),
-            );
-            self.agents.panel.agent_form = None;
+            let mut patch = if fields == form.appearance {
+                json!({"name": editing})
+            } else {
+                agent.meta_patch(fields)
+            };
+            if let Some(config) = &form.config
+                && let Err(message) = config.write(&mut patch, cx)
+            {
+                self.agents.panel.error = Some(message.into());
+            } else if patch.as_object().is_some_and(|obj| obj.len() == 1) {
+                self.agents.panel.agent_form = None;
+                self.agents.panel.error = None;
+            } else {
+                self.save_agent_edit(patch);
+            }
             cx.notify();
             return;
         }
@@ -2381,34 +3191,171 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(super) fn room_draft(&self, id: &str) -> Option<&RoomDraft> {
+        self.workspace()?.room_drafts.get(id)
+    }
+
+    pub(super) fn pending_room_post(&self, id: &str) -> Option<&PendingRoomPost> {
+        self.room_draft(id)?.pending.as_ref()
+    }
+
+    pub(super) fn room_post_locked(&self, id: &str) -> bool {
+        self.pending_room_post(id).is_some()
+            || self
+                .agents
+                .feeds
+                .get(id)
+                .is_some_and(|f| f.sending.is_some())
+    }
+
+    fn room_post_confirmed(
+        &mut self,
+        room: &str,
+        event: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_room_post(room).is_none_or(|p| p.id != event) {
+            return;
+        }
+        let workspace = self.workspace_mut();
+        let Some(post) = workspace.room_drafts.remove(room).and_then(|d| d.pending) else {
+            return;
+        };
+        if let Some(files) = workspace.draft_files.get_mut(&post.key) {
+            files.retain(|file| !post.files.contains(file));
+            if files.is_empty() {
+                workspace.draft_files.remove(&post.key);
+            }
+        }
+        if let Some(feed) = self.agents.feeds.get_mut(room) {
+            feed.sending = None;
+            feed.post_error = None;
+        }
+        if self.agents.room_ui.room == room
+            && let Some(input) = self.agents.room_ui.composer.clone()
+            && let Some(window) = window
+        {
+            input.update(cx, |field, cx| field.set_value("", window, cx));
+        }
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_room_reply(&mut self, cx: &mut Context<Self>) {
+        let id = self.agents.room_ui.room.clone();
+        if !self.room_post_locked(&id)
+            && let Some(draft) = self.workspace_mut().room_drafts.get_mut(&id)
+        {
+            draft.reply = None;
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn reply_in_room(&mut self, seq: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.agents.room_ui.room.clone();
+        if self.room_post_locked(&id) {
+            return;
+        }
+        let Some(feed) = self.agents.feeds.get(&id) else {
+            return;
+        };
+        let Some(event) = feed.events.iter().find(|e| e.seq == seq) else {
+            return;
+        };
+        let reply = event.reply();
+        let author = (event.kind == "message.member").then(|| event.member.clone());
+        self.workspace_mut()
+            .room_drafts
+            .entry(id.clone())
+            .or_default()
+            .reply = reply;
+        self.schedule_save(cx);
+        let member = self.agents.room(&id).and_then(|r| {
+            r.members
+                .iter()
+                .find(|m| Some(&m.member_id) == author.as_ref())
+        });
+        if let Some(input) = &self.agents.room_ui.composer {
+            input.update(cx, |field, cx| {
+                if let Some(member) = member {
+                    let tag = format!("@{}", member.handle);
+                    let draft = field.value();
+                    if draft.split_whitespace().next() != Some(tag.as_str()) {
+                        field.set_value(format!("{tag} {draft}"), window, cx);
+                    }
+                }
+                field.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
     pub(super) fn send_room_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.active_room() else {
             return;
         };
-        if self.agents.room_ui.room != id {
+        if self.agents.room_ui.room != id || self.agents.groups_capable != Some(true) {
             return;
         }
         let Some(composer) = self.agents.room_ui.composer.clone() else {
             return;
         };
+        if self
+            .agents
+            .feeds
+            .get(&id)
+            .is_some_and(|f| f.sending.is_some())
+        {
+            return;
+        }
+        if let Some(post) = self.pending_room_post(&id).cloned() {
+            if self.out.is_some() {
+                self.dispatch_room_post(id, post, true, cx);
+            }
+            return;
+        }
         if self.room_mention_open(window, cx) {
             self.choose_room_mention(None, window, cx);
             return;
         }
         let text = composer.read(cx).value().trim().to_owned();
-        if text.is_empty() {
+        let files = self.draft_files();
+        if (text.is_empty() && files.is_empty())
+            || self.clipboard_loading()
+            || (!files.is_empty() && !self.agents.methods.contains("groups.attachment.upload"))
+            || self.out.is_none()
+        {
             return;
         }
+        let key = self.key();
         let event = uuid::Uuid::new_v4().simple().to_string();
-        let sent = self.call(
-            "groups.send",
-            json!({"room_id": id, "event_id": event, "payload": {"text": text, "thread_id": event}}),
-            Call::Agents(AgentCall::Send(id.clone())),
+        let draft = self
+            .workspace_mut()
+            .room_drafts
+            .entry(id.clone())
+            .or_default();
+        draft.text = text.clone();
+        let thread = draft
+            .reply
+            .as_ref()
+            .map_or_else(|| event.clone(), |r| r.thread.clone());
+        let feed = self.agents.feeds.entry(id.clone()).or_default();
+        feed.sending = Some(event.clone());
+        feed.post_error = None;
+        self.continue_post(
+            RoomPost {
+                room: id,
+                key,
+                text,
+                id: event,
+                thread,
+                files,
+                manifest: Vec::new(),
+            },
+            cx,
         );
-        if sent {
-            self.agents.feeds.entry(id).or_default().sending += 1;
-            composer.update(cx, |field, cx| field.set_value("", window, cx));
-        }
         cx.notify();
     }
 
@@ -2420,6 +3367,18 @@ impl Desktop {
             let field = composer.read(cx);
             (field.value().to_string(), field.cursor())
         };
+        let room = self.agents.room_ui.room.clone();
+        if !self.room_post_locked(&room)
+            && self.room_draft(&room).map_or("", |d| d.text.as_str()) != value
+        {
+            self.workspace_mut()
+                .room_drafts
+                .entry(room)
+                .or_default()
+                .text = value.clone();
+            self.schedule_save(cx);
+            cx.notify();
+        }
         let token = mention_token(&value, cursor);
         let mention = &self.agents.room_ui.mention;
         if token == mention.token {
@@ -2555,7 +3514,7 @@ impl Desktop {
         cx.notify();
     }
 
-    /// Answers a member's approval request, or retries a failed turn.
+    /// Act only on the exact attempt still offered in the most recent state.
     pub(super) fn answer_room_action(
         &mut self,
         id: &str,
@@ -2563,20 +3522,36 @@ impl Desktop {
         choice: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        let Some(method) = action_method(action, choice) else {
+            return;
+        };
+        if self.agents.room_ui.room != id
+            || self.agents.room_ui.busy
+            || !self.agents.methods.contains(method)
+            || !self
+                .agents
+                .states
+                .get(id)
+                .is_some_and(|s| s.pending.contains(action))
+        {
+            return;
+        }
+        if method == "groups.discard" && self.agents.room_ui.discard.as_ref() != Some(action) {
+            self.agents.room_ui.discard = Some(action.clone());
+            cx.notify();
+            return;
+        }
+        self.agents.room_ui.discard = None;
         let mut params = json!({
             "room_id": id,
             "member_id": action["member_id"],
             "task_id": action["task_id"],
             "execution_generation": action["execution_generation"],
         });
-        let method = match choice {
-            Some(choice) => {
-                params["choice"] = json!(choice);
-                params["request_id"] = action["request_id"].clone();
-                "groups.approve"
-            }
-            None => "groups.retry",
-        };
+        if let Some(choice) = choice {
+            params["choice"] = json!(choice);
+            params["request_id"] = action["request_id"].clone();
+        }
         self.agents.room_ui.busy = self.call(
             method,
             params,
@@ -2671,7 +3646,13 @@ impl Desktop {
                     .map(|member| member.member_id.clone())
             })
             .unwrap_or_default();
+        self.call(
+            "groups.capabilities",
+            json!({}),
+            Call::Agents(AgentCall::Capabilities),
+        );
         self.agents.room_ui.settings = Some(RoomSettings {
+            editor: None,
             routing: state.routing.clone(),
             lead,
             purpose,
@@ -2679,6 +3660,58 @@ impl Desktop {
         });
         self.agents.room_ui.rename = None;
         self.agents.room_ui.confirm_disband = false;
+        cx.notify();
+    }
+
+    pub(super) fn edit_members(&mut self, cx: &mut Context<Self>) {
+        let Some(room) = self.agents.room(&self.agents.room_ui.room) else {
+            return;
+        };
+        let editor = MemberEditor::new(room, &self.agents);
+        if let Some(settings) = &mut self.agents.room_ui.settings {
+            settings.editor = Some(editor);
+            self.agents.room_ui.error = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn membership_busy(&self, id: &str) -> bool {
+        self.agents.states.get(id).is_some_and(|s| {
+            s.working
+                || !s.pending.is_empty()
+                || s.counts.get("indeterminate").copied().unwrap_or(0) > 0
+        }) || self.agents.feeds.get(id).is_some_and(|f| {
+            f.sending.is_some()
+                || (self
+                    .agents
+                    .states
+                    .get(id)
+                    .is_none_or(|s| s.activity.is_none())
+                    && !replying(&f.events).is_empty())
+        })
+    }
+
+    pub(super) fn save_members(&mut self, cx: &mut Context<Self>) {
+        let ui = &self.agents.room_ui;
+        if ui.busy
+            || self.membership_busy(&ui.room)
+            || !self.agents.methods.contains("groups.members.update")
+        {
+            return;
+        }
+        let Some(params) = ui
+            .settings
+            .as_ref()
+            .and_then(|s| s.editor.as_ref())
+            .and_then(|editor| editor.request(&self.agents))
+        else {
+            return;
+        };
+        self.agents.room_ui.busy = self.call(
+            "groups.members.update",
+            params,
+            Call::Agents(AgentCall::Members(ui.room.clone())),
+        );
         cx.notify();
     }
 
@@ -2772,9 +3805,15 @@ impl Desktop {
         if self.agents.room_ui.room == id && self.agents.room_ui.composer.is_some() {
             return;
         }
+        let draft = self
+            .room_draft(id)
+            .map(|d| d.text.clone())
+            .unwrap_or_default();
         let composer = cx.new(|cx| {
-            gpui_component::input::InputState::new(window, cx)
-                .placeholder(tr("发消息，用 @ 点名某个成员，@all 叫所有人"))
+            let mut field = gpui_component::input::InputState::new(window, cx)
+                .placeholder(tr("发消息，用 @ 点名某个成员，@all 叫所有人"));
+            field.set_value(draft, window, cx);
+            field
         });
         let events = vec![
             cx.subscribe_in(&composer, window, |this, _, event, window, cx| {
@@ -2958,7 +3997,10 @@ impl Desktop {
 
     pub(super) fn room_activity(&self, room: &Room) -> Option<Activity> {
         let state = self.agents.states.get(&room.id);
-        if state.is_some_and(|state| state.approvals().next().is_some()) {
+        if state.is_some_and(|state| {
+            state.approvals().next().is_some()
+                || state.pending.iter().any(|a| a["kind"] == "discard")
+        }) {
             return Some(Activity::NeedsYou);
         }
         if state.is_some_and(RoomState::failed) {
@@ -3025,6 +4067,21 @@ mod tests {
         assert_eq!(patch["ui_meta_expected_revisions"]["hermes-bots"], 3);
         assert_eq!(patch["ui_meta"]["hermes-bots"]["title"], "Ops Desk");
         assert!(patch["ui_meta"]["hermes-bots"]["created"].is_i64());
+    }
+
+    #[test]
+    fn details_prefer_the_profiles_own_model_over_fallbacks() {
+        let mut agents = Agents::default();
+        let mut default = agent("default", None);
+        default.model = "gateway-default".into();
+        agents.roster.push(default);
+        let mut copy = agent("work-2", Some("Work (copy)"));
+        assert_eq!(agents.detail_model(&copy), "gateway-default");
+        agents.panel.detail_model = Some((copy.name.clone(), "inherited".into()));
+        assert_eq!(agents.detail_model(&copy), "inherited");
+        assert_eq!(agents.detail_model(&agent("other", None)), "gateway-default");
+        copy.model = "custom".into();
+        assert_eq!(agents.detail_model(&copy), "custom");
     }
 
     #[test]
@@ -3176,6 +4233,29 @@ mod tests {
     }
 
     #[test]
+    fn membership_preserves_existing_seats_and_revision() {
+        let room = Room::from_wire(&json!({"room_id":"r","revision":4,"members":[
+            {"member_id":"remote","profile":"ops","handle":"peer","target":{"kind":"peer","install_id":"p"}},
+            {"member_id":"gone","profile":"old","handle":"old"}
+        ]})).unwrap();
+        let mut agents = Agents::default();
+        agents.roster.push(agent("ops", None));
+        agents.seatable.push("ops".into());
+        let mut editor = MemberEditor::new(&room, &agents);
+        assert!(editor.request(&agents).is_none());
+        editor.toggle("gone");
+        assert!(editor.request(&agents).is_none());
+        editor.toggle("ops");
+        let request = editor.request(&agents).unwrap();
+        assert_eq!(request["expected_revision"], 4);
+        assert_eq!(request["members"][0], room.members[0].wire);
+        assert_eq!(request["members"][1]["profile"], "ops");
+        assert_eq!(editor.request(&agents).unwrap(), request);
+        agents.seatable.clear();
+        assert!(editor.request(&agents).is_none());
+    }
+
+    #[test]
     fn room_events_become_lines_and_live_turns() {
         let room = Room::from_wire(&json!({
             "room_id": "r", "name": "Team", "revision": 1, "latest_seq": 4,
@@ -3219,6 +4299,101 @@ mod tests {
             wire["event_id"] = wire["payload"]["thread_id"].clone();
         }
         RoomEvent::from_wire(&wire, None).unwrap()
+    }
+
+    #[test]
+    fn replies_use_thread_and_only_quote_known_discussions() {
+        let events = [
+            event(1, "message.user", json!({"thread_id":"t","text":"first"})),
+            event(
+                2,
+                "message.member",
+                json!({"thread_id":"t","discussion_event_id":"t","text":"one\ntwo"}),
+            ),
+            event(3, "message.user", json!({"thread_id":"t","text":"more"})),
+            event(4, "message.user", json!({"thread_id":"new","text":"other"})),
+        ];
+        let reply = events[1].reply().unwrap();
+        assert_eq!(reply.thread, "t");
+        assert_eq!(reply.quote, "one");
+        let quotes = room_quotes(&events);
+        assert_eq!(quotes[&2].seq, 1);
+        assert_eq!(quotes[&3].seq, 1);
+        assert!(!quotes.contains_key(&4));
+    }
+
+    #[test]
+    fn shared_links_are_unique_web_urls_newest_first() {
+        let messages = [
+            event(
+                1,
+                "message.user",
+                json!({"text":"[docs](https://a.test/docs) file:///tmp/x"}),
+            ),
+            event(
+                2,
+                "message.member",
+                json!({"text":"http://b.test。 https://a.test/docs."}),
+            ),
+        ];
+        assert_eq!(
+            shared_links(&messages),
+            vec!["http://b.test", "https://a.test/docs"]
+        );
+    }
+
+    #[test]
+    fn approval_needs_the_exact_offer_and_a_visible_operation() {
+        let mut action = json!({"kind":"approval","task_id":"t","execution_generation":1,"member_id":"m",
+            "request_id":"r","approval":{"description":"summary","choices":["deny","once"]}});
+        assert_eq!(action_method(&action, Some("once")), None);
+        assert_eq!(action_method(&action, Some("deny")), Some("groups.approve"));
+        action["approval"]["command"] = json!("pwd");
+        assert_eq!(approval_operation(&action), Some("pwd"));
+        assert_eq!(action_method(&action, Some("once")), Some("groups.approve"));
+        action["approval"]["prompt_id"] = json!("other");
+        assert_eq!(action_method(&action, Some("once")), None);
+        action["approval"] =
+            json!({"command":"<terminal> (rule)","description":"Run pwd","choices":["deny"]});
+        assert_eq!(approval_operation(&action), Some("Run pwd"));
+        assert_eq!(action_method(&action, Some("once")), None);
+        action["kind"] = json!("discard");
+        assert_eq!(action_method(&action, None), Some("groups.discard"));
+        action["execution_generation"] = json!(0);
+        assert_eq!(action_method(&action, None), None);
+    }
+
+    #[test]
+    fn scheduler_identity_is_never_inferred_from_a_name() {
+        for (id, scheduled) in [("cron:1", true), ("cron-notice:2", true), ("uid:3", false)] {
+            let row=RoomEvent::from_wire(&json!({"seq":1,"kind":"message.user","actor":{"kind":"user","id":id,"display_name":"cron:task"},"payload":{"text":"test"}}),None).unwrap();
+            assert_eq!(row.scheduled.is_some(), scheduled);
+        }
+    }
+
+    #[test]
+    fn only_the_matching_receipt_or_durable_user_event_confirms_a_room_send() {
+        let post = PendingRoomPost {
+            id: "abc".into(),
+            key: "room:r".into(),
+            files: vec![],
+            payload: json!({"thread_id":"topic","text":"hello"}),
+        };
+        assert!(!post.matches_receipt(&json!({"accepted":true})));
+        assert!(!post.matches_receipt(&json!({"accepted":true,"client_event_id":"other"})));
+        assert!(!post.matches_receipt(&json!({"accepted":false,"client_event_id":"abc"})));
+        assert!(post.matches_receipt(&json!({"accepted":true,"client_event_id":"abc"})));
+        let stored: PendingRoomPost = serde_json::from_value(json!(post)).unwrap();
+        assert_eq!(post.request("r"), stored.request("r"));
+        let mut message = event(
+            1,
+            "message.user",
+            json!({"thread_id":"topic","text":"hello"}),
+        );
+        assert!(!post.logged(&[message.clone()]));
+        message.event_id =
+            "user:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into();
+        assert!(post.logged(&[message]));
     }
 
     #[test]
@@ -3370,6 +4545,42 @@ mod tests {
             ),
             Some(Line::Status("Ops 把这条交给了 Res".into()))
         );
+    }
+
+    #[test]
+    fn room_activity_prefers_live_tasks_and_current_discussions() {
+        let events = [
+            event(1, "message.user", json!({"thread_id":"a"})),
+            event(
+                2,
+                "turn.failed",
+                json!({"thread_id":"a","discussion_event_id":"a","member_id":"ops"}),
+            ),
+            event(
+                3,
+                "turn.settled",
+                json!({"thread_id":"a","discussion_event_id":"a","member_id":"dev"}),
+            ),
+            event(4, "message.user", json!({"thread_id":"b"})),
+        ];
+        let state = RoomState::from_wire(&json!({"driver_status":{"max_rounds":5,
+        "counts":{"failed":10,"queued":2},"member_activity":[
+            {"member_id":"qa","thread_id":"a","round_index":2,"status":"running","progress_at":10},
+            {"member_id":"qa","thread_id":"b","round_index":0,"status":"queued"},
+            {"member_id":"pm","thread_id":"b","round_index":0,"status":"queued"}
+        ]}}));
+        let progress = RoomProgress::read(&events, Some(&state), None, 130.);
+        assert_eq!(progress.round, Some(3));
+        assert_eq!(progress.members["qa"], MemberPhase::Stalled);
+        assert_eq!(progress.members["pm"], MemberPhase::Queued);
+        assert_eq!(progress.members["ops"], MemberPhase::Failed);
+        assert_eq!(progress.members["dev"], MemberPhase::Settled);
+        assert_eq!(
+            RoomProgress::read(&events, Some(&state), None, 129.).members["qa"],
+            MemberPhase::Running
+        );
+        assert!(state.working);
+        assert_eq!(state.counts["failed"], 10);
     }
 
     #[test]

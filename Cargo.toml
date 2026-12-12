@@ -10,6 +10,7 @@ repository = "https://github.com/hejuntt1014/hermes-desktop-lite"
 
 [dependencies]
 hermes-client-core = { path = "crates/hermes-client-core" }
+hermes-terminal = { path = "crates/hermes-terminal" }
 base64 = "0.22"
 calamine = { version = "0.38", features = ["chrono"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -41,6 +42,7 @@ tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+portable-pty = "0.9"
 
 # Pet games run in the system's own web view (WebView2 on Windows, WKWebView
 # on macOS); Linux opens them in the default browser instead.

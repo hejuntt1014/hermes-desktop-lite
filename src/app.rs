@@ -24,6 +24,8 @@ use crate::{
 
 #[path = "activity.rs"]
 mod activity;
+#[path = "session_control.rs"]
+pub(crate) mod session_control;
 #[path = "clarify.rs"]
 mod clarify;
 #[path = "conversation_files.rs"]
@@ -41,6 +43,8 @@ mod voice_view;
 mod voice_wake;
 #[path = "message_bookmarks.rs"]
 mod message_bookmarks;
+#[path = "message_reactions.rs"]
+pub(crate) mod message_reactions;
 use clarify::Clarify;
 #[path = "pane_layout.rs"]
 mod pane_layout;
@@ -50,6 +54,8 @@ use pane_layout::PaneResize;
 pub(crate) use pane_layout::initial_window_bounds;
 #[path = "remote_refs.rs"]
 mod remote_refs;
+#[path = "terminal/mod.rs"]
+mod terminal;
 #[path = "review.rs"]
 mod review;
 use review::Review;
@@ -57,6 +63,8 @@ use review::Review;
 mod workspace_files;
 #[path = "workspace_scope.rs"]
 mod workspace_scope;
+#[path = "cwd_picker.rs"]
+mod cwd_picker;
 use workspace_files::{FileDownload, WorkspaceFiles};
 #[path = "background_view.rs"]
 mod background_view;
@@ -67,8 +75,18 @@ mod theme_designer;
 use background_view::BackgroundView;
 #[path = "settings_view.rs"]
 mod settings_view;
+#[path = "auto_archive.rs"]
+mod auto_archive;
 #[path = "mcp_panel.rs"]
 mod mcp_panel;
+#[path = "provider_panel.rs"]
+mod provider_panel;
+#[path = "skills_panel.rs"]
+mod skills_panel;
+#[path = "toolsets_panel.rs"]
+mod toolsets_panel;
+#[path = "messaging_panel.rs"]
+mod messaging_panel;
 use settings_view::SettingsView;
 #[path = "palette.rs"]
 mod palette;
@@ -112,10 +130,16 @@ mod reference_menu;
 use reference_menu::{PathLookup, ReferenceMenu};
 #[path = "agents.rs"]
 mod agents;
+#[path = "screen.rs"]
+mod screen;
+#[path = "agent_config.rs"]
+mod agent_config;
 #[path = "cron_inbox.rs"]
 mod cron_inbox;
 #[path = "cron_tasks.rs"]
 mod cron_tasks;
+#[path = "group_files.rs"]
+mod group_files;
 #[path = "stage.rs"]
 mod stage;
 pub(crate) use stage::Stage;
@@ -138,8 +162,14 @@ use unread_sessions::UnreadSessions;
 mod profile_editor;
 #[path = "profiles.rs"]
 mod profiles;
+#[path = "projects.rs"]
+mod projects;
 #[path = "session_dialog.rs"]
 mod session_dialog;
+#[path = "session_import.rs"]
+mod session_import;
+#[path = "session_delete.rs"]
+mod session_delete;
 use profiles::Profiles;
 #[path = "gateway_panel.rs"]
 mod gateway_panel;
@@ -193,12 +223,15 @@ mod pet_game_sync;
 mod pet_sharpen;
 
 enum Call {
+    ChangeCwd(workspace_scope::WorkspaceScope),
+    Projects(projects::Request),
     Mcp(u64, mcp_panel::Action),
     Create {
         draft: String,
         request: String,
         profile: String,
         draft_upload: bool,
+        assign_project: Option<String>,
     },
     Replay(String),
     Resume {
@@ -220,7 +253,11 @@ enum Call {
     ReasoningDisplay(slash_menu::Scope),
     CronInbox(cron_inbox::InboxRequest),
     WorkStatus(activity::WorkRequest),
+    WorkAction(activity::Target, activity::Action),
     WorkRoster(String),
+    SessionControl(session_control::Request),
+    SessionImport(Uuid),
+    React(message_reactions::Request),
     ModelOptions(model_controls::MenuScope, model_controls::MenuRequest),
     ModelTiers(String, crate::settings::ModelChoice),
     ApprovalMode(String, bool),
@@ -232,6 +269,7 @@ enum Call {
     Rewrite(String, String),
     SlashSuggestions(Lookup),
     CatalogSlash(slash_menu::Scope, String),
+    SidePrompt(slash_menu::SideRequest),
     PathSuggestions(PathLookup),
     CancelQueued(String, String),
     ReplaceQueued(String, String, String),
@@ -243,11 +281,13 @@ enum Call {
     },
     Pet(pet_controller::PetCall),
     Agents(agents::AgentCall),
+    Screen(screen::Request),
 }
 
 #[derive(Clone, Copy)]
 enum TabClose {
     Current,
+    Deleted,
     Others,
     Right,
     All,
@@ -277,10 +317,14 @@ pub struct Desktop {
     unread_sessions: UnreadSessions,
     sidebar_list: view::SidebarList,
     work_monitor: activity::WorkMonitor,
+    reactions_unavailable: bool,
     cron: cron_tasks::CronTasks,
     agents: agents::Agents,
     next: Option<usize>,
     profiles: Profiles,
+    projects: projects::Projects,
+    cwd_picker: Option<cwd_picker::Picker>,
+    cwd_unavailable: bool,
     profile_editor: profile_editor::ProfileEditor,
     archived_only: bool,
     /// Reminder bubble beside the archived toggle after it stays on a while.
@@ -306,6 +350,7 @@ pub struct Desktop {
     references: ReferenceMenu,
     clipboard_pastes: HashMap<String, usize>,
     search: Entity<InputState>,
+    roster_search: Entity<InputState>,
     address: Entity<InputState>,
     token: Entity<InputState>,
     rename: Entity<InputState>,
@@ -319,6 +364,7 @@ pub struct Desktop {
     theme_editor: Option<theme_editor::ThemeEditor>,
     theme_designer: theme_designer::ThemeDesigner,
     files: WorkspaceFiles,
+    terminals: terminal::Terminals,
     review: Review,
     attachment_cache: attachment_cache::AttachmentCache,
     file_download: FileDownload,
@@ -331,6 +377,10 @@ pub struct Desktop {
     x11_client_chrome: bool,
     maximized_drag: Option<Point<Pixels>>,
     session_dialog: Option<session_dialog::SessionDialog>,
+    session_import: Option<session_import::ImportDialog>,
+    import_unavailable: bool,
+    session_deletion: session_delete::SessionDeletion,
+    auto_archive: auto_archive::AutoArchive,
     list: ListState,
     transcript_scrollbar: timeline::TranscriptScrollbar,
     tab_scroll: ScrollHandle,
@@ -383,6 +433,8 @@ impl Desktop {
                 .placeholder(tr("输入消息…"))
         });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索会话")));
+        let roster_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索智能体和群聊")));
         let palette_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索会话或操作…")));
         let transcript_search =
@@ -438,6 +490,9 @@ impl Desktop {
                     cx.notify();
                 }
             }),
+            cx.subscribe_in(&roster_search, window, |_, _, _: &InputEvent, _, cx| {
+                cx.notify()
+            }),
             cx.subscribe_in(&search, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::Change) {
                     let query = this.search.read(cx).value().trim().to_owned();
@@ -467,6 +522,7 @@ impl Desktop {
             token,
             rename,
             search,
+            roster_search,
             composer,
             composer_expanded: false,
             slash_menu: SlashMenu::default(),
@@ -478,6 +534,7 @@ impl Desktop {
             theme_editor: None,
             theme_designer: Default::default(),
             settings_view: SettingsView::new(&settings, cx),
+            terminals: Default::default(),
             files: WorkspaceFiles::new(cx.focus_handle()),
             review: Review::new(cx.focus_handle()),
             attachment_cache: Default::default(),
@@ -508,10 +565,14 @@ impl Desktop {
             unread_sessions: UnreadSessions::default(),
             sidebar_list: view::SidebarList::default(),
             work_monitor: activity::WorkMonitor::default(),
+            reactions_unavailable: false,
             cron: cron_tasks::CronTasks::default(),
             agents: agents::Agents::default(),
             next: None,
             profiles: Profiles::default(),
+            projects: Default::default(),
+            cwd_picker: None,
+            cwd_unavailable: false,
             profile_editor: profile_editor::ProfileEditor::default(),
             archived_only: false,
             archived_hint: false,
@@ -539,6 +600,10 @@ impl Desktop {
             rewrite_editor: None,
             queue_editor: None,
             session_dialog: None,
+            session_import: None,
+            import_unavailable: false,
+            session_deletion: Default::default(),
+            auto_archive: Default::default(),
             list: list.clone(),
             transcript_scrollbar: timeline::TranscriptScrollbar::new(list),
             tab_scroll: ScrollHandle::new(),
@@ -588,14 +653,17 @@ impl Desktop {
             }));
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            let _ = weak.update(cx, |this, cx| {
+            weak.update(cx, |this, cx| {
+                if this.protect_file_edits(cx) {
+                    return false;
+                }
                 // The desktop pet window must not keep the app alive.
                 this.pet_close_overlay(cx);
                 this.record_window(window);
                 this.remember_reading();
                 this.persist(cx);
-            });
-            true
+                true
+            }).unwrap_or(true)
         });
         this.restore_background(window, cx);
         this.restore_gateway(window, cx);
@@ -612,11 +680,18 @@ impl Desktop {
     }
 
     fn connect(&mut self, gateway: Gateway, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.close_files(window, cx) {
+            return;
+        }
         self.connection = None;
         self.out = None;
         self.list_job = None;
         self.pending.clear();
         self.session_dialog = None;
+        self.cwd_picker = None;
+        self.session_import = None;
+        self.session_deletion = Default::default();
+        self.auto_archive = Default::default();
         self.history_reads.clear();
         self.branch_requests.clear();
         self.sessions.clear();
@@ -629,6 +704,7 @@ impl Desktop {
         self.cron = cron_tasks::CronTasks::default();
         self.agents = agents::Agents::default();
         self.profiles = Profiles::default();
+        self.projects = Default::default();
         self.profile_editor = profile_editor::ProfileEditor::default();
         self.notified_prompts.clear();
         self.pending_bookmark = None;
@@ -643,8 +719,8 @@ impl Desktop {
         self.approval_status = ApprovalStatus::default();
         self.busy_input = BusyInput::default();
         self.close_image(window, cx);
-        self.close_files(window, cx);
         self.close_review(window, cx);
+        self.terminals = Default::default();
         self.files.clear();
         self.attachment_cache.clear();
         self.review.clear();
@@ -660,6 +736,8 @@ impl Desktop {
         self.next = None;
         self.refreshing = false;
         self.query.clear();
+        self.roster_search
+            .update(cx, |field, cx| field.set_value("", window, cx));
         self.search
             .update(cx, |field, cx| field.set_value("", window, cx));
         self.workspace_mut().restore_tabs();
@@ -678,6 +756,7 @@ impl Desktop {
     }
 
     fn restart(&mut self, gateway: Gateway, window: &mut Window, cx: &mut Context<Self>) {
+        self.agents.screens = Default::default();
         self.device_connected(false);
         self.pet_prepare_connection(cx);
         self.reset_voice_connection();
@@ -733,7 +812,10 @@ impl Desktop {
             .get(session.timing_key(key))
     }
 
-    fn save_transcript_timings(&mut self, key: &str, cx: &mut Context<Self>) {
+    fn save_transcript_updates(&mut self, key: &str, cx: &mut Context<Self>) {
+        for receipt in std::mem::take(&mut self.sessions.get_mut(key).unwrap().side_results) {
+            self.store_command_receipt(key, receipt);
+        }
         let session = &self.sessions[key];
         if session.recorded_timings.is_empty() {
             return;
@@ -771,6 +853,10 @@ impl Desktop {
     }
 
     fn persist(&mut self, cx: &mut Context<Self>) {
+        self.persist_checked(cx);
+    }
+
+    fn persist_checked(&mut self, cx: &mut Context<Self>) -> bool {
         // A theme on preview is never recorded: the file keeps the one before it.
         let previewing = self
             .theme_designer
@@ -792,7 +878,9 @@ impl Desktop {
             cx.notify();
         } else {
             self.prune_clipboard_files();
+            return true;
         }
+        false
     }
 
     fn draft_changed(&mut self, cx: &mut Context<Self>) {
@@ -829,6 +917,7 @@ impl Desktop {
         });
         for (input, placeholder) in [
             (&self.search, tr("搜索会话")),
+            (&self.roster_search, tr("搜索智能体和群聊")),
             (&self.palette.input, tr("搜索会话或操作…")),
             (&self.transcript_find.input, tr("会话内查找")),
             (&self.model_controls.search, tr("搜索模型或提供商")),
@@ -963,10 +1052,12 @@ impl Desktop {
     }
 
     fn select_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.close_files(window, cx) {
+            return;
+        }
         self.voice.stop_on_tab_change(id);
         self.close_queue_editor(window, cx);
         self.close_rewrite(window, cx);
-        self.close_files(window, cx);
         self.close_review(window, cx);
         let Some((index, tab)) = self.workspace().and_then(|workspace| {
             workspace
@@ -986,6 +1077,8 @@ impl Desktop {
         let profile = self.tab_profile(&tab).to_owned();
         self.profiles.last_tabs.insert(profile, id.to_owned());
         if !unchanged {
+            // A pending change still targets its original session.
+            self.cwd_picker = None;
             self.remember_reading();
             self.close_transcript_find(window, cx);
             self.close_image(window, cx);
@@ -1018,6 +1111,9 @@ impl Desktop {
             }
             if let Some(agent) = self.agents.chat_owner(&key).map(str::to_owned) {
                 self.mark_agent_seen(&agent, cx);
+                if !unchanged {
+                    self.poll_deliveries();
+                }
             }
         } else {
             self.composer
@@ -1056,6 +1152,13 @@ impl Desktop {
     }
 
     fn new_chat_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_draft_tab(ChatTab::draft(), window, cx);
+    }
+
+    fn open_draft_tab(&mut self, mut tab: ChatTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.protect_file_edits(cx) {
+            return;
+        }
         if self.settings_open || self.gateway.is_none() {
             return;
         }
@@ -1063,7 +1166,6 @@ impl Desktop {
             // A new conversation is never archived, so show the list it lands in.
             self.set_archived_only(false, window, cx);
         }
-        let mut tab = ChatTab::draft();
         tab.profile = self.active_profile().to_owned();
         let id = tab.id.clone();
         self.workspace_mut().tabs.push(tab);
@@ -1077,6 +1179,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.protect_file_edits(cx) {
+            return;
+        }
         let workspace = self.workspace_mut();
         let existing = workspace
             .tabs
@@ -1112,6 +1217,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.protect_file_edits(cx) {
+            return;
+        }
         let profile = self.active_profile().to_owned();
         let workspace = self.workspace_mut();
         let Some(index) = workspace.tabs.iter().position(|tab| tab.id == id) else {
@@ -1121,7 +1229,7 @@ impl Desktop {
         let mut closed_active = None;
         for (position, tab) in std::mem::take(&mut workspace.tabs).into_iter().enumerate() {
             let close = match scope {
-                TabClose::Current => position == index,
+                TabClose::Current | TabClose::Deleted => position == index,
                 TabClose::Others => position != index,
                 TabClose::Right => position > index,
                 TabClose::All => true,
@@ -1130,7 +1238,7 @@ impl Desktop {
                 workspace.tabs.push(tab);
             } else if active.as_deref() == Some(tab.id.as_str()) {
                 closed_active = Some(tab);
-            } else {
+            } else if !matches!(scope, TabClose::Deleted) {
                 workspace.remember_closed(tab);
             }
         }
@@ -1140,7 +1248,9 @@ impl Desktop {
             workspace.tabs.push(draft);
         }
         if let Some(tab) = closed_active {
-            workspace.remember_closed(tab);
+            if !matches!(scope, TabClose::Deleted) {
+                workspace.remember_closed(tab);
+            }
             let next = workspace.tabs[index.min(workspace.tabs.len() - 1)]
                 .id
                 .clone();
@@ -1186,6 +1296,9 @@ impl Desktop {
     }
 
     fn reopen_chat_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.protect_file_edits(cx) {
+            return;
+        }
         if self.settings_open || self.gateway.is_none() {
             return;
         }
@@ -1240,6 +1353,7 @@ impl Desktop {
             .find(|tab| tab.id == draft)
         {
             tab.session = Some(key.to_owned());
+            tab.project = None;
             tab.title = title.to_owned();
             tab.profile = profile;
         }
@@ -1260,6 +1374,7 @@ impl Desktop {
             cx.notify();
             return;
         };
+        self.scope_projects(&scope.profile);
         let requested = scope.clone();
         let loaded = self.rows.len();
         let runtime = self.runtime.clone();
@@ -1299,6 +1414,18 @@ impl Desktop {
                 match result {
                     Ok(Ok(page)) => {
                         this.profiles.ready = true;
+                        if scope.query.is_empty() && !scope.archived {
+                            this.projects.observe_membership(&page.rows);
+                            if offset == 0 {
+                                this.refresh_project_tree();
+                            }
+                        }
+                        if scope.query.is_empty()
+                            && !page.rows.is_empty()
+                            && !page.rows.iter().any(|row| row["unread"].is_boolean())
+                        {
+                            this.unread_sessions.mark_all_unavailable = true;
+                        }
                         if offset == 0 {
                             this.rows.clear();
                         }
@@ -1469,10 +1596,16 @@ impl Desktop {
                 canonical,
                 clarify_batch,
                 device_bridge,
+                project_sessions_paging,
                 epoch,
                 version,
             } => {
                 self.out = Some(out);
+                self.probe_terminal(cx);
+                self.projects = projects::Projects::new(project_sessions_paging);
+                self.cwd_unavailable = false;
+                self.import_unavailable = false;
+                self.reactions_unavailable = false;
                 self.device_connected(device_bridge);
                 self.offer_device_access(window,cx);
                 for session in self.sessions.values_mut() {
@@ -1502,6 +1635,7 @@ impl Desktop {
                     .iter()
                     .filter(|(_, session)| {
                         session.running || session.uncertain || !session.prompts.is_empty()
+                            || !session.side_tasks.is_empty()
                     })
                     .map(|(key, _)| key.clone())
                     .collect();
@@ -1523,6 +1657,7 @@ impl Desktop {
                 }
             }
             Update::Offline { reason, retry } => {
+                self.agents.screens = Default::default();
                 self.device_connected(false);
                 self.voice_socket_offline(retry, cx);
                 self.voice_wake = Default::default();
@@ -1531,15 +1666,20 @@ impl Desktop {
                 self.model_controls.picker = None;
                 self.status = if retry { "正在重连" } else { "未连接" };
                 self.out = None;
+                self.cwd_picker = None;
+                self.projects = Default::default();
+                self.sidebar_list.invalidate();
                 self.stop_idle_cron_poll();
                 self.work_monitor = activity::WorkMonitor::default();
                 self.busy_input = BusyInput::default();
+                self.auto_archive = Default::default();
                 self.unread_sessions.clear();
                 self.unbound.clear();
                 self.list_job = None;
                 self.refreshing = false;
                 for session in self.sessions.values_mut() {
                     session.activity = Default::default();
+                    session.controls = Default::default();
                     session.upload = None;
                     session.uploading_draft_file = None;
                     session.waiting_for_draft_upload = false;
@@ -1572,6 +1712,7 @@ impl Desktop {
     }
 
     fn refresh_display_preferences(&mut self, cx: &mut Context<Self>) {
+        self.refresh_auto_archive(cx);
         let Some(gateway) = self.gateway.clone().filter(|_| self.out.is_some()) else {
             return;
         };
@@ -1626,6 +1767,8 @@ impl Desktop {
 
     fn lost(&mut self, call: Call, timeout: bool, cx: &mut Context<Self>) {
         match call {
+            Call::ChangeCwd(_) => self.cwd_failed(tr("未收到网关确认").to_owned()),
+            Call::Projects(request) => self.project_lost(request, timeout),
             Call::Mcp(request, _) => self.mcp_lost(request),
             Call::Create { .. } => {
                 self.banner = Some(tr("未收到新会话确认，草稿已保留").into());
@@ -1638,6 +1781,7 @@ impl Desktop {
             Call::CatalogSlash(scope, command) => {
                 self.slash_result(scope, command, &Value::Null, None)
             }
+            Call::SidePrompt(request) => self.side_prompt_response(request, &Value::Null, None),
             Call::SkillDispatch(key, _) => {
                 self.attachment_failed(&key, tr("未收到技能请求确认").into());
             }
@@ -1650,8 +1794,15 @@ impl Desktop {
             }
             Call::CronInbox(request) => self.lost_inbox_request(request, timeout),
             Call::Agents(call) => self.agents_lost(call, cx),
+            Call::Screen(request) => self.screen_response(
+                request, &Value::Null, Some(&json!({"message":tr("未收到网关确认")})), cx,
+            ),
             Call::WorkStatus(request) => self.finish_work(request, &Value::Null, None),
+            Call::WorkAction(target, action) => self.finish_work_action(target, action, &Value::Null, None, None, cx),
             Call::WorkRoster(profile) => self.finish_work_roster(&profile, &Value::Null, None),
+            Call::SessionControl(request) => self.finish_control(request, &Value::Null, None, None, cx),
+            Call::SessionImport(ticket) => self.lost_import_request(ticket, timeout),
+            Call::React(request) => self.finish_reaction(request, &Value::Null, None),
             Call::ModelOptions(scope, request) => self.cancel_model_options(&scope, request),
             Call::ApprovalMode(profile, write) => self.lose_approval_mode(&profile, write),
             Call::GatewayInference => self.finish_gateway_inference(None),
@@ -1703,6 +1854,10 @@ impl Desktop {
     }
 
     fn frame(&mut self, frame: Value, window: &mut Window, cx: &mut Context<Self>) {
+        if frame["method"] == "display.install.sudo" && !frame["id"].is_null() {
+            self.screen_sudo_request(&frame, window, cx);
+            return;
+        }
         if frame["method"].as_str().is_some_and(|name| name.starts_with("device.")) {
             self.device_request(&frame, window, cx);
             return;
@@ -1731,6 +1886,12 @@ impl Desktop {
             let event = &frame["params"];
             let sid = string(event, "session_id");
             let kind = string(event, "type");
+            if kind.starts_with("display.")
+                || (kind == "request.cancel" && event["payload"]["method"] == "display.install.sudo")
+            {
+                self.screen_event(kind, &event["payload"]);
+                return;
+            }
             if kind == "wake.detected" {
                 self.pet_wake();
                 self.voice_wake_detected(event, window, cx);
@@ -1795,6 +1956,11 @@ impl Desktop {
                 .get(sid)
                 .cloned()
                 .unwrap_or_else(|| sid.to_owned());
+            // Only live socket events can open Screen. Snapshot and reconnect
+            // replay go through the session reducer without this side effect.
+            if kind == "tool.start" {
+                self.agents.screen_tool_start(event, self.sessions.get(&key), received);
+            }
             let Some(session) = self.sessions.get_mut(&key) else {
                 #[cfg(windows)]
                 if matches!(kind, "message.complete" | "session.reclaimed") {
@@ -1824,6 +1990,18 @@ impl Desktop {
                 self.attach(&key, true);
                 return;
             }
+            // The legacy desktop tool emits reactions with the stored session
+            // key. Normalize it after routing, before parking or applying it.
+            let mut routed;
+            let event = if kind == "message.reaction" && !self.canonical && sid == key
+                && sid != session.runtime && !session.runtime.is_empty()
+            {
+                routed = event.clone();
+                routed["session_id"] = json!(session.runtime);
+                &routed
+            } else {
+                event
+            };
             if session.loading {
                 session.parked.push((event.clone(), received));
                 return;
@@ -1836,6 +2014,8 @@ impl Desktop {
                 return;
             }
             let was_running = session.running;
+            let previous_cwd = matches!(kind, "session.info" | "session.updated")
+                .then(|| session.cwd.clone());
             let old_seq = session.seq;
             let prior_rows = session.live.len();
             let starting_pet_question = kind == "message.start" && {
@@ -1878,8 +2058,13 @@ impl Desktop {
             if refresh {
                 session.refresh = false;
             }
+            if previous_cwd.is_some_and(|cwd| cwd != session.cwd)
+                && self.selected.as_ref() == Some(&key)
+            {
+                self.cwd_changed(cx);
+            }
             if starting_pet_question { self.pet_question_started(&key); }
-            self.save_transcript_timings(&key, cx);
+            self.save_transcript_updates(&key, cx);
             self.refresh_received_attachments(&key, &rewritten);
             self.cache_received_attachments(&key, incoming, cx);
             if let Some((runtime, profile, sequence)) = peer_prompt {
@@ -1965,13 +2150,16 @@ impl Desktop {
         let response = &frame["result"];
         let error = frame.get("error").filter(|value| !value.is_null());
         match call {
+            Call::ChangeCwd(scope) => self.cwd_response(scope, response, error, window, cx),
+            Call::Projects(request) => self.project_response(request, response, error, window, cx),
             Call::Mcp(request, action) => self.mcp_reply(request, action, response, error, cx),
             Call::Create {
                 draft,
                 request,
                 profile,
                 draft_upload,
-            } => self.created(draft, request, profile, draft_upload, response, error, window, cx),
+                assign_project,
+            } => self.created(draft, request, profile, draft_upload, assign_project, response, error, window, cx),
             Call::Branch {
                 target,
                 through,
@@ -1982,12 +2170,17 @@ impl Desktop {
             Call::ModelChange(key) => self.finish_model_setting(key, response, error, cx),
             Call::Pet(call) => self.pet_response(call, response, error, window, cx),
             Call::Agents(call) => self.agents_response(call, response, error, Some(window), cx),
+            Call::Screen(request) => self.screen_response(request, response, error, cx),
             Call::VoiceWake(request) => self.voice_wake_result(request, response, error, cx),
             Call::WakeFeed(ack) => { let _ = ack.send(error.is_none() && response["fed"] == true); }
             Call::SetVoiceEngine(profile, engine) => self.voice_engine_saved(&profile, engine, error, cx),
             Call::CronInbox(request) => self.finish_inbox_request(request, response, error, cx),
             Call::WorkStatus(request) => self.finish_work(request, response, error),
+            Call::WorkAction(target, action) => self.finish_work_action(target, action, response, error, Some(window), cx),
             Call::WorkRoster(profile) => self.finish_work_roster(&profile, response, error),
+            Call::SessionControl(request) => self.finish_control(request, response, error, Some(window), cx),
+            Call::SessionImport(ticket) => self.finish_import_request(ticket, response, error, window, cx),
+            Call::React(request) => self.finish_reaction(request, response, error),
             Call::ReasoningDisplay(scope) => {
                 if let Some(error) = error {
                     self.banner = Some(rpc_error(error).into());
@@ -2055,6 +2248,7 @@ impl Desktop {
             Call::CatalogSlash(scope, command) => {
                 self.slash_result(scope, command, response, error)
             }
+            Call::SidePrompt(request) => self.side_prompt_response(request, response, error),
             Call::PathSuggestions(lookup) => {
                 if error.is_none() {
                     self.reference_response(lookup, response, cx);
@@ -2102,7 +2296,7 @@ impl Desktop {
                 } else {
                     session.seq = 0;
                 }
-                self.save_transcript_timings(&key, cx);
+                self.save_transcript_updates(&key, cx);
                 self.resume(&key, true);
             }
             Call::Resume {
@@ -2337,10 +2531,11 @@ impl Desktop {
             self.device.finish_screen_turn(&session.runtime, key);
         }
         let refresh = std::mem::take(&mut session.refresh);
-        self.save_transcript_timings(key, cx);
+        self.save_transcript_updates(key, cx);
         if refresh {
             self.attach(key, true);
         } else if self.selected.as_deref() == Some(key) {
+            self.refresh_controls(true);
             for kind in WorkKind::ALL {
                 self.refresh_work(key, kind, true);
             }
@@ -2557,7 +2752,18 @@ impl Desktop {
                 params["service_tier"] = json!(speed);
             }
         }
-        self.call("session.create", params, Call::Create { draft, request, profile, draft_upload });
+        let assign_project = self.draft_project(&draft).and_then(|project| {
+            projects::apply_launch(&mut params, project, self.canonical, self.projects.membership)
+                .filter(|_| !self.projects.patch_unavailable)
+        });
+        // An explicit folder overrides the project's default, leaving membership intact.
+        if let Some(cwd) = launch.cwd {
+            params["cwd"] = json!(cwd);
+            params["cwd_explicit"] = json!(true);
+        }
+        self.call("session.create", params, Call::Create {
+            draft, request, profile, draft_upload, assign_project,
+        });
     }
 
     fn created(
@@ -2566,6 +2772,7 @@ impl Desktop {
         request: String,
         profile: String,
         draft_upload: bool,
+        assign_project: Option<String>,
         response: &Value,
         error: Option<&Value>,
         window: &mut Window,
@@ -2621,6 +2828,9 @@ impl Desktop {
         self.sessions.insert(key.clone(), session);
         self.end_attach(&key, cx);
         self.aliases.insert(runtime.to_owned(), key.clone());
+        if let Some(id) = assign_project {
+            self.patch_session(&key, &profile, projects::membership_patch(Some(&id)), window, cx);
+        }
         let Some(prepared) = prepared else {
             self.bind_created_tab(&draft, &key, tr("新会话"), "", window, cx);
             self.persist(cx);
@@ -2816,6 +3026,13 @@ impl Desktop {
                 false,
             );
         } else if !session.refresh && matches!(status, "started" | "streaming") {
+            if !prepared.queued
+                && let Some(id) = response["user_row_id"].as_u64().filter(|id| *id > 0)
+                && let Some(Row::User(message)) = session.live.iter_mut().rev().find(|row| matches!(row, Row::User(_)))
+                && message.raw().as_ref() == wire_text
+            {
+                message.live_row_id = Some(id);
+            }
             session.running = true;
             session.generation = response["execution_generation"]
                 .as_u64()
@@ -3002,8 +3219,8 @@ impl Desktop {
                         .await
                 })
                 .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result.map_err(|error| error.to_string()));
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result);
             let _ = view.update_in(cx, |this, window, cx| {
                 if this
                     .gateway
@@ -3048,6 +3265,12 @@ impl Desktop {
                         }
                     }
                     Err(error) => {
+                        if patch.get("project_membership").is_some()
+                            && crate::gateway::missing_rest_method(&error)
+                        {
+                            this.projects.patch_unavailable = true;
+                        }
+                        let error = error.to_string();
                         if !this.settle_rename(rename, Some(error.clone()), window, cx) {
                             this.banner = Some(error.into());
                         }

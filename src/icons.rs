@@ -84,6 +84,10 @@ const LICENSE: &str = "tabler/LICENSE";
 const ASSETS: &[(&str, &[u8])] = &[
     (SAVE, include_bytes!("../assets/tabler/device-floppy.svg")),
     (
+        "icons/check.svg",
+        include_bytes!("../assets/status/task-check.svg"),
+    ),
+    (
         "icons/chevron-right.svg",
         include_bytes!("../assets/codicon/chevron-right.svg"),
     ),

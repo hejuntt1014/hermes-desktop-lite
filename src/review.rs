@@ -1,3 +1,8 @@
+#[path = "review_actions.rs"]
+mod actions;
+#[path = "review_api.rs"]
+mod api;
+
 use crate::theme::{ink, rgb};
 
 use crate::i18n::text as tr;
@@ -39,7 +44,7 @@ impl Mode {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 struct ChangedFile {
     path: String,
     status: String,
@@ -80,6 +85,7 @@ enum LineKind {
 
 pub(super) struct Review {
     pub open: bool,
+    tools: actions::Tools,
     focus: FocusHandle,
     previous_focus: Option<FocusHandle>,
     target: Option<WorkspaceScope>,
@@ -102,6 +108,7 @@ impl Review {
     pub fn new(focus: FocusHandle) -> Self {
         Self {
             open: false,
+            tools: Default::default(),
             focus,
             previous_focus: None,
             target: None,
@@ -152,7 +159,9 @@ impl Desktop {
         {
             return;
         }
-        self.close_files(window, cx);
+        if !self.close_files(window, cx) {
+            return;
+        }
         self.close_palette(window, cx);
         self.close_transcript_find(window, cx);
         self.release_turn_rail(window, cx);
@@ -173,6 +182,7 @@ impl Desktop {
             return;
         }
         self.review.open = false;
+        self.review.tools.refresh();
         self.review
             .previous_focus
             .take()
@@ -195,6 +205,10 @@ impl Desktop {
     }
 
     fn load_review(&mut self, cx: &mut Context<Self>) {
+        if self.review.tools.busy() {
+            return;
+        }
+        self.review.tools.reset_view();
         let (Some(scope), Some(gateway)) = (self.review.target.clone(), self.gateway.clone())
         else {
             return;
@@ -214,6 +228,9 @@ impl Desktop {
                 this.review.loaded = true;
                 match result {
                     Ok(Ok(Some((root, list)))) => {
+                        if this.review.root.as_ref() != Some(&root) {
+                            this.review.tools = Default::default();
+                        }
                         this.review.root = Some(root);
                         this.review.base = list.base;
                         this.review.files = list.files;
@@ -225,8 +242,10 @@ impl Desktop {
                         } else {
                             this.review.diff = None;
                         }
+                        this.load_review_tools(cx);
                     }
                     Ok(Ok(None)) => {
+                        this.review.tools = Default::default();
                         this.review.root = None;
                         this.review.files.clear();
                         this.review.selected = None;
@@ -254,6 +273,7 @@ impl Desktop {
         if review.list_job.is_some() || !review.files.iter().any(|file| file.path == path) {
             return;
         }
+        review.tools.confirm = None;
         review.diff = None;
         review.diff_error = None;
         review.diff_scroll = Default::default();
@@ -304,6 +324,11 @@ impl Desktop {
             .unwrap_or(tr("工作区"))
             .to_owned()
             .into();
+        let reference = if mode == Mode::Working {
+            review.tools.branch.as_ref()
+        } else {
+            review.base.as_ref()
+        };
         let header = div()
             .h(px(32.))
             .w_full()
@@ -323,7 +348,7 @@ impl Desktop {
                     .text_color(ink(0x2855a3))
                     .child(source),
             )
-            .children(review.base.as_ref().map(|base| {
+            .children(reference.map(|base| {
                 div()
                     .font_family("Consolas")
                     .text_size(px(11.))
@@ -333,6 +358,10 @@ impl Desktop {
             .child(
                 icon_button("refresh-git-review", crate::icons::REFRESH, tr("刷新变更")).on_click(
                     cx.listener(|this, _, _, cx| {
+                        if this.review.tools.busy() {
+                            return;
+                        }
+                        this.review.tools.refresh();
                         if this.review.target.is_none() {
                             if let Some(session) = this.selected.clone() {
                                 this.attach(&session, true);
@@ -376,7 +405,7 @@ impl Desktop {
                             })
                             .hover(|tab| tab.bg(rgb(0xf4f7fc)))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.review.mode == target {
+                                if this.review.mode == target || this.review.tools.busy() {
                                     return;
                                 }
                                 this.review.mode = target;
@@ -390,6 +419,17 @@ impl Desktop {
                     }),
                 ),
         );
+        let panel = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .track_focus(&review.focus)
+            .child(header)
+            .child(modes);
+        if let Some(form) = self.commit_form(cx) {
+            return panel.child(form);
+        }
         let body = if let Some(error) = &review.list_error {
             center(error.clone())
         } else if review.list_job.is_some() {
@@ -403,15 +443,7 @@ impl Desktop {
         } else {
             self.review_columns(window, cx)
         };
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .track_focus(&review.focus)
-            .child(header)
-            .child(modes)
-            .child(body)
+        panel.child(body).children(self.review_toolbar(cx))
     }
 
     fn review_columns(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -500,10 +532,10 @@ impl Desktop {
             .flex()
             .child(list_pane)
             .child(self.pane_divider(Pane::Files, cx))
-            .child(self.diff_element())
+            .child(self.diff_element(cx))
     }
 
-    fn diff_element(&self) -> Div {
+    fn diff_element(&self, cx: &mut Context<Self>) -> Div {
         let review = &self.review;
         let Some(path) = &review.selected else {
             return center(tr("选择文件查看差异").into());
@@ -522,6 +554,7 @@ impl Desktop {
             .child(div().min_w_0().flex_1().truncate().child(path.clone()));
         if let Some(file) = review.files.iter().find(|file| &file.path == path) {
             head = head.child(diff_counts(file.added, file.removed));
+            head = self.review_file_actions(head, file, cx);
         }
         let body = if let Some(error) = &review.diff_error {
             center(error.clone())
@@ -539,37 +572,11 @@ impl Desktop {
             if diff.rows.is_empty() {
                 center(tr("此文件没有文本差异").into())
             } else {
-                let rows = diff.rows.clone();
-                let list = uniform_list("git-diff-lines", rows.len(), move |range, _, _| {
-                    range
-                        .filter_map(|index| rows.get(index).map(diff_row))
-                        .collect::<Vec<_>>()
-                })
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-                .with_width_from_item(diff.widest)
-                .track_scroll(&review.diff_scroll);
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .child(list)
-                    .child(Scrollbar::vertical(&review.diff_scroll))
-                    .child(Scrollbar::horizontal(&review.diff_scroll))
-                    .when(diff.shortened, |body| {
-                        body.child(
-                            div()
-                                .px_3()
-                                .py_1()
-                                .text_size(px(11.))
-                                .text_color(ink(0x68788b))
-                                .child(tr("预览仅显示前段差异，可复制全文")),
-                        )
-                    })
+                diff_lines(
+                    diff,
+                    &review.diff_scroll,
+                    tr("预览仅显示前段差异，可复制全文"),
+                )
             }
         } else {
             center(tr("此文件没有文本差异").into())
@@ -582,6 +589,40 @@ impl Desktop {
             .child(head)
             .child(body)
     }
+}
+
+fn diff_lines(diff: &Diff, scroll: &UniformListScrollHandle, shortened: &'static str) -> Div {
+    let rows = diff.rows.clone();
+    let list = uniform_list("git-diff-lines", rows.len(), move |range, _, _| {
+        range
+            .filter_map(|index| rows.get(index).map(diff_row))
+            .collect::<Vec<_>>()
+    })
+    .flex_1()
+    .min_h_0()
+    .w_full()
+    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+    .with_width_from_item(diff.widest)
+    .track_scroll(scroll);
+    div()
+        .flex_1()
+        .min_h_0()
+        .relative()
+        .flex()
+        .flex_col()
+        .child(list)
+        .child(Scrollbar::vertical(scroll))
+        .child(Scrollbar::horizontal(scroll))
+        .when(diff.shortened, |body| {
+            body.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_size(px(11.))
+                    .text_color(ink(0x68788b))
+                    .child(shortened),
+            )
+        })
 }
 
 fn center(text: SharedString) -> Div {

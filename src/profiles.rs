@@ -154,6 +154,7 @@ impl Desktop {
             let _ = view.update_in(cx, |this, window, cx| {
                 this.profiles.entries = entries;
                 let serving_changed = this.profiles.serving != serving;
+                this.terminals.resolve_serving_profile(&serving);
                 this.profiles.serving = serving;
                 this.sync_profile_editor(window, cx);
                 this.sync_tab_sidebar(window, cx);
@@ -360,4 +361,173 @@ fn profile_entry(row: &Value) -> Option<Profile> {
         has_env: row["has_env"] == true,
         skill_count: row["skill_count"].as_u64(),
     })
+}
+
+fn update_workspace_profile(
+    ws: &mut crate::settings::Workspace,
+    old: &str,
+    new: Option<&str>,
+    serving: &str,
+) {
+    fn rekey<T>(map: &mut std::collections::BTreeMap<String, T>, old: &str, new: Option<&str>) {
+        if let Some(value) = map.remove(old)
+            && let Some(new) = new
+        {
+            map.insert(new.to_owned(), value);
+        }
+    }
+    rekey(&mut ws.pinned_order, old, new);
+    rekey(&mut ws.agent_seen, old, new);
+    rekey(&mut ws.session_title_colors, old, new);
+    rekey(&mut ws.command_receipts, old, new);
+    rekey(&mut ws.transcript_timings, old, new);
+    let prefix = format!("{old}\n");
+    for key in ws
+        .model_preferences
+        .keys()
+        .filter(|key| key.starts_with(&prefix))
+        .cloned()
+        .collect::<Vec<_>>()
+    {
+        let replacement = new.map(|name| format!("{name}{}", &key[old.len()..]));
+        rekey(&mut ws.model_preferences, &key, replacement.as_deref());
+    }
+    let owns = |profile: &str| profile == old || (profile.is_empty() && old == serving);
+    ws.bookmarks.retain_mut(|mark| {
+        if !owns(&mark.profile) {
+            return true;
+        }
+        let Some(new) = new else {
+            return false;
+        };
+        mark.profile = new.to_owned();
+        true
+    });
+    for tabs in [&mut ws.tabs, &mut ws.closed_tabs] {
+        tabs.retain_mut(|tab| {
+            if !owns(&tab.profile) {
+                return true;
+            }
+            if let Some(new) = new {
+                tab.profile = new.to_owned();
+                return true;
+            }
+            // A group belongs to the gateway. Only its tab's sidebar scope changes.
+            if tab.room_id().is_some() {
+                tab.profile = "default".into();
+                return true;
+            }
+            false
+        });
+    }
+}
+
+impl Desktop {
+    pub(super) fn change_profile_identity(
+        &mut self,
+        old: &str,
+        new: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let serving = self.profiles.serving.clone();
+        let owns = |profile: &str| profile == old || (profile.is_empty() && old == serving);
+        let sessions: std::collections::HashSet<_> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| owns(&session.profile))
+            .map(|(id, _)| id.clone())
+            .chain(
+                self.workspace()
+                    .into_iter()
+                    .flat_map(|ws| ws.tabs.iter().chain(&ws.closed_tabs))
+                    .filter(|tab| owns(&tab.profile) && tab.room_id().is_none())
+                    .map(|tab| tab.session.clone().unwrap_or_else(|| tab.id.clone())),
+            )
+            .collect();
+        if let Some(name) = new {
+            for id in sessions {
+                if let Some(session) = self.sessions.get_mut(&id).filter(|s| owns(&s.profile)) {
+                    session.profile = name.to_owned();
+                    session.attached = false;
+                    session.seq = 0;
+                    self.history_reads.remove(&id);
+                }
+            }
+        } else {
+            // Switch before closing tabs, so closing the final tab cannot create
+            // a fresh draft owned by the just-deleted profile.
+            if self.active_profile() == old && self.active_room().is_none() {
+                self.open_profile(
+                    if serving == old { "default" } else { &serving },
+                    window,
+                    cx,
+                );
+            }
+            for id in sessions {
+                self.forget_deleted_session(old, &id, window, cx);
+            }
+        }
+        update_workspace_profile(self.workspace_mut(), old, new, &serving);
+        if serving == old {
+            self.profiles.serving = new.unwrap_or("default").to_owned();
+        }
+        self.profiles.entries.retain(|p| p.name != old);
+        self.profile_editor.pages.remove(old);
+        if let Some(tab) = self.profiles.last_tabs.remove(old)
+            && let Some(new) = new
+        {
+            self.profiles.last_tabs.insert(new.to_owned(), tab);
+        }
+        self.unread_sessions.forget_profile(old);
+        self.model_controls.forget_profile(old);
+        self.terminals.forget_profile(old);
+        self.retire_agent_name(old, new);
+        self.sync_tab_sidebar(window, cx);
+        self.profiles.pages.retain(|(profile, _), _| profile != old);
+        if Some(self.active_profile()) == new
+            && let Some(key) = self.selected.clone()
+        {
+            self.attach(&key, true);
+        }
+        self.persist(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Workspace;
+
+    #[test]
+    fn rename_and_delete_follow_profile_ownership_including_closed_tabs() {
+        let mut ws = Workspace::default();
+        for profile in ["work", "other", ""] {
+            let mut tab = ChatTab::draft();
+            tab.profile = profile.to_owned();
+            ws.tabs.push(tab.clone());
+            ws.closed_tabs.push(tab);
+        }
+        ws.tabs.push(ChatTab::room("group", "Group", "work"));
+        ws.pinned_order.insert("work".into(), vec!["s".into()]);
+        ws.model_preferences
+            .insert("work\nprovider\nmodel".into(), Default::default());
+        ws.model_preferences
+            .insert("worker\nprovider\nmodel".into(), Default::default());
+        update_workspace_profile(&mut ws, "work", Some("new"), "default");
+        assert_eq!(ws.tabs[0].profile, "new");
+        assert_eq!(ws.closed_tabs[0].profile, "new");
+        assert_eq!(ws.pinned_order["new"], ["s"]);
+        assert!(ws.model_preferences.contains_key("new\nprovider\nmodel"));
+        update_workspace_profile(&mut ws, "new", None, "default");
+        assert_eq!(ws.tabs.len(), 3);
+        assert_eq!(ws.closed_tabs.len(), 2);
+        assert_eq!(ws.tabs[0].profile, "other");
+        assert_eq!(ws.tabs[1].profile, "");
+        assert_eq!(ws.tabs[2].room_id(), Some("group"));
+        assert_eq!(ws.tabs[2].profile, "default");
+        assert!(ws.pinned_order.is_empty());
+        assert_eq!(ws.model_preferences.len(), 1);
+        assert!(ws.model_preferences.contains_key("worker\nprovider\nmodel"));
+    }
 }

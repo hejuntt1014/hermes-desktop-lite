@@ -308,6 +308,29 @@ pub(super) struct ModelControls {
 }
 
 impl ModelControls {
+    pub fn forget_profile(&mut self, name: &str) {
+        self.catalogs.remove(name);
+        self.menus.entries.retain(|scope, _| scope.profile != name);
+        self.menus.pending.retain(|scope, _| scope.profile != name);
+    }
+
+    /// Refresh the default shown on draft tabs without switching live sessions.
+    pub fn profile_default_changed(&mut self, profile: &str, choice: &ModelChoice) {
+        let scope = MenuScope {
+            profile: profile.to_owned(),
+            session: None,
+        };
+        self.menus.pending.remove(&scope);
+        for state in [
+            self.menus.entries.get_mut(&scope),
+            self.catalogs.get_mut(profile),
+        ] {
+            if let Some(CatalogState::Loaded(catalog)) = state {
+                catalog.current = Some(choice.clone());
+            }
+        }
+    }
+
     pub fn new(search: Entity<InputState>) -> Self {
         Self {
             search,
@@ -427,6 +450,7 @@ pub(super) fn defaults_from_config(config: &Value) -> LaunchOptions {
         .map(speed_word)
         .map(str::to_owned);
     LaunchOptions {
+        cwd: None,
         model,
         effort,
         speed,
@@ -935,7 +959,9 @@ impl Desktop {
                 }
                 Picker::Effort => options.effort = None,
             }
-            if options.model.is_none() && options.effort.is_none() && options.speed.is_none() {
+            if options.model.is_none() && options.effort.is_none() && options.speed.is_none()
+                && options.cwd.is_none()
+            {
                 self.workspace_mut().draft_launch.remove(&key);
             }
             self.persist(cx);

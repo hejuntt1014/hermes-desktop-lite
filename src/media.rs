@@ -101,6 +101,8 @@ impl ChatImage {
 pub struct Message {
     raw: SharedString,
     projection: Option<Arc<ImageProjection>>,
+    /// A reaction or submission can identify the live bubble before history arrives.
+    pub(crate) live_row_id: Option<u64>,
 }
 
 struct ImageProjection {
@@ -132,18 +134,20 @@ impl Message {
         Self {
             raw,
             projection: Some(Arc::new(view)),
+            live_row_id: None,
         }
     }
 
     pub fn new(raw: SharedString, user: bool) -> Self {
         let projection = display_projection(&raw, user).map(Arc::new);
-        Self { raw, projection }
+        Self { raw, projection, live_row_id: None }
     }
 
     pub fn streaming(raw: SharedString) -> Self {
         Self {
             raw,
             projection: None,
+            live_row_id: None,
         }
     }
 

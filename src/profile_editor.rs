@@ -1,13 +1,16 @@
-use crate::i18n::text as tr;
+use crate::i18n::{format_text, text as tr};
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use anyhow::{Context as _, Result, bail};
 use gpui::{AppContext, Context, Entity, Focusable, SharedString, Subscription, Window};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use reqwest::Method;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{encode_path, gateway::Gateway};
 
@@ -45,7 +48,20 @@ pub(super) struct SoulPage {
     pub error: Option<SharedString>,
 }
 
-pub(super) struct NewProfile {
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) enum ProfileAction {
+    Create,
+    Rename,
+    Delete,
+    Import,
+    Export,
+    Download,
+}
+
+pub(super) struct ProfileForm {
+    pub action: ProfileAction,
+    pub target: String,
+    pub archive: Option<Entity<InputState>>,
     pub name: Entity<InputState>,
     pub source: Option<String>,
     pub busy: bool,
@@ -64,7 +80,10 @@ pub(super) struct ProfileEditor {
     pub selected: String,
     pub pages: HashMap<String, SoulPage>,
     pub search: Option<Entity<InputState>>,
-    pub create: Option<NewProfile>,
+    pub form: Option<ProfileForm>,
+    pub unavailable: HashSet<ProfileAction>,
+    pub notice: Option<SharedString>,
+    pub exported: Option<String>,
     search_changes: Option<Subscription>,
     identity: Arc<()>,
 }
@@ -75,7 +94,9 @@ impl Desktop {
             return;
         }
         self.close_cron(window, cx);
-        self.close_files(window, cx);
+        if !self.close_files(window, cx) {
+            return;
+        }
         self.close_review(window, cx);
         self.close_palette(window, cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索配置档案")));
@@ -104,9 +125,10 @@ impl Desktop {
     }
 
     pub(super) fn escape_profile_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(create) = &self.profile_editor.create {
-            if !create.busy {
-                self.profile_editor.create = None;
+        if let Some(form) = &self.profile_editor.form {
+            if !form.busy {
+                self.profile_editor.form = None;
+                self.sync_profile_editor(window, cx);
                 self.workspace_focus.focus(window, cx);
                 cx.notify();
             }
@@ -118,9 +140,9 @@ impl Desktop {
     pub(super) fn close_profile_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .profile_editor
-            .create
+            .form
             .as_ref()
-            .is_some_and(|create| create.busy)
+            .is_some_and(|form| form.busy)
         {
             return;
         }
@@ -129,7 +151,9 @@ impl Desktop {
         self.profile_editor.memory_text = None;
         self.profile_editor.memory_query = None;
         self.profile_editor.open = false;
-        self.profile_editor.create = None;
+        self.profile_editor.notice = None;
+        self.profile_editor.exported = None;
+        self.profile_editor.form = None;
         self.profile_editor.search = None;
         self.profile_editor.search_changes = None;
         self.workspace_focus.focus(window, cx);
@@ -137,7 +161,10 @@ impl Desktop {
     }
 
     pub(super) fn sync_profile_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.profile_editor.open || self.profiles.entries.is_empty() {
+        if !self.profile_editor.open
+            || self.profile_editor.form.is_some()
+            || self.profiles.entries.is_empty()
+        {
             return;
         }
         if !self
@@ -160,13 +187,15 @@ impl Desktop {
     ) {
         if self
             .profile_editor
-            .create
+            .form
             .as_ref()
-            .is_some_and(|create| create.busy)
+            .is_some_and(|form| form.busy)
         {
             return;
         }
-        self.profile_editor.create = None;
+        self.profile_editor.form = None;
+        self.profile_editor.notice = None;
+        self.profile_editor.exported = None;
         self.profile_editor.selected = name;
         if let Some(file) = self.profile_editor.memory_file {
             self.select_profile_document(Some(file), window, cx);
@@ -333,7 +362,7 @@ impl Desktop {
     pub(super) fn save_profile_soul(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.profile_editor.open
             || self.profile_editor.memory_file.is_some()
-            || self.profile_editor.create.is_some()
+            || self.profile_editor.form.is_some()
         {
             return;
         }
@@ -416,108 +445,7 @@ impl Desktop {
         .detach();
         cx.notify();
     }
-
-    pub(super) fn start_profile_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.profile_editor.create.is_some() || self.out.is_none() {
-            return;
-        }
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 research")));
-        name.focus_handle(cx).focus(window, cx);
-        self.profile_editor.create = Some(NewProfile {
-            _changes: cx.subscribe(&name, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    if let Some(create) = &mut this.profile_editor.create {
-                        create.error = None;
-                    }
-                    cx.notify();
-                }
-            }),
-            name,
-            source: None,
-            busy: false,
-            error: None,
-        });
-        cx.notify();
-    }
-
-    pub(super) fn create_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(gateway) = self.gateway.clone().filter(|_| self.out.is_some()) else {
-            return;
-        };
-        let Some(form) = self
-            .profile_editor
-            .create
-            .as_mut()
-            .filter(|form| !form.busy)
-        else {
-            return;
-        };
-        let name = form.name.read(cx).value().trim().to_owned();
-        if !valid_profile_name(&name)
-            || self
-                .profiles
-                .entries
-                .iter()
-                .any(|profile| profile.name == name)
-        {
-            form.error = Some(
-                if valid_profile_name(&name) {
-                    tr("这个档案名称已存在。")
-                } else {
-                    tr("请用小写字母或数字开头，最多 64 个字符，可包含短横线和下划线。")
-                }
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let body = json!({"name":name,"clone_from":form.source,"clone_channels":false,"mirror_credentials":false,"share_auth":false});
-        form.busy = true;
-        form.error = None;
-        let identity = self.profile_editor.identity.clone();
-        let request = self.runtime.spawn(async move {
-            gateway
-                .api(Method::POST, "api/profiles", &[], Some(body))
-                .await
-        });
-        cx.spawn_in(window, async move |view, cx| {
-            let result = request
-                .await
-                .context(tr("创建配置档案失败"))
-                .and_then(|result| result)
-                .and_then(|result| {
-                    if result["ok"] == true {
-                        Ok(())
-                    } else {
-                        bail!(tr("网关未确认创建配置档案"));
-                    }
-                });
-            let _ = view.update_in(cx, |this, window, cx| {
-                if !Arc::ptr_eq(&this.profile_editor.identity, &identity) {
-                    return;
-                }
-                match result {
-                    Ok(()) => {
-                        this.profile_editor.create = None;
-                        this.profile_editor.pages.remove(&name);
-                        this.select_profile_editor(name, window, cx);
-                        this.load_profiles(window, cx);
-                    }
-                    Err(error) => {
-                        if let Some(form) = &mut this.profile_editor.create {
-                            form.busy = false;
-                            form.error = Some(error.to_string().into());
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
 }
-
 fn valid_profile_name(name: &str) -> bool {
     let letters_or_digits = |ch: u8| ch.is_ascii_lowercase() || ch.is_ascii_digit();
     name.len() <= 64
@@ -538,4 +466,502 @@ async fn get_soul(gateway: &Gateway, name: &str) -> Result<SoulDocument> {
     let (path, query) = soul_endpoint(name);
     let wire = gateway.api(Method::GET, &path, &query, None).await?;
     serde_json::from_value(wire).context(tr("网关返回了无法读取的 SOUL.md"))
+}
+
+struct ProfileRequest {
+    method: Method,
+    path: String,
+    query: Vec<(&'static str, String)>,
+    body: Option<Value>,
+}
+
+impl ProfileAction {
+    fn request(
+        self,
+        target: &str,
+        name: &str,
+        source: Option<&str>,
+        archive: &str,
+    ) -> Result<ProfileRequest> {
+        use ProfileAction::*;
+        let mut query = Vec::new();
+        let named = matches!(self, Rename | Delete | Export | Download);
+        if named {
+            anyhow::ensure!(valid_profile_name(target), tr("无效的配置档案名称"));
+            // LocalTickets mints the registry grant against this selector.
+            query.push(("profile", target.to_owned()));
+        }
+        let path = format!("api/profiles/{}", encode_path(target));
+        let (method, path, body) = match self {
+            Create => (
+                Method::POST,
+                "api/profiles".into(),
+                Some(json!({
+                    "name":name,"clone_from":source,"clone_channels":false,
+                    "mirror_credentials":false,"share_auth":false
+                })),
+            ),
+            Rename => (Method::PATCH, path, Some(json!({"new_name":name}))),
+            Delete => {
+                anyhow::ensure!(
+                    target != "default" && name == target,
+                    tr("请输入要删除的配置档案名称")
+                );
+                (Method::DELETE, path, None)
+            }
+            Import => {
+                anyhow::ensure!(!archive.is_empty(), tr("请输入网关上的压缩包路径"));
+                (
+                    Method::POST,
+                    "api/profiles/import".into(),
+                    Some(json!({
+                        "archive":archive, "name":(!name.is_empty()).then_some(name)
+                    })),
+                )
+            }
+            Export => (
+                Method::POST,
+                format!("{path}/export"),
+                Some(json!({"output":""})),
+            ),
+            Download => (
+                Method::POST,
+                format!("{path}/export/download"),
+                Some(json!({})),
+            ),
+        };
+        Ok(ProfileRequest {
+            method,
+            path,
+            query,
+            body,
+        })
+    }
+}
+
+enum ProfileResult {
+    Selected(String),
+    Deleted(Option<String>),
+    Exported(String),
+    Downloaded,
+}
+
+fn confirmed(action: ProfileAction, target: &str, wire: &Value) -> Result<ProfileResult> {
+    let message = tr("网关未确认配置档案操作");
+    anyhow::ensure!(wire["ok"] == true, message);
+    match action {
+        ProfileAction::Delete => Ok(ProfileResult::Deleted(
+            (wire["settlement_pending"] == true || wire["identity_settled"] == false)
+                .then(|| crate::session::string(wire, "retry_command").to_owned()),
+        )),
+        ProfileAction::Export => {
+            let path = crate::session::string(wire, "archive");
+            anyhow::ensure!(!path.is_empty(), message);
+            Ok(ProfileResult::Exported(path.to_owned()))
+        }
+        ProfileAction::Download => bail!(message),
+        _ => {
+            let name = crate::session::string(wire, "name");
+            let display_only = action == ProfileAction::Rename && target == "default";
+            anyhow::ensure!(
+                valid_profile_name(name)
+                    && (name == "default") == display_only
+                    && (display_only || action != ProfileAction::Rename || name != target),
+                message
+            );
+            Ok(ProfileResult::Selected(name.to_owned()))
+        }
+    }
+}
+
+impl Desktop {
+    pub(super) fn profile_action_available(&self, action: ProfileAction) -> bool {
+        use ProfileAction::*;
+        let Some(gateway) = &self.gateway else {
+            return false;
+        };
+        let target = &self.profile_editor.selected;
+        if self.profile_editor.unavailable.contains(&action) {
+            return false;
+        }
+        match action {
+            // Native HTTP tickets have no grant for the collection import route.
+            Import => !gateway.is_local(),
+            Create => true,
+            _ => self.profiles.entries.iter().any(|p| {
+                &p.name == target
+                    && match action {
+                        Delete if p.is_default => false,
+                        Rename | Delete => {
+                            target == "default"
+                                || !gateway.is_local()
+                                || *target != self.profiles.serving
+                        }
+                        _ => true,
+                    }
+            }),
+        }
+    }
+
+    pub(super) fn start_profile_action(
+        &mut self,
+        action: ProfileAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use ProfileAction::*;
+        if self.profile_editor.form.is_some()
+            || self.out.is_none()
+            || !self.profile_action_available(action)
+        {
+            return;
+        }
+        let target = self.profile_editor.selected.clone();
+        self.profile_editor.notice = None;
+        self.profile_editor.exported = None;
+        if matches!(action, Rename | Delete) {
+            if let Some(page) = self.profile_editor.pages.get(&target)
+                && (page.loading
+                    || page.saving
+                    || page.buffer.as_ref().is_some_and(|b| b.changed(cx)))
+            {
+                self.profile_editor.notice =
+                    Some(tr("请等 SOUL.md 加载完成并保存修改后再试。").into());
+                cx.notify();
+                return;
+            }
+        }
+        let initial = match action {
+            Rename if target == "default" => self.profile_label(&target).to_string(),
+            Rename => target.clone(),
+            _ => String::new(),
+        };
+        let name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(if action == Delete {
+                    tr("档案名称")
+                } else {
+                    tr("例如 research")
+                })
+                .default_value(initial)
+        });
+        let archive = (action == Import).then(|| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("网关上的 .tar.gz 文件路径")))
+        });
+        let immediate = matches!(action, Export | Download);
+        if !immediate {
+            archive
+                .as_ref()
+                .unwrap_or(&name)
+                .focus_handle(cx)
+                .focus(window, cx);
+        }
+        let changes = cx.subscribe(&name, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                if let Some(form) = &mut this.profile_editor.form {
+                    form.error = None;
+                }
+                cx.notify();
+            }
+        });
+        self.profile_editor.form = Some(ProfileForm {
+            action,
+            target,
+            name,
+            archive,
+            source: None,
+            busy: false,
+            error: None,
+            _changes: changes,
+        });
+        if immediate {
+            self.submit_profile_action(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn profile_request(&self, form: &ProfileForm, cx: &Context<Self>) -> Result<ProfileRequest> {
+        use ProfileAction::*;
+        let action = form.action;
+        let target = form.target.as_str();
+        let name = form.name.read(cx).value().trim().to_owned();
+        let archive = form
+            .archive
+            .as_ref()
+            .map(|f| f.read(cx).value().trim().to_owned())
+            .unwrap_or_default();
+        let display_only = action == Rename && target == "default";
+        if matches!(action, Rename | Create | Import) && !(action == Import && name.is_empty()) {
+            if display_only {
+                anyhow::ensure!(!name.is_empty(), tr("请输入显示名称"));
+            } else {
+                anyhow::ensure!(
+                    valid_profile_name(&name),
+                    tr("请用小写字母或数字开头，最多 64 个字符，可包含短横线和下划线。")
+                );
+                anyhow::ensure!(
+                    name != "default"
+                        && !self
+                            .profiles
+                            .entries
+                            .iter()
+                            .any(|profile| profile.name == name),
+                    tr("这个档案名称已存在。")
+                );
+            }
+        }
+        if matches!(action, Rename | Delete) && !display_only {
+            anyhow::ensure!(
+                !self.pending.values().any(
+                    |call| matches!(call, super::Call::Create { profile, .. } if profile == target)
+                ) && !self.agents.panel.busy
+                    && !self.agent_opening(target)
+                    && !self
+                        .sessions
+                        .values()
+                        .any(|s| self.timing_profile(s) == target
+                            && (s.running || s.loading || s.submitting || s.upload.is_some())),
+                tr("配置档案正在使用中，请稍后重试")
+            );
+        }
+        action.request(target, &name, form.source.as_deref(), &archive)
+    }
+
+    pub(super) fn submit_profile_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(gateway) = self.gateway.clone().filter(|_| self.out.is_some()) else {
+            return;
+        };
+        let Some(form) = self.profile_editor.form.as_ref().filter(|f| !f.busy) else {
+            return;
+        };
+        let action = form.action;
+        let target = form.target.clone();
+        if !self.profile_action_available(action) || target != self.profile_editor.selected {
+            return;
+        }
+        let request = self.profile_request(form, cx);
+        let form = self.profile_editor.form.as_mut().unwrap();
+        let request = match request {
+            Ok(request) => request,
+            Err(error) => {
+                form.error = Some(error.to_string().into());
+                cx.notify();
+                return;
+            }
+        };
+        let destination = (action == ProfileAction::Download).then(|| {
+            let directory = dirs::download_dir()
+                .or_else(dirs::document_dir)
+                .unwrap_or_default();
+            cx.prompt_for_new_path(&directory, Some(&format!("{target}.tar.gz")))
+        });
+        form.busy = true;
+        form.error = None;
+        let identity = self.profile_editor.identity.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn_in(window, async move |view, cx| {
+            let owner = target.clone();
+            let result = async {
+                let path = if let Some(destination) = destination {
+                    let Some(path) = destination.await.context(tr("保存对话框已关闭"))??
+                    else {
+                        return Ok(None);
+                    };
+                    Some(path)
+                } else {
+                    None
+                };
+                runtime
+                    .spawn(request.execute(gateway, action, owner, path))
+                    .await?
+                    .map(Some)
+            }
+            .await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                if !Arc::ptr_eq(&this.profile_editor.identity, &identity) {
+                    return;
+                }
+                this.finish_profile_action(action, &target, result, window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_profile_action(
+        &mut self,
+        action: ProfileAction,
+        target: &str,
+        result: Result<Option<ProfileResult>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = match result {
+            Err(error) if crate::gateway::missing_rest_method(&error) => {
+                self.profile_editor.unavailable.insert(action);
+                self.profile_editor.notice = Some(tr("当前网关不支持此操作").into());
+                None
+            }
+            Err(error) => {
+                if let Some(form) = &mut self.profile_editor.form {
+                    form.busy = false;
+                    form.error = Some(error.to_string().into());
+                }
+                return;
+            }
+            Ok(result) => result,
+        };
+        self.profile_editor.form = None;
+        self.workspace_focus.focus(window, cx);
+        match result {
+            Some(ProfileResult::Exported(path)) => self.profile_editor.exported = Some(path),
+            Some(ProfileResult::Downloaded) => {
+                self.profile_editor.notice = Some(tr("配置档案已下载").into());
+            }
+            Some(ProfileResult::Selected(name)) => {
+                if action == ProfileAction::Rename && name != target {
+                    self.change_profile_identity(target, Some(&name), window, cx);
+                }
+                if name != target {
+                    self.profile_editor.pages.remove(&name);
+                }
+                if let Some(search) = &self.profile_editor.search {
+                    search.update(cx, |field, cx| field.set_value("", window, cx));
+                }
+                self.select_profile_document(None, window, cx);
+                self.select_profile_editor(name, window, cx);
+                self.refresh_profile_rosters(window, cx);
+            }
+            Some(ProfileResult::Deleted(retry)) => {
+                self.change_profile_identity(target, None, window, cx);
+                self.select_profile_document(None, window, cx);
+                self.select_profile_editor(self.profiles.serving.clone(), window, cx);
+                if let Some(command) = retry {
+                    let message = format_text!(
+                        "配置档案已删除，身份清理尚未完成。请在网关上重试。{command}",
+                        "Profile deleted. Identity cleanup is pending. Retry on the gateway. {command}"
+                    );
+                    self.profile_editor.notice = Some(message.into());
+                }
+                self.refresh_profile_rosters(window, cx);
+            }
+            None => self.sync_profile_editor(window, cx),
+        }
+    }
+}
+
+impl ProfileRequest {
+    async fn execute(
+        self,
+        gateway: Gateway,
+        action: ProfileAction,
+        target: String,
+        destination: Option<std::path::PathBuf>,
+    ) -> Result<ProfileResult> {
+        let response = gateway
+            .api_request_builder(self.method, &self.path, &self.query, self.body)
+            .await?
+            .timeout(std::time::Duration::from_secs(300))
+            .send()
+            .await
+            .map_err(|error| error.without_url())?;
+        if let Some(path) = destination
+            && response.status().is_success()
+        {
+            // Never replace an existing file with a login page or an error envelope.
+            let mime = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(';').next());
+            anyhow::ensure!(
+                matches!(
+                    mime,
+                    Some("application/gzip" | "application/x-gzip" | "application/octet-stream")
+                ),
+                tr("网关未返回配置档案压缩包")
+            );
+            Gateway::save_download(response, path, |_, _| {}).await?;
+            return Ok(ProfileResult::Downloaded);
+        }
+        let wire = Gateway::api_response(response).await.map_err(|error| {
+            if action == ProfileAction::Import
+                && crate::gateway::is_not_found(&error)
+                && !crate::gateway::missing_rest_method(&error)
+            {
+                error.context(tr("请检查网关上的压缩包路径，并使用未被占用的档案名称。"))
+            } else {
+                error
+            }
+        })?;
+        confirmed(action, &target, &wire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProfileAction::*, ProfileResult, confirmed};
+    use reqwest::Method;
+    use serde_json::json;
+
+    #[test]
+    fn registry_requests_target_the_old_name_even_for_collection_names() {
+        let patch = Rename.request("import", "work", None, "").unwrap();
+        assert_eq!(patch.method, Method::PATCH);
+        assert_eq!(patch.path, "api/profiles/import");
+        assert_eq!(patch.query, [("profile", "import".to_owned())]);
+        assert_eq!(patch.body.unwrap(), json!({"new_name":"work"}));
+        let delete = Delete.request("work", "work", None, "").unwrap();
+        assert_eq!(delete.method, Method::DELETE);
+        assert_eq!(delete.query, [("profile", "work".to_owned())]);
+        assert!(delete.body.is_none());
+        assert!(Delete.request("default", "default", None, "").is_err());
+        assert!(Delete.request("work", "other", None, "").is_err());
+        assert!(Rename.request("../invalid", "name", None, "").is_err());
+    }
+
+    #[test]
+    fn archives_use_named_exports_and_an_unscoped_import() {
+        let export = Export.request("alpha", "", None, "").unwrap();
+        assert_eq!(export.path, "api/profiles/alpha/export");
+        assert_eq!(export.query, [("profile", "alpha".to_owned())]);
+        assert_eq!(
+            Download.request("alpha", "", None, "").unwrap().path,
+            "api/profiles/alpha/export/download"
+        );
+        let import = Import
+            .request("alpha", "", None, "/archive.tar.gz")
+            .unwrap();
+        assert_eq!(import.path, "api/profiles/import");
+        assert!(import.query.is_empty());
+        assert_eq!(
+            import.body.unwrap(),
+            json!({"archive":"/archive.tar.gz","name":null})
+        );
+        assert!(Import.request("alpha", "beta", None, "").is_err());
+        assert_eq!(
+            Import
+                .request("alpha", "beta", None, "a.tgz")
+                .unwrap()
+                .body
+                .unwrap()["name"],
+            "beta"
+        );
+    }
+
+    #[test]
+    fn response_must_confirm_the_change_and_preserve_default_identity() {
+        let default = json!({"ok":true,"name":"default","display_name":"My assistant"});
+        assert!(
+            matches!(confirmed(Rename, "default", &default), Ok(ProfileResult::Selected(id)) if id == "default")
+        );
+        assert!(confirmed(Rename, "work", &default).is_err());
+        assert!(confirmed(Import, "", &json!({"ok":true})).is_err());
+        assert!(confirmed(Delete, "work", &json!({"ok":false})).is_err());
+        let pending = json!({"ok":true,"settlement_pending":true,"retry_command":"retry"});
+        assert!(
+            matches!(confirmed(Delete, "work", &pending), Ok(ProfileResult::Deleted(Some(cmd))) if cmd == "retry")
+        );
+    }
 }

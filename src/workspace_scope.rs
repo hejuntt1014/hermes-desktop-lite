@@ -2,6 +2,7 @@ use crate::i18n::text as tr;
 
 use anyhow::{Result, bail};
 use gpui::SharedString;
+use reqwest::{Method, StatusCode, header::ALLOW};
 use serde_json::Value;
 
 use crate::{gateway::Gateway, session::string};
@@ -20,7 +21,19 @@ pub(super) struct WorkspaceScope {
 
 impl Desktop {
     pub(super) fn active_workspace_scope(&self) -> Option<WorkspaceScope> {
-        self.workspace_scope_for(self.selected.as_deref().unwrap_or_default())
+        let mut scope = self.workspace_scope_for(self.selected.as_deref().unwrap_or_default())?;
+        if self.selected.is_none() {
+            let draft = self.key();
+            if let Some(path) = self
+                .workspace()
+                .and_then(|ws| ws.draft_launch.get(&draft))
+                .and_then(|launch| launch.cwd.as_deref())
+                .or_else(|| self.draft_project(&draft)?.primary_path.as_deref())
+            {
+                scope.cwd = path.to_owned().into();
+            }
+        }
+        Some(scope)
     }
 
     pub(super) fn workspace_scope_for(&self, session: &str) -> Option<WorkspaceScope> {
@@ -65,6 +78,32 @@ impl WorkspaceScope {
         Ok(path.to_owned())
     }
 
+    pub(super) fn profile_query(&self) -> Vec<(&'static str, String)> {
+        if self.profile.is_empty() {
+            vec![]
+        } else {
+            vec![("profile", self.profile.clone())]
+        }
+    }
+
+    // FastAPI responds to a plain OPTIONS request with 405 and Allow for
+    // the matching route. The dashboard's catch-all only advertises GET.
+    pub(super) async fn advertises_post(&self, gateway: &Gateway, route: &str) -> Result<bool> {
+        let response = gateway
+            .api_request_builder(Method::OPTIONS, route, &self.profile_query(), None)
+            .await?
+            .send()
+            .await?;
+        Ok(
+            (response.status() == StatusCode::METHOD_NOT_ALLOWED || response.status().is_success())
+                && response
+                    .headers()
+                    .get_all(ALLOW)
+                    .iter()
+                    .any(|header| header.to_str().is_ok_and(|value| allows_post(value))),
+        )
+    }
+
     pub(super) async fn get(
         &self,
         gateway: &Gateway,
@@ -92,5 +131,24 @@ pub(super) struct WorkspaceRequest {
 impl Drop for WorkspaceRequest {
     fn drop(&mut self) {
         self.abort.abort();
+    }
+}
+
+fn allows_post(value: &str) -> bool {
+    value
+        .split(',')
+        .any(|method| method.trim().eq_ignore_ascii_case("POST"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_allow_explicit_post_routes() {
+        assert!(!allows_post("GET, HEAD"));
+        assert!(!allows_post("X-POST"));
+        assert!(allows_post("POST"));
+        assert!(allows_post("OPTIONS, POST"));
     }
 }

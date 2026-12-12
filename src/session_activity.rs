@@ -1,11 +1,12 @@
 use crate::i18n::text as tr;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
-use gpui::SharedString;
+use gpui::{Entity, ScrollHandle, SharedString, Subscription};
+use gpui_component::input::InputState;
 use serde_json::Value;
 
 use crate::session::{compact_preview, string};
@@ -60,11 +61,44 @@ pub struct Process {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Agent {
     pub id: String,
+    pub controllable: bool,
+    pub accepting_steer: bool,
+    pub stop_requested: bool,
     pub title: SharedString,
     pub tool: SharedString,
     pub model: SharedString,
     pub queued: bool,
     pub depth: usize,
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub struct Transcript {
+    pub available: bool,
+    pub text: SharedString,
+    pub truncated: bool,
+}
+
+impl Transcript {
+    pub fn read(response: &Value, id: &str) -> Self {
+        if response["subagent_id"] != id || response["available"] != true {
+            return Self::default();
+        }
+        let text = string(response, "text");
+        let start = text.ceil_char_boundary(text.len().saturating_sub(16_384));
+        Self {
+            available: true,
+            text: text[start..].trim_end().replace('\r', "").into(),
+            truncated: start > 0 || response["truncated"] == true,
+        }
+    }
+}
+
+pub struct AgentPanel {
+    pub input: Entity<InputState>,
+    pub _events: Subscription,
+    pub scroll: ScrollHandle,
+    pub transcript: Option<Transcript>,
+    pub steer_queued: bool,
 }
 
 #[derive(Default)]
@@ -74,7 +108,10 @@ pub struct Activity {
     pub processes_open: bool,
     pub agents_open: bool,
     pub detail: Option<String>,
+    pub expanded_agent: Option<String>,
+    pub panels: HashMap<String, AgentPanel>,
     pub agent_revision: u64,
+    pub process_revision: u64,
     pub processes_read: bool,
     pub agents_read: bool,
     process_poll: Poll,
@@ -83,6 +120,27 @@ pub struct Activity {
 }
 
 impl Activity {
+    pub fn running_agent(&self, id: &str) -> Option<&Agent> {
+        self.agents
+            .iter()
+            .find(|agent| agent.id == id && agent.controllable)
+    }
+
+    fn prune_panels(&mut self) {
+        self.panels.retain(|id, _| {
+            self.agents
+                .iter()
+                .any(|agent| agent.id == *id && agent.controllable)
+        });
+        if self
+            .expanded_agent
+            .as_ref()
+            .is_some_and(|id| !self.panels.contains_key(id))
+        {
+            self.expanded_agent = None;
+        }
+    }
+
     pub fn has_work(&self) -> bool {
         !self.processes.is_empty() || !self.agents.is_empty()
     }
@@ -94,7 +152,19 @@ impl Activity {
         }
     }
 
-    pub fn replace_processes(&mut self, response: &Value) {
+    pub fn process_stopped(&mut self, id: &str) {
+        self.processes.retain(|p| p.id != id);
+        if self.detail.as_deref() == Some(id) {
+            self.detail = None;
+        }
+        // An older process.list response must not restore a confirmed stop.
+        self.process_revision = self.process_revision.wrapping_add(1);
+    }
+
+    pub fn replace_processes(&mut self, response: &Value, revision: u64) {
+        if self.process_revision != revision {
+            return;
+        }
         let Some(rows) = response["processes"].as_array() else {
             return;
         };
@@ -158,6 +228,7 @@ impl Activity {
                 Some(agent_row(id, row, previous, row["status"] == "queued"))
             })
             .collect();
+        self.prune_panels();
     }
 
     pub fn agent_event(&mut self, kind: &str, payload: &Value) {
@@ -185,6 +256,7 @@ impl Activity {
             return;
         }
         self.agent_revision = self.agent_revision.wrapping_add(1);
+        self.prune_panels();
     }
 }
 
@@ -212,6 +284,13 @@ fn agent_row(id: String, payload: &Value, previous: Option<&Agent>, queued: bool
         .unwrap_or_default();
     let model = string(payload, "model").trim();
     Agent {
+        // Goal-based keys identify display rows only. Never send them to a control RPC.
+        controllable: !queued && !string(payload, "subagent_id").trim().is_empty(),
+        stop_requested: previous.is_some_and(|agent| agent.stop_requested),
+        accepting_steer: payload["accepting_steer"]
+            .as_bool()
+            .or_else(|| previous.map(|agent| agent.accepting_steer))
+            .unwrap_or(true),
         id,
         title: if title.is_empty() {
             previous
@@ -236,5 +315,69 @@ fn agent_row(id: String, payload: &Value, previous: Option<&Agent>, queued: bool
             .and_then(|value| usize::try_from(value).ok())
             .or_else(|| previous.map(|row| row.depth))
             .unwrap_or(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_running_children_with_wire_ids_are_controllable() {
+        let mut work = Activity::default();
+        work.replace_agents(
+            &json!({"subagents": [
+                {"goal":"legacy", "status":"running"},
+                {"subagent_id":"waiting", "status":"queued"},
+                {"subagent_id":"child", "status":"running", "accepting_steer":false}
+            ]}),
+            0,
+        );
+        assert_eq!(work.agents.len(), 3);
+        assert!(work.running_agent(&work.agents[0].id).is_none());
+        assert!(work.running_agent("waiting").is_none());
+        work.agent_event(
+            "subagent.tool",
+            &json!({"subagent_id":"child","tool_name":"read"}),
+        );
+        assert!(!work.running_agent("child").unwrap().accepting_steer);
+        work.agent_event("subagent.start", &json!({"subagent_id":"waiting"}));
+        assert!(work.running_agent("waiting").unwrap().accepting_steer);
+        work.agent_event("subagent.complete", &json!({"subagent_id":"child"}));
+        assert!(work.running_agent("child").is_none());
+        assert!(work.running_agent("waiting").is_some());
+    }
+
+    #[test]
+    fn transcript_is_bounded_and_belongs_to_the_requested_child() {
+        let reply = json!({"subagent_id":"a","available":true,"text":"界".repeat(5500)});
+        let tail = Transcript::read(&reply, "a");
+        assert!(tail.available && tail.truncated);
+        assert_eq!(tail.text.len(), 16_383);
+        assert!(!Transcript::read(&reply, "b").available);
+        let pending = json!({"subagent_id":"a","available":false,"text":"ignore"});
+        assert!(Transcript::read(&pending, "a").text.is_empty());
+        let partial =
+            json!({"subagent_id":"a","available":true,"text":"tool\r\nresult\n","truncated":true});
+        let tail = Transcript::read(&partial, "a");
+        assert!(tail.truncated);
+        assert_eq!(tail.text.as_ref(), "tool\nresult");
+    }
+
+    #[test]
+    fn stale_process_list_cannot_restore_a_stopped_job() {
+        let mut work = Activity::default();
+        let list = json!({"processes":[
+            {"session_id":"one","status":"running"},
+            {"session_id":"two","status":"running"}
+        ]});
+        work.replace_processes(&list, 0);
+        work.detail = Some("one".into());
+        work.process_stopped("one");
+        work.replace_processes(&list, 0);
+        assert!(work.detail.is_none());
+        assert_eq!(work.processes.len(), 1);
+        assert_eq!(work.processes[0].id, "two");
     }
 }

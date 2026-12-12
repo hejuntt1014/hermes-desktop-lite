@@ -27,7 +27,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.out.is_none() || self.session_dialog.is_some() {
+        if self.out.is_none() || self.session_dialog.is_some() || self.session_import.is_some() {
             return;
         }
         let focus = window.focused(cx);
@@ -46,6 +46,18 @@ impl Desktop {
     }
 
     pub(super) fn close_session_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agents.screens.sudo.is_some() {
+            return self.answer_screen_sudo(false, window, cx);
+        }
+        if self.cwd_picker.is_some() {
+            return self.close_cwd_picker(window, cx);
+        }
+        if self.projects.dialog.is_some() {
+            return self.close_project_dialog(window, cx);
+        }
+        if self.session_import.is_some() {
+            return self.close_session_import(window, cx);
+        }
         if self
             .session_dialog
             .as_ref()
@@ -171,7 +183,26 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let dialog = self.session_dialog.as_ref()?;
+        let (title, width, body) = if let Some(prompt) = &self.agents.screens.sudo {
+            (tr("安装桌面运行环境"), 425., self.screen_sudo_body(prompt, cx))
+        } else if let Some(picker) = &self.cwd_picker {
+            (tr("更改工作目录"), 520., self.cwd_picker_body(picker, window, cx))
+        } else if let Some(dialog) = &self.projects.dialog {
+            let (title, body) = self.project_dialog_body(dialog, cx);
+            (title, 460., body)
+        } else if let Some(dialog) = &self.session_import {
+            (
+                tr("导入会话"),
+                670.,
+                self.session_import_body(dialog, window, cx),
+            )
+        } else {
+            (
+                tr("重命名会话"),
+                425.,
+                self.rename_dialog(self.session_dialog.as_ref()?, cx),
+            )
+        };
         Some(
             div()
                 .id("session-dialog-backdrop")
@@ -186,7 +217,7 @@ impl Desktop {
                 .child(
                     panel()
                         .id("session-dialog")
-                        .w((window.viewport_size().width - px(30.)).min(px(425.)))
+                        .w((window.viewport_size().width - px(30.)).min(px(width)))
                         .px_4()
                         .py_3()
                         .shadow_lg()
@@ -205,7 +236,7 @@ impl Desktop {
                                         .text_size(px(15.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(ink(INK))
-                                        .child(tr("重命名会话")),
+                                        .child(title),
                                 )
                                 .child(
                                     icon_button(
@@ -219,7 +250,7 @@ impl Desktop {
                                     )),
                                 ),
                         )
-                        .child(self.rename_dialog(dialog, cx)),
+                        .child(body),
                 ),
         )
     }

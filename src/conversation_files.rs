@@ -35,6 +35,24 @@ pub(super) struct Collection {
     entries: Arc<[Entry]>,
     scroll: gpui::UniformListScrollHandle,
     job: Option<Task<()>>,
+    renames: Vec<(String, String)>,
+}
+
+impl Collection {
+    pub(super) fn rename_path(&mut self, old: &str, new: &str) {
+        Self::retarget(Arc::make_mut(&mut self.entries), old, new);
+        self.renames.push((old.to_owned(), new.to_owned()));
+    }
+
+    fn retarget(entries: &mut [Entry], old: &str, new: &str) {
+        for entry in entries {
+            if let Some(path) = super::workspace_files::renamed_path(&entry.path, old, new) {
+                entry.name = super::workspace_files::path_name(&path).to_owned();
+                entry.image = ChatImage::from_reference(&path);
+                entry.path = path;
+            }
+        }
+    }
 }
 
 impl Desktop {
@@ -149,8 +167,11 @@ impl Desktop {
             entries
         });
         self.files.collection.job = Some(cx.spawn(async move |view, cx| {
-            let entries = work.await;
+            let mut entries = work.await;
             let _ = view.update(cx, |this, cx| {
+                for (old, new) in &this.files.collection.renames {
+                    Collection::retarget(&mut entries, old, new);
+                }
                 this.files.collection.entries = entries.into();
                 this.files.collection.job = None;
                 cx.notify();
@@ -289,7 +310,9 @@ impl Desktop {
                 .sessions
                 .get(&key)
                 .and_then(|s| find_anchor(s, &entry.anchor));
-            self.close_files(window, cx);
+            if !self.close_files(window, cx) {
+                return;
+            }
             if let Some(row) = row {
                 self.jump_message(row)
             } else {

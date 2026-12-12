@@ -1,7 +1,7 @@
 use crate::i18n::text as tr;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     time::Instant,
 };
 
@@ -473,6 +473,7 @@ pub struct Session {
     pub next_effort: Option<String>,
     pub rows: Vec<Row>,
     pub user_row_ids: HashMap<usize, u64>,
+    pub(crate) reactions: crate::app::message_reactions::Reactions,
     pub live: Vec<Row>,
     pub prompts: BTreeMap<String, Prompt>,
     pub running: bool,
@@ -493,7 +494,10 @@ pub struct Session {
     pub turn_error: Option<String>,
     pub todos: crate::session_todos::SessionTodos,
     pub activity: crate::session_activity::Activity,
+    pub controls: crate::app::session_control::Controls,
     pub command_receipts: Vec<crate::command_receipt::CommandReceipt>,
+    pub side_tasks: HashSet<String>,
+    pub side_results: Vec<crate::command_receipt::CommandReceipt>,
     pub clock: TurnClock,
     pub recorded_timings: TranscriptTimings,
     pub timing_lineage: String,
@@ -527,8 +531,8 @@ impl Session {
 
     pub fn display_row_id(&self, index: usize, row: &Row) -> Option<u64> {
         match row {
-            Row::User(_) => self.user_row_ids.get(&index).copied(),
-            Row::Answer(answer) => answer.stored_id,
+            Row::User(message) => self.user_row_ids.get(&index).copied().or(message.live_row_id),
+            Row::Answer(answer) => answer.stored_id.or(answer.body.live_row_id),
             _ => None,
         }
     }
@@ -614,6 +618,8 @@ impl Session {
         let same_runtime = self.runtime == string(response, "session_id");
         if !same_runtime {
             self.activity = Default::default();
+            self.controls = Default::default();
+            self.reactions.reset_updates();
             self.cache_warm_until = None;
         }
         self.runtime = string(response, "session_id").to_owned();
@@ -675,7 +681,10 @@ impl Session {
         } else {
             let inflight = &response["inflight"];
             let user = string(inflight, "user");
-            if !user.is_empty() && self.rows.last().and_then(Row::prompt_text) != Some(user) {
+            if !user.is_empty()
+                && inflight["display_kind"] != "hidden"
+                && self.rows.last().and_then(Row::prompt_text) != Some(user)
+            {
                 self.live.push(Row::wire_prompt(user, inflight));
             }
             self.project_inflight(inflight);
@@ -725,6 +734,7 @@ impl Session {
             .collect();
         self.rows.clear();
         self.user_row_ids.clear();
+        self.reactions.restore(messages, display);
         let raw_tools: HashMap<_, _> = messages
             .into_iter()
             .flatten()
@@ -999,7 +1009,7 @@ impl Session {
             let id = string(item, "admission_id").to_owned();
             let body = string(item, "text").to_owned().into();
             match string(item, "status") {
-                "queued" => {
+                "queued" if item["display_kind"] != "hidden" => {
                     let can_replace = item["controls"].as_array().is_some_and(|controls| {
                         controls.iter().any(|control| control == "replace")
                     });
@@ -1018,7 +1028,12 @@ impl Session {
                 }
                 "unknown" => {
                     if let Some(generation) = item["execution_generation"].as_u64() {
-                        self.unknown.insert(id, (generation, body));
+                        let label = if item["display_kind"] == "hidden" {
+                            tr("隐藏的请求").into()
+                        } else {
+                            body
+                        };
+                        self.unknown.insert(id, (generation, label));
                     }
                 }
                 _ => {}
@@ -1082,6 +1097,13 @@ impl Session {
         true
     }
 
+    pub fn has_side_result(&self, id: &str) -> bool {
+        self.command_receipts
+            .iter()
+            .chain(&self.side_results)
+            .any(|receipt| receipt.task_id.as_deref() == Some(id))
+    }
+
     pub fn apply(&mut self, event: &Value) {
         // Replayed frames have sequence numbers but no occurrence time.
         self.apply_received(event, None);
@@ -1089,12 +1111,44 @@ impl Session {
 
     pub fn apply_received(&mut self, event: &Value, received: Option<Instant>) {
         let seq = event["seq"].as_u64().unwrap_or(0);
+        let kind = string(event, "type");
+        let payload = &event["payload"];
+        if matches!(kind, "session.control.update" | "message.reaction")
+            && (event["session_id"].as_str().is_some_and(|id| id != self.runtime)
+                || event["profile"].as_str().is_some_and(|p| {
+                    !p.is_empty() && !self.profile.is_empty() && p != self.profile
+                }))
+        {
+            return;
+        }
+        // Side agents outlive the turn that launched them. Their results are absent
+        // from snapshots, even when a parked event falls below the snapshot cursor.
+        if matches!(kind, "btw.complete" | "background.complete") {
+            let profile = string(event, "profile");
+            if profile.is_empty() || self.profile.is_empty() || profile == self.profile {
+                self.seq = self.seq.max(seq);
+                let id = string(payload, "task_id").trim();
+                self.side_tasks.remove(id);
+                if !self.has_side_result(id)
+                    && let Some(result) = crate::command_receipt::CommandReceipt::side_result(kind, payload)
+                {
+                    self.side_results.push(result);
+                }
+            }
+            return;
+        }
         if seq > 0 && seq <= self.seq {
             return;
         }
         self.seq = self.seq.max(seq);
-        let kind = string(event, "type");
-        let payload = &event["payload"];
+        if kind == "message.reaction" {
+            self.reaction_event(payload);
+            return;
+        }
+        if kind == "session.control.update" {
+            self.controls.update(payload);
+            return;
+        }
         if matches!(kind, "message.start" | "message.delta" | "message.complete" | "tool.start" | "tool.complete") {
             self.last_turn_activity = Some(std::time::Instant::now());
         }
@@ -1156,6 +1210,7 @@ impl Session {
                     && !self.live.last().is_some_and(|last| last.prompt_text().is_some()))
                     .then_some((seq, self.live.len()));
                 if !user.is_empty()
+                    && payload["display_kind"] != "hidden"
                     && !self.live.last().or_else(|| self.rows.last()).is_some_and(|last| {
                         last.prompt_text() == Some(user) ||
                             matches!(last, Row::User(last) if last.display().as_ref() == user)
@@ -1283,19 +1338,19 @@ impl Session {
                     self.stream = final_text;
                 }
                 let answer_index = self.live.len() + usize::from(!self.reasoning.is_empty());
-                let reasoning_key = payload["persisted_turn"]["final_assistant_row_id"]
-                    .as_u64().filter(|id| *id > 0).map(|id| format!("reply:{id}"));
-                self.seal(received, reasoning_key);
+                let final_id = payload["persisted_turn"]["final_assistant_row_id"]
+                    .as_u64().filter(|id| *id > 0);
+                self.seal(received, final_id.map(|id| format!("reply:{id}")));
+                if let Some(Row::Answer(answer)) = self.live.get_mut(answer_index) {
+                    answer.body.live_row_id = final_id;
+                }
                 if let Some(duration) = self.clock.finish_turn(received)
                     && matches!(payload["status"].as_str(), None | Some("complete"))
                 {
                     if let Some(Row::Answer(answer)) = self.live.get_mut(answer_index) {
                         answer.duration = Some(duration);
                     }
-                    if let Some(id) = payload["persisted_turn"]["final_assistant_row_id"]
-                        .as_u64()
-                        .filter(|id| *id > 0)
-                    {
+                    if let Some(id) = final_id {
                         self.recorded_timings.replies.insert(id, duration);
                     }
                 }
@@ -1464,4 +1519,63 @@ pub struct ContextUsage {
     pub maximum: u64,
     pub estimated: bool,
     pub cache_hit: Option<f64>,
+}
+
+#[cfg(test)]
+mod side_prompt_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn side_results_survive_replay_without_changing_the_main_turn() {
+        let mut session = Session {
+            profile: "work".into(),
+            running: true,
+            generation: 5,
+            stream: "partial".into(),
+            seq: 10,
+            ..Default::default()
+        };
+        session.side_tasks.insert("bg_1".into());
+        let question = json!({
+            "type":"btw.complete", "seq":9, "execution_generation":4,
+            "payload":{"task_id":"btw_2","question":"Which file?", "text":" src/main.rs "}
+        });
+        session.apply(&question);
+        session.apply(&question);
+        assert_eq!(session.side_results.len(), 1);
+        assert_eq!(session.side_results[0].output, "Which file?\nsrc/main.rs");
+        session.command_receipts.append(&mut session.side_results);
+        session.apply(&question);
+        assert!(session.side_results.is_empty());
+        session.apply(&json!({
+            "type":"background.complete", "seq":11, "execution_generation":6,
+            "profile":"work", "payload":{"task_id":"bg_1", "text":"done"}
+        }));
+        assert_eq!(session.side_results[0].command, "background");
+        assert!(session.has_side_result("bg_1"));
+        assert!(session.side_tasks.is_empty());
+        assert_eq!(session.seq, 11);
+        assert_eq!(session.generation, 5);
+        assert!(session.running);
+        assert_eq!(session.stream, "partial");
+        assert!(session.live.is_empty() && session.queued.is_empty());
+    }
+
+    #[test]
+    fn ignore_foreign_and_empty_results_and_keep_task_errors_local() {
+        let mut session = Session::default();
+        session.profile = "work".into();
+        session.apply(&json!({
+            "type":"background.complete", "profile":"other",
+            "payload":{"task_id":"bg_1", "text":"private"}
+        }));
+        session.apply(&json!({"type":"btw.complete", "payload":{"task_id":"btw_2","text":" "}}));
+        assert!(session.side_results.is_empty());
+        session.apply(&json!({
+            "type":"background.complete", "payload":{"task_id":"bg_1", "text":"error: timeout"}
+        }));
+        assert!(session.side_results[0].output.contains("timeout"));
+        assert!(session.error.is_none() && session.turn_error.is_none());
+    }
 }

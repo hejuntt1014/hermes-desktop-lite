@@ -32,7 +32,11 @@ pub(super) enum SettingsPage {
     Layout,
     Connection,
     ComputerUse,
+    Providers,
+    Skills,
     Mcp,
+    Toolsets,
+    Messaging,
     Shortcuts,
     Pet,
 }
@@ -50,7 +54,11 @@ impl SettingsPage {
             Self::Layout => tr("窗口与布局"),
             Self::Connection => tr("连接配置"),
             Self::ComputerUse => tr("电脑使用"),
+            Self::Providers => tr("模型提供商"),
+            Self::Skills => tr("技能"),
             Self::Mcp => "MCP",
+            Self::Toolsets => tr("工具集"),
+            Self::Messaging => tr("消息平台"),
             Self::Shortcuts => tr("键盘快捷键"),
             Self::Pet => tr("桌面宠物"),
         }
@@ -64,7 +72,11 @@ impl SettingsPage {
             Self::Layout => icons::SIDEBAR_LEFT,
             Self::Connection => icons::WORLD,
             Self::ComputerUse => icons::DESKTOP,
+            Self::Providers => icons::MODEL_STAR,
+            Self::Skills => icons::ZAP,
             Self::Mcp => icons::SETTINGS,
+            Self::Toolsets => icons::LIST_DETAILS,
+            Self::Messaging => icons::MAIL,
             Self::Shortcuts => icons::TERMINAL,
             Self::Pet => icons::PET,
         }
@@ -73,6 +85,10 @@ impl SettingsPage {
 
 pub(super) struct SettingsView {
     pub(super) mcp: super::mcp_panel::Panel,
+    pub(super) providers: super::provider_panel::Panel,
+    pub(super) skills: Option<super::skills_panel::Panel>,
+    pub(super) toolsets: Option<super::toolsets_panel::Panel>,
+    pub(super) messaging: Option<super::messaging_panel::Panel>,
     pub page: SettingsPage,
     gateway_expanded: bool,
     pub connection_error: Option<gpui::SharedString>,
@@ -121,6 +137,10 @@ impl SettingsView {
             page: SettingsPage::General,
             gateway_expanded: false,
             mcp: Default::default(),
+            providers: Default::default(),
+            skills: None,
+            toolsets: None,
+            messaging: None,
             connection_error: None,
             focus: cx.focus_handle(),
             previous_focus: None,
@@ -153,7 +173,9 @@ impl Desktop {
             return;
         }
         if !self.settings_open {
-            self.close_files(window, cx);
+            if !self.close_files(window, cx) {
+                return;
+            }
             self.close_review(window, cx);
             self.close_transcript_find(window, cx);
             self.release_turn_rail(window, cx);
@@ -170,6 +192,7 @@ impl Desktop {
             self.pet_gallery_opened(cx);
         }
         self.settings_view.page = page;
+        self.refresh_auto_archive(cx);
         if page.in_gateway() {
             self.settings_view.gateway_expanded = true;
         }
@@ -296,7 +319,11 @@ impl Desktop {
                     None,
                     Some(SettingsPage::Connection),
                     Some(SettingsPage::ComputerUse),
+                    Some(SettingsPage::Providers),
+                    Some(SettingsPage::Skills),
                     Some(SettingsPage::Mcp),
+                    Some(SettingsPage::Toolsets),
+                    Some(SettingsPage::Messaging),
                     Some(SettingsPage::Shortcuts),
                 ]
                 .into_iter()
@@ -351,7 +378,11 @@ impl Desktop {
             SettingsPage::Layout => self.layout_preferences(cx),
             SettingsPage::Connection => self.connection_preferences(cx),
             SettingsPage::ComputerUse => self.computer_use_preferences(cx),
+            SettingsPage::Providers => self.provider_preferences(cx),
+            SettingsPage::Skills => self.skills_preferences(window, cx),
             SettingsPage::Mcp => self.mcp_preferences(cx),
+            SettingsPage::Toolsets => self.toolsets_preferences(cx),
+            SettingsPage::Messaging => self.messaging_preferences(cx),
             SettingsPage::Shortcuts => shortcuts(),
             SettingsPage::Pet => self.pet_preferences(window, cx),
         };
@@ -425,6 +456,24 @@ impl Desktop {
                                         .flex_1()
                                         .min_h_0()
                                         .overflow_y_scroll()
+                                        .when(page == SettingsPage::Mcp, |area| {
+                                            area.track_scroll(self.settings_view.mcp.scroll())
+                                        })
+                                        .when(page == SettingsPage::Skills, |area| {
+                                            area.when_some(self.settings_view.skills.as_ref(), |area, panel| {
+                                                area.track_scroll(panel.scroll())
+                                            })
+                                        })
+                                        .when(page == SettingsPage::Toolsets, |area| {
+                                            area.when_some(self.settings_view.toolsets.as_ref(), |area, panel| {
+                                                area.track_scroll(panel.scroll())
+                                            })
+                                        })
+                                        .when(page == SettingsPage::Messaging, |area| {
+                                            area.when_some(self.settings_view.messaging.as_ref(), |area, panel| {
+                                                area.track_scroll(panel.scroll())
+                                            })
+                                        })
                                         .px_4()
                                         .pb_4()
                                         .child(body),
@@ -628,6 +677,7 @@ impl Desktop {
                         cx.notify();
                     })),
             ))
+            .children(self.auto_archive_row(cx))
     }
 
     fn layout_preferences(&self, cx: &mut Context<Self>) -> Div {

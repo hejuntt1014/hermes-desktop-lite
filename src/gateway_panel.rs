@@ -451,6 +451,7 @@ impl Desktop {
                                 .px_3()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.connection = None;
+                                    this.terminals = Default::default();
                                     this.gateway = None;
                                     this.login_url = None;
                                     this.status = "未连接";

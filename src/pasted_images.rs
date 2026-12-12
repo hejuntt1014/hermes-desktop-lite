@@ -36,6 +36,16 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let room = self.active_room().is_some();
+        #[cfg(windows)]
+        if room
+            && can_attach
+            && let Some(paths) = clipboard_files()
+        {
+            cx.stop_propagation();
+            self.drop_files(&paths, cx);
+            return;
+        }
         let clipboard = cx.read_from_clipboard();
         let text = clipboard.as_ref().and_then(ClipboardItem::text);
         let Some(pictures) = self.read_clipboard_pictures(clipboard, cx) else {
@@ -43,6 +53,9 @@ impl Desktop {
             return;
         };
         if pictures.is_empty() {
+            if room {
+                return;
+            }
             if let Some(text) = text.filter(|text| text.contains('\n')) {
                 cx.stop_propagation();
                 let (text, cursor) = self.composer.update(cx, |field, cx| {
@@ -78,6 +91,41 @@ impl Desktop {
         cx.stop_propagation();
         if can_attach {
             self.attach_clipboard_pictures(pictures, cx);
+        }
+    }
+
+    /// File managers may publish paths or file URLs as text. Interpret those
+    /// only on explicit Paste files, leaving ordinary text pastes alone.
+    pub(super) fn paste_room_files(&mut self, cx: &mut Context<Self>) {
+        if self.active_room().is_none() {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(paths) = clipboard_files() {
+            self.drop_files(&paths, cx);
+            return;
+        }
+        let text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        let paths: Vec<_> = text
+            .lines()
+            .filter_map(|line| {
+                let path = line.trim().trim_matches('"');
+                if path.starts_with("file://") {
+                    url::Url::parse(path).ok()?.to_file_path().ok()
+                } else {
+                    let path = PathBuf::from(path);
+                    path.is_absolute().then_some(path)
+                }
+            })
+            .collect();
+        if paths.is_empty() {
+            self.banner = Some(tr("剪贴板中没有文件路径").into());
+            cx.notify();
+        } else {
+            self.drop_files(&paths, cx);
         }
     }
 
@@ -285,6 +333,45 @@ fn stage_picture(root: &Path, picture: Picture) -> Result<(tempfile::NamedTempFi
         &uuid[..12]
     ));
     Ok((file, path))
+}
+
+// Explorer puts copied files on the clipboard as a DROPFILES handle.
+#[cfg(windows)]
+fn clipboard_files() -> Option<Vec<PathBuf>> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr::null_mut};
+    use windows_sys::Win32::{
+        System::{
+            DataExchange::{
+                CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+            },
+            Ole::CF_HDROP,
+        },
+        UI::Shell::DragQueryFileW,
+    };
+    let format = u32::from(CF_HDROP);
+    // The clipboard owns the handle until CloseClipboard, including during both queries.
+    unsafe {
+        if IsClipboardFormatAvailable(format) == 0 || OpenClipboard(null_mut()) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(format);
+        let mut paths = Vec::new();
+        if !handle.is_null() {
+            let count = DragQueryFileW(handle, u32::MAX, null_mut(), 0);
+            for i in 0..count {
+                let len = DragQueryFileW(handle, i, null_mut(), 0);
+                if !(1..=32767).contains(&len) {
+                    continue;
+                }
+                let mut buf = vec![0u16; len as usize + 1];
+                if DragQueryFileW(handle, i, buf.as_mut_ptr(), len + 1) == len {
+                    paths.push(PathBuf::from(OsString::from_wide(&buf[..len as usize])));
+                }
+            }
+        }
+        CloseClipboard();
+        (!paths.is_empty()).then_some(paths)
+    }
 }
 
 #[cfg(windows)]

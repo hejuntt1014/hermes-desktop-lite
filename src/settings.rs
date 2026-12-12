@@ -23,6 +23,14 @@ pub struct Settings {
     pub remote_auth: Option<RemoteAuth>,
     pub saved_gateways: BTreeMap<String, SavedGateway>,
     pub workspaces: BTreeMap<String, Workspace>,
+    // Like the desktop plugin, keep order and empty sections on this device.
+    // Membership and names travel with each profile's hermes-bots metadata.
+    #[serde(
+        rename = "bot-sections-v1",
+        deserialize_with = "read_bot_sections",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub bot_sections: Vec<BotSection>,
     pub display: DisplayPreferences,
     pub attachment_transport: AttachmentTransport,
     pub attachment_download: AttachmentDownload,
@@ -32,6 +40,30 @@ pub struct Settings {
     pub window: Option<SavedWindow>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub clipboard_files: BTreeSet<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotSection {
+    pub id: String,
+    pub name: String,
+}
+
+fn read_bot_sections<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<BotSection>, D::Error> {
+    let value = serde_json::Value::deserialize(de)?;
+    let mut seen = BTreeSet::new();
+    Ok(value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let id = row["id"].as_str()?.trim();
+            let name = row["name"].as_str()?.trim();
+            (!id.is_empty() && !name.is_empty() && seen.insert(id)).then(|| BotSection {
+                id: id.into(),
+                name: name.into(),
+            })
+        })
+        .collect())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,6 +476,30 @@ pub enum ReasoningVisibility {
     Hidden,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RoomReply {
+    pub thread: String,
+    pub author: String,
+    pub quote: String,
+}
+
+/// The exact request is retained once uploads have finished. A retry must
+/// never rebuild the manifest from files that may have changed on disk.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingRoomPost {
+    pub id: String,
+    pub key: String,
+    pub files: Vec<PathBuf>,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct RoomDraft {
+    pub text: String,
+    pub reply: Option<RoomReply>,
+    pub pending: Option<PendingRoomPost>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Workspace {
@@ -471,8 +527,13 @@ pub struct Workspace {
     /// so the sidebar can mark what is new.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_seen: BTreeMap<String, f64>,
+    /// Failed teammate deliveries hidden locally, never their message text.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub dismissed_deliveries: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub room_seen: BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub room_drafts: BTreeMap<String, RoomDraft>,
     pub pending_submissions: BTreeMap<String, Prepared>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub followups: BTreeMap<String, Vec<Prepared>>,
@@ -545,7 +606,15 @@ pub struct ReadingAnchor {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct DraftProject {
+    pub id: String,
+    pub primary_path: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ChatTab {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<DraftProject>,
     pub id: String,
     pub session: Option<String>,
     pub title: String,
@@ -557,7 +626,7 @@ const ROOM_TAB: &str = "room:";
 
 impl ChatTab {
     pub fn display_title(&self) -> &str {
-        if self.session.is_none() && self.room_id().is_none() {
+        if self.is_draft() && self.project.is_none() {
             tr("新会话")
         } else {
             &self.title
@@ -567,6 +636,7 @@ impl ChatTab {
     /// A tab showing a gateway group chat rather than a session.
     pub fn room(id: &str, name: &str, profile: &str) -> Self {
         Self {
+            project: None,
             id: format!("{ROOM_TAB}{id}"),
             session: None,
             title: name.to_owned(),
@@ -585,6 +655,7 @@ impl ChatTab {
 
     pub fn draft() -> Self {
         Self {
+            project: None,
             id: format!("draft:{}", uuid::Uuid::new_v4()),
             session: None,
             title: "新会话".into(),
@@ -601,6 +672,7 @@ impl Workspace {
             .iter()
             .find(|tab| {
                 tab.is_draft()
+                    && tab.project.is_none()
                     && !self.drafts.contains_key(&tab.id)
                     && !self.draft_files.contains_key(&tab.id)
                     && !self.draft_launch.contains_key(&tab.id)
@@ -745,6 +817,8 @@ impl Prepared {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LaunchOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     pub model: Option<ModelChoice>,
     pub effort: Option<String>,
     pub speed: Option<String>,

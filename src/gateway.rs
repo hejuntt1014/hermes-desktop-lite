@@ -78,6 +78,10 @@ pub(crate) fn missing_api_endpoint(error: &anyhow::Error) -> bool {
 /// Older dashboards return FastAPI's generic 404/405 for an absent skills
 /// editor; a missing named skill has its own 404 detail and can be created.
 pub(crate) fn missing_skill_api(error: &anyhow::Error) -> bool {
+    missing_rest_method(error)
+}
+
+pub(crate) fn missing_rest_method(error: &anyhow::Error) -> bool {
     error.downcast_ref::<HttpFailure>().is_some_and(|failure| {
         failure.missing_endpoint() || failure.status==StatusCode::METHOD_NOT_ALLOWED
             || failure.status==StatusCode::NOT_IMPLEMENTED
@@ -141,7 +145,13 @@ struct MutationIdentity {
     generation: u64,
 }
 
-type SessionEdits = Arc<Mutex<Vec<(Value, MutationIdentity)>>>;
+#[derive(Clone, PartialEq)]
+enum SessionEdit {
+    Patch(Value),
+    Delete,
+}
+
+type SessionEdits = Arc<Mutex<Vec<(SessionEdit, MutationIdentity)>>>;
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 #[derive(Debug)]
@@ -185,6 +195,25 @@ fn local_ticket_purpose(method: &reqwest::Method, path: &str) -> &'static str {
         return "native-profile-registry";
     }
     NATIVE_HTTP
+}
+
+pub(crate) const WRITE_TEXT: &str = "api/fs/write-text";
+
+fn write_text_body(path: &str, content: &str, session: &str) -> Value {
+    let mut body = json!({"path": path, "content": content});
+    if !session.is_empty() {
+        body["session_id"] = json!(session);
+    }
+    body
+}
+
+#[test]
+fn workspace_writes_keep_session_ownership_and_exact_text() {
+    assert_eq!(write_text_body("/x", "", ""), json!({"path": "/x", "content": ""}));
+    assert_eq!(
+        write_text_body("/workspace/x", "  文件\r\n", "chat"),
+        json!({"path": "/workspace/x", "content": "  文件\r\n", "session_id": "chat"})
+    );
 }
 
 impl Gateway {
@@ -391,9 +420,17 @@ impl Gateway {
 
     pub(crate) async fn save_workspace_file_progress(
         &self, path: &str, session: &str, profile: &str, destination: PathBuf,
+        progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<()> {
+        let response = self.workspace_file_response(reqwest::Method::GET, path, session, profile).await?;
+        Self::save_download(response, destination, progress).await
+    }
+
+    pub(crate) async fn save_download(
+        mut response: reqwest::Response,
+        destination: PathBuf,
         mut progress: impl FnMut(u64, Option<u64>),
     ) -> Result<()> {
-        let mut response = self.workspace_file_response(reqwest::Method::GET, path, session, profile).await?;
         if response.status() != StatusCode::OK {
             let status = response.status();
             return Err(anyhow::Error::new(HttpFailure { status, reason: None })
@@ -629,17 +666,44 @@ impl Gateway {
     /// Create or replace a small text file on the gateway host (its folder
     /// must exist).
     pub(crate) async fn write_text(&self, path: &str, content: &str, profile: &str) -> Result<()> {
-        let mut query = Vec::new();
-        if !profile.is_empty() {
-            query.push(("profile", profile.to_owned()));
-        }
-        let response = self
-            .api_request(reqwest::Method::POST, "api/fs/write-text", &query, Some(json!({"path": path, "content": content})))
-            .await?;
+        let response = self.write_text_request(path, content, profile, "").await?;
         if !response.status().is_success() {
             bail!("HTTP {}", response.status().as_u16());
         }
         Ok(())
+    }
+
+    pub(crate) async fn write_session_text(
+        &self,
+        path: &str,
+        content: &str,
+        profile: &str,
+        session: &str,
+    ) -> Result<()> {
+        let response = self.write_text_request(path, content, profile, session).await?;
+        let reply = Self::api_response(response).await?;
+        anyhow::ensure!(reply["ok"] == true, tr("未收到网关确认"));
+        Ok(())
+    }
+
+    async fn write_text_request(
+        &self,
+        path: &str,
+        content: &str,
+        profile: &str,
+        session: &str,
+    ) -> Result<reqwest::Response> {
+        let mut query = Vec::new();
+        if !profile.is_empty() {
+            query.push(("profile", profile.to_owned()));
+        }
+        self.api_request(
+            reqwest::Method::POST,
+            WRITE_TEXT,
+            &query,
+            Some(write_text_body(path, content, session)),
+        )
+        .await
     }
 
     /// Create or replace a file on the gateway host, making its folders.
@@ -670,11 +734,17 @@ impl Gateway {
     }
 
     pub async fn patch_session(&self, id: &str, profile: &str, payload: Value) -> Result<Value> {
+        self.mutate_session(id, profile, SessionEdit::Patch(payload)).await
+    }
+
+    pub async fn delete_session(&self, id: &str, profile: &str) -> Result<Vec<String>> {
+        let result = self.mutate_session(id, profile, SessionEdit::Delete).await?;
+        deleted_session_ids(id, &result)
+    }
+
+    // Serialize edits to the same session and reuse the receipt identity on retry.
+    async fn mutate_session(&self, id: &str, profile: &str, edit: SessionEdit) -> Result<Value> {
         let path = format!("api/sessions/{}", crate::encode_path(id));
-        let mut body = payload.clone();
-        if !profile.is_empty() {
-            body["profile"] = json!(profile);
-        }
         let edits = self
             .session_edits
             .lock()
@@ -683,29 +753,36 @@ impl Gateway {
             .or_default()
             .clone();
         let mut pending = edits.lock().await;
-        let identity = match pending.iter().find(|(change, _)| change == &payload) {
-            Some((_, identity)) => identity.clone(),
-            None => {
-                let Some((revision, generation)) = self.session_version(id, profile).await? else {
-                    return self
-                        .api(reqwest::Method::PATCH, &path, &[], Some(body))
-                        .await;
-                };
+        let identity = match pending.iter().find(|(change, _)| change == &edit) {
+            Some((_, identity)) => Some(identity.clone()),
+            None => self.session_version(id, profile).await?.map(|(revision, generation)| {
                 let identity = MutationIdentity {
                     request_id: uuid::Uuid::new_v4().to_string(),
                     revision,
                     generation,
                 };
-                pending.push((payload.clone(), identity.clone()));
+                pending.push((edit.clone(), identity.clone()));
                 identity
+            }),
+        };
+        let result = match &edit {
+            SessionEdit::Delete => {
+                let query = delete_query(profile, identity.as_ref());
+                self.api(reqwest::Method::DELETE, &path, &query, None).await
+            }
+            SessionEdit::Patch(payload) => {
+                let mut body = payload.clone();
+                if !profile.is_empty() {
+                    body["profile"] = json!(profile);
+                }
+                if let Some(identity) = identity {
+                    body["request_id"] = json!(identity.request_id);
+                    body["expected_revision"] = json!(identity.revision);
+                    body["expected_generation"] = json!(identity.generation);
+                }
+                self.api(reqwest::Method::PATCH, &path, &[], Some(body)).await
             }
         };
-        body["request_id"] = json!(identity.request_id);
-        body["expected_revision"] = json!(identity.revision);
-        body["expected_generation"] = json!(identity.generation);
-        let result = self
-            .api(reqwest::Method::PATCH, &path, &[], Some(body))
-            .await;
         match &result {
             Ok(_) => pending.clear(),
             Err(error)
@@ -713,7 +790,7 @@ impl Gateway {
                     .downcast_ref::<HttpFailure>()
                     .is_some_and(HttpFailure::rejected_mutation) =>
             {
-                pending.retain(|(change, _)| change != &payload);
+                pending.retain(|(change, _)| change != &edit);
             }
             _ => {}
         }
@@ -983,6 +1060,19 @@ impl Gateway {
             rows.retain(|row| (row["archived"] == true) == archived);
             return Ok(SessionPage { rows, next: None });
         }
+        let mut page = self
+            .session_page(offset, profile, if archived { "only" } else { "exclude" })
+            .await?;
+        page.rows.retain(|row| (row["archived"] == true) == archived);
+        Ok(page)
+    }
+
+    pub(crate) async fn session_page(
+        &self,
+        offset: usize,
+        profile: &str,
+        archived: &str,
+    ) -> Result<SessionPage> {
         let mut params = vec![
             ("limit", "60".to_owned()),
             ("min_messages", "1".to_owned()),
@@ -992,8 +1082,8 @@ impl Gateway {
         if !profile.is_empty() {
             params.push(("profile", profile.to_owned()));
         }
-        if archived {
-            params.push(("archived", "only".to_owned()));
+        if archived != "exclude" {
+            params.push(("archived", archived.to_owned()));
         }
         params.push(("exclude_sources", SIDEBAR_HIDDEN_SOURCES.to_owned()));
         let mut response = self
@@ -1002,10 +1092,9 @@ impl Gateway {
         let next = offset + 60;
         let next = (response["total"].as_u64().unwrap_or(0) > next as u64).then_some(next);
         check_session_storage(&response)?;
-        let Value::Array(mut rows) = response["sessions"].take() else {
+        let Value::Array(rows) = response["sessions"].take() else {
             bail!(tr("网关返回了无法读取的会话列表"));
         };
-        rows.retain(|row| (row["archived"] == true) == archived);
         Ok(SessionPage { rows, next })
     }
 
@@ -1252,7 +1341,7 @@ impl Gateway {
         )
         .await??;
         let mut early_frames = Vec::new();
-        let (clarify_batch, device_bridge) = time::timeout(Duration::from_secs(3), async {
+        let (clarify_batch, device_bridge, project_sessions_paging) = time::timeout(Duration::from_secs(3), async {
             while let Some(frame) = socket.next().await {
                 match frame? {
                     Message::Text(text) => {
@@ -1260,7 +1349,12 @@ impl Gateway {
                             continue;
                         };
                         if value["id"] == capability_id && value["method"].is_null() {
-                            return Ok((value["result"]["canonical_clarify_batch"] == true, value["result"]["device_bridge"] == true));
+                            let result = &value["result"];
+                            return Ok((
+                                result["canonical_clarify_batch"] == true,
+                                result["device_bridge"] == true,
+                                result["project_sessions_paging"] == true,
+                            ));
                         }
                         early_frames.push(value);
                     }
@@ -1272,7 +1366,7 @@ impl Gateway {
             bail!(tr("网关在协商客户端能力时断开"))
         })
         .await
-        .unwrap_or(Ok((false, false)))?;
+        .unwrap_or(Ok((false, false, false)))?;
 
         if self.is_local() {
             // A native ticket can continue finished inbox runs as a desktop client.
@@ -1295,6 +1389,7 @@ impl Gateway {
                 canonical,
                 clarify_batch: canonical && clarify_batch,
                 device_bridge,
+                project_sessions_paging,
                 epoch,
                 version,
             })
@@ -1418,6 +1513,84 @@ fn forward_ws_text(
     tx.send(Update::Frame(value)).is_ok()
 }
 
+fn delete_query(profile: &str, identity: Option<&MutationIdentity>) -> Vec<(&'static str, String)> {
+    let mut query = Vec::new();
+    if !profile.is_empty() {
+        query.push(("profile", profile.to_owned()));
+    }
+    if let Some(identity) = identity {
+        query.extend([
+            ("request_id", identity.request_id.clone()),
+            ("expected_revision", identity.revision.to_string()),
+            ("expected_generation", identity.generation.to_string()),
+        ]);
+    }
+    query
+}
+
+fn deleted_session_ids(id: &str, response: &Value) -> Result<Vec<String>> {
+    anyhow::ensure!(response["ok"] == true, tr("未收到网关确认"));
+    if response["already_absent"] == true || response.get("deleted_ids").is_none() {
+        return Ok(vec![id.to_owned()]);
+    }
+    let ids: Vec<String> = serde_json::from_value(response["deleted_ids"].clone())
+        .context(tr("未收到网关确认"))?;
+    anyhow::ensure!(
+        ids.iter().any(|deleted| deleted == id) && ids.iter().all(|id| !id.is_empty()),
+        tr("未收到网关确认")
+    );
+    Ok(ids)
+}
+
+#[cfg(test)]
+mod profile_ticket_tests {
+    use super::{NATIVE_HTTP, local_ticket_purpose};
+    use reqwest::Method;
+
+    #[test]
+    fn grants_depend_on_method_even_for_profiles_named_like_collection_routes() {
+        for method in [Method::PATCH, Method::DELETE] {
+            assert_eq!(
+                local_ticket_purpose(&method, "api/profiles/import"),
+                "native-profile-registry"
+            );
+        }
+        for path in ["api/profiles/import", "api/profiles/work/export", "api/profiles/work/export/download"] {
+            assert_eq!(local_ticket_purpose(&Method::POST, path), NATIVE_HTTP);
+        }
+    }
+}
+
+#[cfg(test)]
+mod session_delete_tests {
+    use super::*;
+
+    #[test]
+    fn delete_sends_profile_and_mutation_identity_in_the_query() {
+        let identity = MutationIdentity {
+            request_id: "retry".into(),
+            revision: 17,
+            generation: 2,
+        };
+        let params: HashMap<_, _> = delete_query("work", Some(&identity)).into_iter().collect();
+        assert_eq!(params["profile"], "work");
+        assert_eq!(params["request_id"], "retry");
+        assert_eq!(params["expected_revision"], "17");
+        assert_eq!(params["expected_generation"], "2");
+        assert!(delete_query("", None).is_empty());
+    }
+
+    #[test]
+    fn requires_confirmation_and_keeps_all_retired_segments() {
+        let result = json!({"ok":true,"deleted_ids":["root","tip"]});
+        assert_eq!(deleted_session_ids("tip", &result).unwrap(), ["root", "tip"]);
+        assert!(deleted_session_ids("other", &result).is_err());
+        assert!(deleted_session_ids("tip", &json!({"ok":false})).is_err());
+        let absent = json!({"ok":true,"already_absent":true});
+        assert_eq!(deleted_session_ids("tip", &absent).unwrap(), ["tip"]);
+    }
+}
+
 pub struct SessionPage {
     pub rows: Vec<Value>,
     pub next: Option<usize>,
@@ -1449,6 +1622,7 @@ pub enum Update {
         out: mpsc::UnboundedSender<Outgoing>,
         canonical: bool,
         clarify_batch: bool,
+        project_sessions_paging: bool,
         device_bridge: bool,
         epoch: String,
         version: Option<String>,

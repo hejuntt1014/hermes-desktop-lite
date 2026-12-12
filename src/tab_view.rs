@@ -107,7 +107,7 @@ pub(super) fn menu_item(
     menu_handler(item, desktop, enabled, handler)
 }
 
-fn session_menu_item(
+pub(super) fn session_menu_item(
     desktop: &WeakEntity<Desktop>,
     label: &'static str,
     glyph: &'static str,
@@ -122,7 +122,7 @@ fn session_menu_item(
     )
 }
 
-fn menu_handler(
+pub(super) fn menu_handler(
     item: PopupMenuItem,
     desktop: &WeakEntity<Desktop>,
     enabled: bool,
@@ -203,9 +203,13 @@ fn session_actions(
                 },
             ));
     }
+    if connected {
+        menu = super::projects_view::move_menu(menu, desktop, &target, window, cx);
+    }
     menu = appearance_submenu(menu, desktop, &target, window, cx);
     let key = target.id.clone();
     let branch = target.clone();
+    let delete = target.clone();
     let markdown_target = target.clone();
     menu = menu
         .item(session_menu_item(
@@ -272,6 +276,18 @@ fn session_actions(
                 this.patch_session(&summary.id, &summary.profile, patch, window, cx);
             },
         ));
+    }
+    if connected && let Some(entity) = desktop.upgrade() {
+        let deletion = &entity.read(cx).session_deletion;
+        if !deletion.unavailable {
+            menu = menu.item(session_menu_item(
+                desktop,
+                tr("删除会话…"),
+                icons::TAB_CLOSE,
+                deletion.job.is_none(),
+                move |this, window, cx| this.confirm_delete_session(delete.clone(), window, cx),
+            ));
+        }
     }
     menu
 }

@@ -37,6 +37,10 @@ use super::{
     workspace_scope::{WorkspaceRequest, WorkspaceScope as Scope},
 };
 
+#[path = "workspace_edit.rs"]
+mod edit;
+use edit::{Leave, TextTarget, Tools};
+pub(super) use edit::renamed_path;
 #[path = "workspace_markdown.rs"]
 mod workspace_markdown;
 #[path = "workspace_table.rs"]
@@ -52,10 +56,10 @@ const PREVIEW_BYTES: usize = 192 * 1024;
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct FileEntry {
-    name: String,
-    path: String,
-    is_directory: bool,
+pub(super) struct FileEntry {
+    pub(super) name: String,
+    pub(super) path: String,
+    pub(super) is_directory: bool,
 }
 
 enum FetchedPreview {
@@ -72,6 +76,7 @@ enum FilePreview {
     Pending(PreviewProgress),
     Text {
         content: SharedString,
+        target: Option<TextTarget>,
         lines: Arc<[SharedString]>,
         widest: Option<usize>,
         shortened: bool,
@@ -132,6 +137,7 @@ pub(super) struct FileTabState {
 pub(super) struct WorkspaceFiles {
     pub visible: FileTabState,
     hidden: FileTabState,
+    tools: Tools,
     pub open: bool,
     pub collection: super::conversation_files::Collection,
     focus: FocusHandle,
@@ -150,6 +156,7 @@ impl WorkspaceFiles {
             open: false,
             visible: Default::default(),
             hidden: Default::default(),
+            tools: Default::default(),
             collection: Default::default(),
             focus,
             previous_focus: None,
@@ -210,6 +217,7 @@ impl Desktop {
             || self.login_url.is_some()
             || self.settings_open
             || self.media.is_open()
+            || self.protect_file_edits(cx)
         {
             return;
         }
@@ -221,6 +229,9 @@ impl Desktop {
             self.files.previous_focus = window.focused(cx);
             self.files.open = true;
             self.files.focus.focus(window, cx);
+            if self.files.scope.is_some() && self.files.scope == self.active_workspace_scope() {
+                self.probe_file_tools(cx);
+            }
         }
         self.set_file_tab(collection, cx);
         self.files.visible.sidebar_collapsed = collapsed;
@@ -229,10 +240,14 @@ impl Desktop {
 
     pub(super) fn set_file_tab(&mut self, collection: bool, cx: &mut Context<Self>) {
         if self.files.collection.open != collection {
+            if self.defer_file_navigation(Leave::Tab(collection), cx) {
+                return;
+            }
             std::mem::swap(&mut self.files.visible, &mut self.files.hidden);
             self.files.collection.open = collection;
         }
         self.refresh_files_scope(cx);
+        self.reload_invalidated_preview(cx);
         if collection && !self.files.collection.initialized {
             self.show_session_files(cx);
         }
@@ -241,6 +256,9 @@ impl Desktop {
 
     pub(super) fn refresh_files_scope(&mut self, cx: &mut Context<Self>) {
         if !self.files.open {
+            return;
+        }
+        if self.files.tools.busy() || self.files.tools.editing() {
             return;
         }
         let Some(scope) = self.active_workspace_scope() else {
@@ -256,6 +274,7 @@ impl Desktop {
         };
         if self.files.scope.as_ref() != Some(&scope) {
             self.files.set_scope(Some(scope));
+            self.probe_file_tools(cx);
             if self.files.collection.open {
                 self.show_session_files(cx)
             }
@@ -268,10 +287,15 @@ impl Desktop {
         }
     }
 
-    pub(super) fn close_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_files(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.files.open {
-            return;
+            return true;
         }
+        if self.defer_file_navigation(Leave::Close, cx) {
+            return false;
+        }
+        self.files.tools = Default::default();
+        self.files.directory_job = None;
         self.files.collection = Default::default();
         self.files.visible = Default::default();
         self.files.hidden = Default::default();
@@ -282,9 +306,13 @@ impl Desktop {
             .unwrap_or_else(|| self.workspace_focus.clone())
             .focus(window, cx);
         cx.notify();
+        true
     }
 
     fn read_folder(&mut self, mut trail: Vec<String>, cx: &mut Context<Self>) {
+        if self.defer_file_navigation(Leave::Folder(trail.clone()), cx) {
+            return;
+        }
         let (Some(gateway), Some(scope)) = (self.gateway.clone(), self.files.scope.clone()) else {
             return;
         };
@@ -424,6 +452,9 @@ impl Desktop {
         let (Some(gateway), Some(scope)) = (self.gateway.clone(), self.files.scope.clone()) else {
             return;
         };
+        if self.defer_file_navigation(Leave::Preview(entry.clone(), fragment.clone(), image.clone()), cx) {
+            return;
+        }
         self.files.visible.preview = Some(FilePreview::Pending(PreviewProgress::Opening));
         self.files.visible.preview_scroll = Default::default();
         self.files.visible.markdown_scroll = ScrollHandle::new();
@@ -815,6 +846,9 @@ impl Desktop {
             .as_ref()
             .map(|entry| entry.path.clone());
         let loading = self.files.directory_job.is_some();
+        let renaming = self.files.tools.rename.as_ref().map(|r| (r.entry.path.clone(), r.field.clone()));
+        let busy = self.files.tools.busy();
+        let can_rename = self.files.tools.can_rename && !loading && !self.files.tools.editing();
         let entity = cx.entity();
         let rows = uniform_list(
             "workspace-entries",
@@ -827,6 +861,22 @@ impl Desktop {
                         let name = item.name.clone();
                         let tooltip: SharedString = item.path.clone().into();
                         let weak = entity.downgrade();
+                        if let Some((_, field)) = renaming.as_ref().filter(|(path, _)| path == &item.path) {
+                            let submit = weak.clone();
+                            return Some(div().id(("workspace-rename", index))
+                                .h(px(ITEM_HEIGHT)).w_full().px_1().flex().items_center().gap_1()
+                                .child(div().min_w_0().flex_1().child(
+                                    gpui_component::input::Input::new(field).small().h(px(23.)).disabled(busy)
+                                ))
+                                .child(icon_button("rename-submit", icons::SAVE, tr("确认重命名"))
+                                    .on_click(move |_, window, app| {
+                                        let _ = submit.update(app, |this, cx| this.submit_file_rename(window, cx));
+                                    }))
+                                .child(icon_button("rename-cancel", icons::TAB_CLOSE, tr("取消"))
+                                    .on_click(move |_, window, app| {
+                                        let _ = weak.update(app, |this, cx| this.cancel_file_rename(window, cx));
+                                    })));
+                        }
                         Some(
                             div()
                                 .id(("workspace-entry", index))
@@ -854,7 +904,22 @@ impl Desktop {
                                     },
                                     14.,
                                 ))
-                                .child(div().min_w_0().truncate().child(name))
+                                .child(div().flex_1().min_w_0().truncate().child(name))
+                                .when(can_rename && renaming.is_none(), |row| {
+                                    let owner = weak.clone();
+                                    let entry = item.clone();
+                                    row.group("workspace-entry").child(
+                                        icon_button("rename-entry", icons::PENCIL, tr("重命名…"))
+                                            .size(px(19.)).invisible()
+                                            .group_hover("workspace-entry", |button| button.visible())
+                                            .on_click(move |_, window, app| {
+                                                app.stop_propagation();
+                                                let _ = owner.update(app, |this, cx| {
+                                                    this.start_file_rename(entry.clone(), window, cx)
+                                                });
+                                            }),
+                                    )
+                                })
                                 .on_click(move |_, _, app| {
                                     let _ = weak
                                         .update(app, |this, cx| this.select_file(item.clone(), cx));
@@ -870,6 +935,8 @@ impl Desktop {
         .w_full();
         let status: Option<SharedString> = if loading {
             Some(tr("正在读取目录…").into())
+        } else if busy && self.files.tools.rename.is_some() {
+            Some(tr("正在重命名…").into())
         } else if let Some(error) = &self.files.error {
             Some(error.clone())
         } else if self.files.scope.is_none() {
@@ -1012,10 +1079,13 @@ impl Desktop {
                 icon_button("folder-refresh", icons::REFRESH, tr("刷新目录"))
                     .size(px(21.))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if this.files.directory_job.is_some() {
+                        if this.files.directory_job.is_some() || this.files.tools.busy() {
                             return;
                         }
                         if this.files.scope.is_some() {
+                            if !this.files.tools.editing() {
+                                this.probe_file_tools(cx);
+                            }
                             this.read_folder(this.files.folders.clone(), cx);
                         } else if let Some(session) = this.selected.clone() {
                             this.attach(&session, true);
@@ -1069,6 +1139,9 @@ impl Desktop {
                     ),
                 )
             });
+        if self.files.tools.editing() {
+            return self.file_editor(toolbar, cx);
+        }
         let download_busy = self.file_download.busy;
         let show_status = download_busy
             || self
@@ -1103,11 +1176,20 @@ impl Desktop {
         let body = match &self.files.visible.preview {
             Some(FilePreview::Text {
                 content,
+                target,
                 lines,
                 widest,
                 shortened,
                 formatted,
             }) => {
+                if self.files.tools.can_write && !*shortened && target.is_some()
+                    && self.files.tools.rename.is_none()
+                {
+                    toolbar = toolbar.child(
+                        icon_button("edit-workspace-file", icons::PENCIL, tr("编辑文件"))
+                            .on_click(cx.listener(|this, _, window, cx| this.begin_file_edit(window, cx))),
+                    );
+                }
                 let copy = content.clone();
                 toolbar = toolbar.child(
                     icon_button(
@@ -1634,7 +1716,7 @@ fn preview_status(status: Option<SharedString>) -> Div {
         .children(status)
 }
 
-fn path_name(path: &str) -> &str {
+pub(super) fn path_name(path: &str) -> &str {
     path.trim_end_matches(['/', '\\'])
         .rsplit(['/', '\\'])
         .next()
@@ -1656,7 +1738,7 @@ async fn file_api(
     scope.get(gateway, endpoint, params, session).await
 }
 
-async fn load_entries(gateway: &Gateway, scope: &Scope, path: &str) -> Result<Vec<FileEntry>> {
+pub(super) async fn load_entries(gateway: &Gateway, scope: &Scope, path: &str) -> Result<Vec<FileEntry>> {
     let mut value = file_api(gateway, scope, "api/fs/list", Some(path), false).await?;
     if !string(&value, "error").is_empty() {
         bail!(tr("网关无法读取此目录"));
@@ -1673,6 +1755,7 @@ async fn read_text_file(gateway: &Gateway, scope: &Scope, path: &str) -> Result<
     if value["binary"] == true {
         return Ok(FilePreview::Binary);
     }
+    let target = TextTarget::from_read(path, &value);
     let shortened = value["truncated"] == true;
     let Value::String(mut content) = value["text"].take() else {
         bail!(tr("网关未返回可预览的文本"))
@@ -1700,13 +1783,18 @@ async fn read_text_file(gateway: &Gateway, scope: &Scope, path: &str) -> Result<
             } else {
                 prepare_markdown(&content, &path).map(FormattedText::Markdown)
             };
-            text_preview(content, shortened, formatted)
+            text_preview(content, shortened, formatted, target)
         }).await?);
     }
-    Ok(text_preview(content, shortened, None))
+    Ok(text_preview(content, shortened, None, target))
 }
 
-fn text_preview(content: String, shortened: bool, formatted: Option<FormattedText>) -> FilePreview {
+fn text_preview(
+    content: String,
+    shortened: bool,
+    formatted: Option<FormattedText>,
+    target: Option<TextTarget>,
+) -> FilePreview {
     let lines: Vec<SharedString> = content
         .split('\n')
         .map(|line| line.trim_end_matches('\r').to_owned().into())
@@ -1730,6 +1818,7 @@ fn text_preview(content: String, shortened: bool, formatted: Option<FormattedTex
         .map(|(index, _)| index);
     FilePreview::Text {
         content: content.into(),
+        target,
         lines: lines.into(),
         widest,
         shortened,
