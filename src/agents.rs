@@ -4,9 +4,11 @@
 //! An agent is a profile. Its one long-running conversation is the session
 //! titled exactly "Bot Chat" on that profile (the gateway's title index makes
 //! that a registry, and `profiles.list` reports it as `canonical_session`).
-//! A profile whose `profile.yaml` carries `ui_meta["hermes-bots"]` is what
-//! turns on the gateway's agent-to-agent messaging, so Lite writes that block
-//! when someone first opens or creates an agent.
+//! As on the official desktop, every profile on the gateway is an agent; the
+//! default one shows as "Hermes". `ui_meta["hermes-bots"]` in `profile.yaml`
+//! only holds how an agent looks and whether it is hidden. Lite writes it when
+//! someone creates, edits or hides an agent, never just for opening a chat.
+//! (A gateway turns on agent-to-agent messaging once any profile carries it.)
 //!
 //! The mention rules and the identification note follow the official desktop's
 //! Bot Mode plugin (MIT, © 2026 Nous Research; see THIRD_PARTY_NOTICES.md), so
@@ -47,8 +49,9 @@ pub(super) struct Agent {
     pub description: String,
     pub display_name: String,
     pub color: Option<u32>,
-    /// The profile carries `ui_meta["hermes-bots"]`.
+    /// The profile carries `ui_meta["hermes-bots"]` (made or edited as an agent).
     pub enlisted: bool,
+    /// Left out of the agent lists; it keeps working and can still be @-tagged.
     pub hidden: bool,
     pub is_default: bool,
     pub has_avatar: bool,
@@ -120,7 +123,12 @@ impl Agent {
                 .and_then(Value::as_str)
                 .and_then(parse_color),
             enlisted,
-            hidden: meta.get("hidden") == Some(&Value::Bool(true)),
+            // The pet's brain is hidden until someone shows it: it is not
+            // an agent to chat with.
+            hidden: match meta.get("hidden") {
+                Some(Value::Bool(hidden)) => *hidden,
+                _ => name == crate::pet::BRAIN_PROFILE,
+            },
             is_default: row["is_default"] == true,
             has_avatar: row["has_avatar"] == true,
             model: string(row, "model").to_owned(),
@@ -508,6 +516,54 @@ pub(super) struct RoomEvent {
     /// The user message a member turn, cap or Continue belongs to.
     pub discussion: String,
     pub status: String,
+    /// `turn.tools`: the tools a member's reply used, as the gateway
+    /// recorded them (names and outcomes only, never arguments or results).
+    pub tools: Option<RoomTools>,
+}
+
+/// The gateway's tool record for one member message (`turn.tools`).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RoomTools {
+    /// The `message.member` event these tools belong to.
+    pub message: String,
+    pub records: Vec<RoomToolRecord>,
+    /// Calls past the gateway's record cap, counted but not named.
+    pub omitted: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RoomToolRecord {
+    pub name: String,
+    pub failed: bool,
+    pub duration: Option<u64>,
+}
+
+impl RoomTools {
+    fn from_wire(payload: &Value) -> Option<Self> {
+        let message = string(payload, "message_event_id");
+        if message.is_empty() {
+            return None;
+        }
+        let records = payload["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|record| {
+                let name = string(record, "name");
+                (!name.is_empty()).then(|| RoomToolRecord {
+                    name: name.to_owned(),
+                    failed: string(record, "status") == "error",
+                    duration: crate::session_timing::tool_duration(record),
+                })
+            })
+            .collect::<Vec<_>>();
+        let omitted = payload["omitted"].as_u64().unwrap_or(0);
+        (!records.is_empty() || omitted > 0).then(|| Self {
+            message: message.to_owned(),
+            records,
+            omitted,
+        })
+    }
 }
 
 impl RoomEvent {
@@ -604,6 +660,9 @@ impl RoomEvent {
             }
             _ => None,
         };
+        let tools = (kind == "turn.tools")
+            .then(|| RoomTools::from_wire(payload))
+            .flatten();
         Some(Self {
             seq,
             kind,
@@ -613,6 +672,7 @@ impl RoomEvent {
             thread: string(payload, "thread_id").to_owned(),
             discussion: string(payload, "discussion_event_id").to_owned(),
             status,
+            tools,
         })
     }
 }
@@ -1039,12 +1099,46 @@ impl Default for Panel {
 pub(super) struct RoomUi {
     pub room: String,
     pub composer: Option<gpui::Entity<gpui_component::input::InputState>>,
-    _composer_events: Option<gpui::Subscription>,
+    _composer_events: Vec<gpui::Subscription>,
+    /// `@` completion for the room's members.
+    pub mention: RoomMention,
     pub rename: Option<gpui::Entity<gpui_component::input::InputState>>,
     pub settings: Option<RoomSettings>,
     pub busy: bool,
     pub error: Option<SharedString>,
     pub confirm_disband: bool,
+}
+
+/// The `@member` being typed in a group chat's composer and what it can be.
+#[derive(Default)]
+pub(super) struct RoomMention {
+    /// Byte range of the `@word` and the word after `@`.
+    token: Option<(std::ops::Range<usize>, String)>,
+    dismissed: Option<(std::ops::Range<usize>, String)>,
+    /// (tag to insert, who it is)
+    pub rows: Vec<(String, String)>,
+    pub selected: usize,
+    pub scroll: gpui::ScrollHandle,
+}
+
+/// The `@word` that ends at `cursor`, when it can still name a member.
+pub(super) fn mention_token(text: &str, cursor: usize) -> Option<(std::ops::Range<usize>, String)> {
+    let before = text.get(..cursor)?;
+    let start = before.rfind('@')?;
+    if text[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|previous| !previous.is_whitespace() && !matches!(previous, '(' | '[' | '（' | '【'))
+    {
+        return None;
+    }
+    let word = &before[start + 1..];
+    let tag = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    if !word.chars().all(tag) {
+        return None;
+    }
+    let tail = text[cursor..].find(|c: char| !tag(c)).unwrap_or(text.len() - cursor);
+    Some((start..cursor + tail, word.to_owned()))
 }
 
 pub(super) struct RoomSettings {
@@ -1084,6 +1178,11 @@ pub(super) struct Agents {
     pub protocol_injected: bool,
     default_soul: Option<String>,
     soul_checked: HashSet<String>,
+    /// The sidebar shows its hidden agents (this run only, as on the
+    /// official desktop).
+    pub show_hidden: bool,
+    /// Group chat messages whose folded tool record is open (this run only).
+    pub tools_open: HashSet<String>,
     poll: Option<Task<()>>,
 }
 
@@ -1103,13 +1202,22 @@ impl Agents {
         self.rooms.iter().find(|room| room.id == id)
     }
 
-    /// Agents the sidebar lists: enlisted ones that are not hidden, most
-    /// recent first.
+    /// Agents the lists show: every profile that is not hidden, most recent
+    /// first.
     pub fn listed(&self) -> Vec<&Agent> {
+        self.sorted(false)
+    }
+
+    /// Hidden agents, for the folded "Hidden" part of the lists.
+    pub fn hidden(&self) -> Vec<&Agent> {
+        self.sorted(true)
+    }
+
+    fn sorted(&self, hidden: bool) -> Vec<&Agent> {
         let mut agents: Vec<_> = self
             .roster
             .iter()
-            .filter(|agent| agent.enlisted && !agent.hidden)
+            .filter(|agent| agent.hidden == hidden)
             .collect();
         agents.sort_by(|a, b| {
             b.last_active
@@ -1620,7 +1728,7 @@ impl Desktop {
             .agents
             .roster
             .iter()
-            .filter(|agent| agent.enlisted && agent.name != name)
+            .filter(|agent| agent.name != name)
             .collect();
         compose_soul(
             name,
@@ -1630,8 +1738,9 @@ impl Desktop {
         )
     }
 
-    /// Agents that still carry the default persona (cloned from the default
-    /// profile) get their own, once per connection.
+    /// Agents made or edited as agents that still carry the default persona
+    /// (cloned from the default profile) get their own, once per connection.
+    /// Profiles nobody touched as agents keep their SOUL.md as it is.
     fn backfill_souls(&mut self) {
         if self.agents.default_soul.is_none() {
             let Some(default) = self.agents.roster.iter().find(|agent| agent.is_default) else {
@@ -1733,15 +1842,6 @@ impl Desktop {
         let Some(agent) = self.agents.agent(name).cloned() else {
             return;
         };
-        if !agent.enlisted {
-            // Enlisting turns on agent-to-agent messaging on this gateway.
-            let patch = agent.meta_patch(Map::new());
-            self.call(
-                "profiles.configure",
-                patch,
-                Call::Agents(AgentCall::Configure(agent.name.clone())),
-            );
-        }
         if let Some(id) = agent.chat.clone() {
             self.open_agent_tab(name, &id, window, cx);
             return;
@@ -1812,9 +1912,6 @@ impl Desktop {
     /// The text a message goes out with: the user's words plus, when they tag
     /// agents, the identification note.
     pub(super) fn agent_wire_text(&self, key: &str, text: &str) -> Option<String> {
-        if !self.agents.roster.iter().any(|agent| agent.enlisted) {
-            return None;
-        }
         let profile = self
             .sessions
             .get(key)
@@ -1831,16 +1928,30 @@ impl Desktop {
         let Some(typed) = word.strip_prefix('@') else {
             return Vec::new();
         };
-        if typed.contains(':') || !self.agents.roster.iter().any(|agent| agent.enlisted) {
+        if typed.contains(':') {
             return Vec::new();
         }
         let typed = typed.to_lowercase();
         let taken = hermes_taken(&self.agents.roster);
-        let active = self.current_bot_chat();
+        // An agent doesn't tag itself: leave out the profile this chat runs on
+        // (a Bot Chat's own agent), as the official desktop does.
+        let active = self
+            .current_bot_chat()
+            .or_else(|| {
+                self.selected
+                    .as_ref()
+                    .and_then(|key| self.sessions.get(key))
+                    .map(|session| session.profile.clone())
+                    .filter(|profile| !profile.is_empty())
+            })
+            .unwrap_or_else(|| self.profiles.serving.clone());
         self.agents
             .roster
             .iter()
-            .filter(|agent| Some(&agent.name) != active.as_ref())
+            .filter(|agent| agent.name != active)
+            // Hidden agents stay taggable, as on the official desktop; only
+            // the pet's brain, hidden by default, is not someone to tag.
+            .filter(|agent| !(agent.hidden && agent.name == crate::pet::BRAIN_PROFILE))
             .filter_map(|agent| {
                 let tag = mention_tag(agent, taken);
                 let hit = tag.starts_with(&typed)
@@ -2116,24 +2227,10 @@ impl Desktop {
             return;
         };
         let mut fields = Map::new();
-        fields.insert(
-            "hidden".into(),
-            if hidden { json!(true) } else { Value::Null },
-        );
+        // An explicit false, as the official desktop writes, so unhiding the
+        // pet's brain sticks.
+        fields.insert("hidden".into(), json!(hidden));
         let patch = agent.meta_patch(fields);
-        self.agents.panel.busy = self.call(
-            "profiles.configure",
-            patch,
-            Call::Agents(AgentCall::Configure(name.to_owned())),
-        );
-        cx.notify();
-    }
-
-    pub(super) fn enlist_agent(&mut self, name: &str, cx: &mut Context<Self>) {
-        let Some(agent) = self.agents.agent(name) else {
-            return;
-        };
-        let patch = agent.meta_patch(Map::new());
         self.agents.panel.busy = self.call(
             "profiles.configure",
             patch,
@@ -2294,6 +2391,10 @@ impl Desktop {
         let Some(composer) = self.agents.room_ui.composer.clone() else {
             return;
         };
+        if self.room_mention_open(window, cx) {
+            self.choose_room_mention(None, window, cx);
+            return;
+        }
         let text = composer.read(cx).value().trim().to_owned();
         if text.is_empty() {
             return;
@@ -2309,6 +2410,122 @@ impl Desktop {
             composer.update(cx, |field, cx| field.set_value("", window, cx));
         }
         cx.notify();
+    }
+
+    fn room_mentions_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(composer) = self.agents.room_ui.composer.clone() else {
+            return;
+        };
+        let (value, cursor) = {
+            let field = composer.read(cx);
+            (field.value().to_string(), field.cursor())
+        };
+        let token = mention_token(&value, cursor);
+        let mention = &self.agents.room_ui.mention;
+        if token == mention.token {
+            return;
+        }
+        let rows = match &token {
+            Some((_, word)) => self.room_mention_rows(&self.agents.room_ui.room, word),
+            None => Vec::new(),
+        };
+        let mention = &mut self.agents.room_ui.mention;
+        mention.token = token;
+        mention.rows = rows;
+        mention.selected = 0;
+        mention.scroll = gpui::ScrollHandle::new();
+        cx.notify();
+    }
+
+    /// The room's members whose tag, name or title starts with `word`, then `@all`.
+    fn room_mention_rows(&self, room: &str, word: &str) -> Vec<(String, String)> {
+        let Some(room) = self.agents.room(room) else {
+            return Vec::new();
+        };
+        let word = word.to_lowercase();
+        let mut rows: Vec<(String, String)> = room
+            .members
+            .iter()
+            .filter_map(|member| {
+                let title = self
+                    .agents
+                    .agent(&member.profile)
+                    .map(|agent| agent.title.clone())
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| member.display_name.clone());
+                let hit = member.handle.to_lowercase().starts_with(&word)
+                    || member.profile.to_lowercase().starts_with(&word)
+                    || title.to_lowercase().contains(&word);
+                hit.then(|| (format!("@{}", member.handle), title))
+            })
+            .collect();
+        if "all".starts_with(&word) {
+            rows.push(("@all".to_owned(), tr("所有成员").to_owned()));
+        }
+        rows
+    }
+
+    pub(super) fn room_mention_open(&self, window: &Window, cx: &Context<Self>) -> bool {
+        let mention = &self.agents.room_ui.mention;
+        mention.token.is_some()
+            && mention.token != mention.dismissed
+            && !mention.rows.is_empty()
+            && self
+                .agents
+                .room_ui
+                .composer
+                .as_ref()
+                .is_some_and(|composer| gpui::Focusable::focus_handle(composer.read(cx), cx).is_focused(window))
+    }
+
+    pub(super) fn move_room_mention(&mut self, previous: bool, cx: &mut Context<Self>) {
+        let mention = &mut self.agents.room_ui.mention;
+        let count = mention.rows.len();
+        if count > 0 {
+            let delta = if previous { count - 1 } else { 1 };
+            mention.selected = (mention.selected + delta) % count;
+            mention.scroll.scroll_to_item(1 + mention.selected);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn dismiss_room_mention(&mut self, cx: &mut Context<Self>) {
+        let mention = &mut self.agents.room_ui.mention;
+        mention.dismissed = mention.token.clone();
+        cx.notify();
+    }
+
+    pub(super) fn choose_room_mention(
+        &mut self,
+        index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mention = &self.agents.room_ui.mention;
+        let Some((range, _)) = mention.token.clone() else {
+            return;
+        };
+        let Some((tag, _)) = mention.rows.get(index.unwrap_or(mention.selected)).cloned() else {
+            return;
+        };
+        let Some(composer) = self.agents.room_ui.composer.clone() else {
+            return;
+        };
+        composer.update(cx, |field, cx| {
+            use gpui::EntityInputHandler as _;
+            let value = field.value().to_string();
+            if value.get(range.clone()).is_none() {
+                return;
+            }
+            let utf16 = value[..range.start].encode_utf16().count()
+                ..value[..range.end].encode_utf16().count();
+            let spaced = value[range.end..].chars().next().is_some_and(char::is_whitespace);
+            let insert = if spaced { tag } else { format!("{tag} ") };
+            field.replace_text_in_range(Some(utf16), &insert, window, cx);
+            field.focus(window, cx);
+        });
+        self.room_mentions_changed(cx);
+        self.dismiss_room_mention(cx);
     }
 
     pub(super) fn stop_room(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -2559,15 +2776,18 @@ impl Desktop {
             gpui_component::input::InputState::new(window, cx)
                 .placeholder(tr("发消息，用 @ 点名某个成员，@all 叫所有人"))
         });
-        let events = cx.subscribe_in(&composer, window, |this, _, event, window, cx| {
-            if let gpui_component::input::InputEvent::PressEnter { shift: false, .. } = event {
-                this.send_room_message(window, cx);
-            }
-        });
+        let events = vec![
+            cx.subscribe_in(&composer, window, |this, _, event, window, cx| {
+                if let gpui_component::input::InputEvent::PressEnter { shift: false, .. } = event {
+                    this.send_room_message(window, cx);
+                }
+            }),
+            cx.observe(&composer, |this, _, cx| this.room_mentions_changed(cx)),
+        ];
         self.agents.room_ui = RoomUi {
             room: id.to_owned(),
             composer: Some(composer),
-            _composer_events: Some(events),
+            _composer_events: events,
             ..RoomUi::default()
         };
         if !self.agents.feeds.contains_key(id) {
@@ -2678,7 +2898,6 @@ impl Desktop {
             .agents
             .roster
             .iter()
-            .filter(|agent| agent.enlisted)
             .map(|agent| (agent.name.clone(), agent.last_active))
             .collect();
         let seen = &mut self.workspace_mut().agent_seen;
@@ -2809,9 +3028,30 @@ mod tests {
     }
 
     #[test]
+    fn every_profile_is_listed_and_the_pet_brain_starts_hidden() {
+        let mut agents = Agents::default();
+        agents.roster = vec![
+            agent("default", None),
+            agent("plain", None),
+            agent("ops", Some("Ops")),
+            agent(crate::pet::BRAIN_PROFILE, None),
+        ];
+        let listed: Vec<_> = agents.listed().iter().map(|a| a.name.clone()).collect();
+        assert_eq!(listed.len(), 3);
+        assert!(listed.contains(&"plain".to_owned()) && listed.contains(&"default".to_owned()));
+        let hidden: Vec<_> = agents.hidden().iter().map(|a| a.name.clone()).collect();
+        assert_eq!(hidden, vec![crate::pet::BRAIN_PROFILE.to_owned()]);
+        // Unhiding writes an explicit false, which wins over the default.
+        let row = json!({"name": crate::pet::BRAIN_PROFILE, "ui_meta": {"hermes-bots": {"hidden": false}}});
+        assert!(!Agent::from_wire(&row, 0.).unwrap().hidden);
+        let row = json!({"name": "plain", "ui_meta": {"hermes-bots": {"hidden": true}}});
+        assert!(Agent::from_wire(&row, 0.).unwrap().hidden);
+    }
+
+    #[test]
     fn plain_profile_is_not_enlisted_and_default_is_hermes() {
         let default = agent("default", None);
-        assert!(!default.enlisted);
+        assert!(!default.enlisted && !default.hidden);
         assert_eq!(default.title, "Hermes");
         assert_eq!(handle("default", false), "hermes");
         assert_eq!(handle("default", true), "default");
@@ -2979,6 +3219,57 @@ mod tests {
             wire["event_id"] = wire["payload"]["thread_id"].clone();
         }
         RoomEvent::from_wire(&wire, None).unwrap()
+    }
+
+    #[test]
+    fn mention_token_finds_the_tag_being_typed() {
+        assert_eq!(mention_token("hi @op", 6), Some((3..6, "op".into())));
+        assert_eq!(mention_token("@", 1), Some((0..1, String::new())));
+        assert_eq!(mention_token("hi @opsx there", 6), Some((3..8, "op".into())));
+        assert_eq!(mention_token("（@小可", "（@小可".len()), Some((3..10, "小可".into())));
+        assert_eq!(mention_token("mail a@b", 8), None);
+        assert_eq!(mention_token("@ops done", 9), None);
+    }
+
+    #[test]
+    fn turn_tools_attach_to_their_member_message() {
+        let tools = event(
+            7,
+            "turn.tools",
+            json!({
+                "member_id": "ops",
+                "message_event_id": "dmsg:abc",
+                "tools": [
+                    {"name": "terminal", "status": "ok", "duration_s": 1.25},
+                    {"name": "web_search", "status": "error"},
+                    {"name": ""}
+                ],
+                "omitted": 2
+            }),
+        );
+        assert!(tools.line.is_none());
+        let tools = tools.tools.unwrap();
+        assert_eq!(tools.message, "dmsg:abc");
+        assert_eq!(tools.omitted, 2);
+        assert_eq!(
+            tools.records,
+            [
+                RoomToolRecord {
+                    name: "terminal".into(),
+                    failed: false,
+                    duration: Some(1250)
+                },
+                RoomToolRecord {
+                    name: "web_search".into(),
+                    failed: true,
+                    duration: None
+                },
+            ]
+        );
+        let orphan = event(8, "turn.tools", json!({"tools": [{"name": "terminal"}]}));
+        assert!(orphan.tools.is_none());
+        let member = event(9, "message.member", json!({"member_id": "ops", "text": "hi"}));
+        assert!(member.tools.is_none());
     }
 
     #[test]

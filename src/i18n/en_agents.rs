@@ -11,7 +11,10 @@ pub(super) fn translate(source: &str) -> &str {
         "新建群聊" => "New group",
         "创建群聊" => "Create group",
         "群聊" => "Groups",
-        "其他档案" => "Other profiles",
+        "已隐藏" => "Hidden",
+        "点名成员" => "Members",
+        "所有成员" => "Everyone",
+        "所有智能体都已隐藏" => "All agents are hidden",
         "智能体读取失败" => "Couldn't load agents",
         "正在读取智能体…" => "Loading agents…",
         "还没有智能体，点 + 新建一个" => "No agents yet. Press + to make one",
@@ -29,11 +32,9 @@ pub(super) fn translate(source: &str) -> &str {
         "换头像" => "Change picture",
         "设置头像" => "Set picture",
         "移除头像" => "Remove picture",
-        "在侧栏显示" => "Show in sidebar",
-        "从侧栏隐藏" => "Hide from sidebar",
-        "加入智能体" => "Make it an agent",
-        "这个档案还不是智能体。加入后它会出现在侧栏，也能被别的智能体用 @ 叫到。" => {
-            "This profile isn't an agent yet. Once it is, it shows in the sidebar and other agents can reach it with @."
+        "取消隐藏" => "Unhide",
+        "已隐藏：不在列表里显示，但照常工作，也能被 @ 到，群聊不受影响。" => {
+            "Hidden: it stays out of the lists, but keeps working, can still be @-tagged and stays in its groups."
         }
         "Bot Chat 最近一条" => "Latest in Bot Chat",
         "例行任务" => "Routines",

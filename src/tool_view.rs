@@ -318,6 +318,56 @@ fn disclosure(
         )
 }
 
+/// One tool from a group chat's `turn.tools` record: the same icon, title,
+/// failure and duration as a session's tool row, without anything to open
+/// (the gateway keeps no arguments or results for these).
+pub(super) fn recorded_tool_row(name: &str, failed: bool, duration: Option<u64>) -> Div {
+    let tool = Tool {
+        id: String::new(),
+        name: name.to_owned().into(),
+        context: SharedString::default(),
+        args: SharedString::default(),
+        output: SharedString::default(),
+        image: None,
+        input_image: None,
+        done: true,
+        failed,
+        duration,
+        diff: SharedString::default(),
+    };
+    div()
+        .w_full()
+        .h(px(20.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .text_color(ink(SCAFFOLD_INK))
+        .child(svg_symbol(tool_icon(tool_group(&tool)), 13., SCAFFOLD_INK).flex_none())
+        .child(div().min_w_0().truncate().child(tool_title(&tool)))
+        .when(failed, |row| row.child(badge(tr("失败"), true)))
+        .when_some(duration, |row, ms| row.child(badge(format_duration(ms), false)))
+}
+
+/// The folded line over a group chat member's recorded tools.
+pub(super) fn recorded_tools_summary(
+    id: usize,
+    open: bool,
+    total: usize,
+    failed: usize,
+) -> Stateful<Div> {
+    let title = crate::i18n::format_text!("用了 {total} 个工具", "Used {total} tool(s)");
+    disclosure(("room-tools", id), open, title.into(), icons::LIST_DETAILS)
+        .px(px(0.))
+        .when(failed > 0, |row| {
+            row.child(badge(
+                crate::i18n::format_text!("{failed} 个失败", "{failed} failed"),
+                true,
+            ))
+        })
+}
+
 fn badge(value: impl Into<SharedString>, error: bool) -> Div {
     div()
         .flex_none()

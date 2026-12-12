@@ -467,7 +467,7 @@ impl Desktop {
         let agent_profile = self
             .agents
             .agent(&self.cron.profile)
-            .is_some_and(|agent| agent.enlisted && !agent.is_default);
+            .is_some_and(|agent| !agent.is_default);
         let deliver = job
             .and_then(|job| job.deliver.as_deref())
             .unwrap_or(if agent_profile { "bot-chat" } else { "local" });
