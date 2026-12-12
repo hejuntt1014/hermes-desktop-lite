@@ -148,6 +148,8 @@ mod profile_editor;
 mod profiles;
 #[path = "session_dialog.rs"]
 mod session_dialog;
+#[path = "session_import.rs"]
+mod session_import;
 #[path = "session_delete.rs"]
 mod session_delete;
 use profiles::Profiles;
@@ -233,6 +235,7 @@ enum Call {
     WorkAction(activity::Target, activity::Action),
     WorkRoster(String),
     SessionControl(session_control::Request),
+    SessionImport(Uuid),
     React(message_reactions::Request),
     ModelOptions(model_controls::MenuScope, model_controls::MenuRequest),
     ModelTiers(String, crate::settings::ModelChoice),
@@ -347,6 +350,8 @@ pub struct Desktop {
     x11_client_chrome: bool,
     maximized_drag: Option<Point<Pixels>>,
     session_dialog: Option<session_dialog::SessionDialog>,
+    session_import: Option<session_import::ImportDialog>,
+    import_unavailable: bool,
     session_deletion: session_delete::SessionDeletion,
     auto_archive: auto_archive::AutoArchive,
     list: ListState,
@@ -558,6 +563,8 @@ impl Desktop {
             rewrite_editor: None,
             queue_editor: None,
             session_dialog: None,
+            session_import: None,
+            import_unavailable: false,
             session_deletion: Default::default(),
             auto_archive: Default::default(),
             list: list.clone(),
@@ -638,6 +645,7 @@ impl Desktop {
         self.list_job = None;
         self.pending.clear();
         self.session_dialog = None;
+        self.session_import = None;
         self.session_deletion = Default::default();
         self.auto_archive = Default::default();
         self.history_reads.clear();
@@ -1513,6 +1521,7 @@ impl Desktop {
                 version,
             } => {
                 self.out = Some(out);
+                self.import_unavailable = false;
                 self.reactions_unavailable = false;
                 self.device_connected(device_bridge);
                 self.offer_device_access(window,cx);
@@ -1700,6 +1709,7 @@ impl Desktop {
             Call::WorkAction(target, action) => self.finish_work_action(target, action, &Value::Null, None, None, cx),
             Call::WorkRoster(profile) => self.finish_work_roster(&profile, &Value::Null, None),
             Call::SessionControl(request) => self.finish_control(request, &Value::Null, None, None, cx),
+            Call::SessionImport(ticket) => self.lost_import_request(ticket, timeout),
             Call::React(request) => self.finish_reaction(request, &Value::Null, None),
             Call::ModelOptions(scope, request) => self.cancel_model_options(&scope, request),
             Call::ApprovalMode(profile, write) => self.lose_approval_mode(&profile, write),
@@ -2051,6 +2061,7 @@ impl Desktop {
             Call::WorkAction(target, action) => self.finish_work_action(target, action, response, error, Some(window), cx),
             Call::WorkRoster(profile) => self.finish_work_roster(&profile, response, error),
             Call::SessionControl(request) => self.finish_control(request, response, error, Some(window), cx),
+            Call::SessionImport(ticket) => self.finish_import_request(ticket, response, error, window, cx),
             Call::React(request) => self.finish_reaction(request, response, error),
             Call::ReasoningDisplay(scope) => {
                 if let Some(error) = error {

@@ -643,7 +643,9 @@ impl Desktop {
             .items_center()
             .gap_1()
             .child(self.archived_toggle(cx));
-        if self.out.is_none() || self.unread_sessions.mark_all_unavailable {
+        let can_mark = !self.unread_sessions.mark_all_unavailable;
+        let can_import = !self.import_unavailable;
+        if self.out.is_none() || !(can_mark || can_import) {
             return actions;
         }
         let desktop = cx.weak_entity();
@@ -658,18 +660,36 @@ impl Desktop {
                 .tooltip(tr("会话列表操作"))
                 .child(svg_symbol(icons::ELLIPSIS, 14., MUTED))
                 .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                    let profile = profile.clone();
-                    menu.item(tab_view::menu_item(
-                        &desktop,
-                        if ready { tr("全部标记为已读") } else { tr("正在标记为已读…") },
-                        icons::MAIL_READ,
-                        ready,
-                        move |this, window, cx| {
-                            if this.active_profile() == profile {
-                                this.mark_all_read(window, cx);
-                            }
-                        },
-                    ))
+                    let mut menu = menu;
+                    if can_mark {
+                        let profile = profile.clone();
+                        menu = menu.item(tab_view::menu_item(
+                            &desktop,
+                            if ready { tr("全部标记为已读") } else { tr("正在标记为已读…") },
+                            icons::MAIL_READ,
+                            ready,
+                            move |this, window, cx| {
+                                if this.active_profile() == profile {
+                                    this.mark_all_read(window, cx);
+                                }
+                            },
+                        ));
+                    }
+                    if can_import {
+                        let profile = profile.clone();
+                        menu = menu.item(tab_view::menu_item(
+                            &desktop,
+                            tr("导入会话…"),
+                            icons::DOWNLOAD,
+                            true,
+                            move |this, window, cx| {
+                                if this.active_profile() == profile {
+                                    this.open_session_import(window, cx);
+                                }
+                            },
+                        ));
+                    }
+                    menu
                 }),
         )
     }

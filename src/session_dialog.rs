@@ -27,7 +27,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.out.is_none() || self.session_dialog.is_some() {
+        if self.out.is_none() || self.session_dialog.is_some() || self.session_import.is_some() {
             return;
         }
         let focus = window.focused(cx);
@@ -46,6 +46,9 @@ impl Desktop {
     }
 
     pub(super) fn close_session_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_import.is_some() {
+            return self.close_session_import(window, cx);
+        }
         if self
             .session_dialog
             .as_ref()
@@ -171,7 +174,19 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let dialog = self.session_dialog.as_ref()?;
+        let (title, width, body) = if let Some(dialog) = &self.session_import {
+            (
+                tr("导入会话"),
+                670.,
+                self.session_import_body(dialog, window, cx),
+            )
+        } else {
+            (
+                tr("重命名会话"),
+                425.,
+                self.rename_dialog(self.session_dialog.as_ref()?, cx),
+            )
+        };
         Some(
             div()
                 .id("session-dialog-backdrop")
@@ -186,7 +201,7 @@ impl Desktop {
                 .child(
                     panel()
                         .id("session-dialog")
-                        .w((window.viewport_size().width - px(30.)).min(px(425.)))
+                        .w((window.viewport_size().width - px(30.)).min(px(width)))
                         .px_4()
                         .py_3()
                         .shadow_lg()
@@ -205,7 +220,7 @@ impl Desktop {
                                         .text_size(px(15.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(ink(INK))
-                                        .child(tr("重命名会话")),
+                                        .child(title),
                                 )
                                 .child(
                                     icon_button(
@@ -219,7 +234,7 @@ impl Desktop {
                                     )),
                                 ),
                         )
-                        .child(self.rename_dialog(dialog, cx)),
+                        .child(body),
                 ),
         )
     }
