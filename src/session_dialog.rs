@@ -46,6 +46,9 @@ impl Desktop {
     }
 
     pub(super) fn close_session_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.projects.dialog.is_some() {
+            return self.close_project_dialog(window, cx);
+        }
         if self.session_import.is_some() {
             return self.close_session_import(window, cx);
         }
@@ -174,7 +177,10 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let (title, width, body) = if let Some(dialog) = &self.session_import {
+        let (title, width, body) = if let Some(dialog) = &self.projects.dialog {
+            let (title, body) = self.project_dialog_body(dialog, cx);
+            (title, 460., body)
+        } else if let Some(dialog) = &self.session_import {
             (
                 tr("导入会话"),
                 670.,

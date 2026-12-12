@@ -107,7 +107,7 @@ pub(super) fn menu_item(
     menu_handler(item, desktop, enabled, handler)
 }
 
-fn session_menu_item(
+pub(super) fn session_menu_item(
     desktop: &WeakEntity<Desktop>,
     label: &'static str,
     glyph: &'static str,
@@ -122,7 +122,7 @@ fn session_menu_item(
     )
 }
 
-fn menu_handler(
+pub(super) fn menu_handler(
     item: PopupMenuItem,
     desktop: &WeakEntity<Desktop>,
     enabled: bool,
@@ -202,6 +202,9 @@ fn session_actions(
                     );
                 },
             ));
+    }
+    if connected {
+        menu = super::projects_view::move_menu(menu, desktop, &target, window, cx);
     }
     menu = appearance_submenu(menu, desktop, &target, window, cx);
     let key = target.id.clone();

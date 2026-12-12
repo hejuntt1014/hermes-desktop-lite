@@ -606,7 +606,15 @@ pub struct ReadingAnchor {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct DraftProject {
+    pub id: String,
+    pub primary_path: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ChatTab {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<DraftProject>,
     pub id: String,
     pub session: Option<String>,
     pub title: String,
@@ -618,7 +626,7 @@ const ROOM_TAB: &str = "room:";
 
 impl ChatTab {
     pub fn display_title(&self) -> &str {
-        if self.session.is_none() && self.room_id().is_none() {
+        if self.is_draft() && self.project.is_none() {
             tr("新会话")
         } else {
             &self.title
@@ -628,6 +636,7 @@ impl ChatTab {
     /// A tab showing a gateway group chat rather than a session.
     pub fn room(id: &str, name: &str, profile: &str) -> Self {
         Self {
+            project: None,
             id: format!("{ROOM_TAB}{id}"),
             session: None,
             title: name.to_owned(),
@@ -646,6 +655,7 @@ impl ChatTab {
 
     pub fn draft() -> Self {
         Self {
+            project: None,
             id: format!("draft:{}", uuid::Uuid::new_v4()),
             session: None,
             title: "新会话".into(),
@@ -662,6 +672,7 @@ impl Workspace {
             .iter()
             .find(|tab| {
                 tab.is_draft()
+                    && tab.project.is_none()
                     && !self.drafts.contains_key(&tab.id)
                     && !self.draft_files.contains_key(&tab.id)
                     && !self.draft_launch.contains_key(&tab.id)

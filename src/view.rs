@@ -44,6 +44,8 @@ mod cron_view;
 mod model_picker_view;
 #[path = "profile_editor_view.rs"]
 mod profile_editor_view;
+#[path = "projects_view.rs"]
+mod projects_view;
 #[path = "sidebar_list.rs"]
 mod sidebar_list;
 #[path = "sidebar_tree.rs"]
@@ -626,7 +628,10 @@ impl Render for Desktop {
                 "HermesLite HermesImagePreview"
             } else if self.settings_open {
                 "HermesLite HermesSettingsOpen"
-            } else if self.session_dialog.is_some() || self.session_import.is_some() {
+            } else if self.session_dialog.is_some()
+                || self.session_import.is_some()
+                || self.projects.dialog.is_some()
+            {
                 "HermesLite HermesSessionDialog"
             } else if self.profile_editor.open {
                 "HermesLite HermesProfilesOpen"

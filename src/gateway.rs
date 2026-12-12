@@ -1295,7 +1295,7 @@ impl Gateway {
         )
         .await??;
         let mut early_frames = Vec::new();
-        let (clarify_batch, device_bridge) = time::timeout(Duration::from_secs(3), async {
+        let (clarify_batch, device_bridge, project_sessions_paging) = time::timeout(Duration::from_secs(3), async {
             while let Some(frame) = socket.next().await {
                 match frame? {
                     Message::Text(text) => {
@@ -1303,7 +1303,12 @@ impl Gateway {
                             continue;
                         };
                         if value["id"] == capability_id && value["method"].is_null() {
-                            return Ok((value["result"]["canonical_clarify_batch"] == true, value["result"]["device_bridge"] == true));
+                            let result = &value["result"];
+                            return Ok((
+                                result["canonical_clarify_batch"] == true,
+                                result["device_bridge"] == true,
+                                result["project_sessions_paging"] == true,
+                            ));
                         }
                         early_frames.push(value);
                     }
@@ -1315,7 +1320,7 @@ impl Gateway {
             bail!(tr("网关在协商客户端能力时断开"))
         })
         .await
-        .unwrap_or(Ok((false, false)))?;
+        .unwrap_or(Ok((false, false, false)))?;
 
         if self.is_local() {
             // A native ticket can continue finished inbox runs as a desktop client.
@@ -1338,6 +1343,7 @@ impl Gateway {
                 canonical,
                 clarify_batch: canonical && clarify_batch,
                 device_bridge,
+                project_sessions_paging,
                 epoch,
                 version,
             })
@@ -1570,6 +1576,7 @@ pub enum Update {
         out: mpsc::UnboundedSender<Outgoing>,
         canonical: bool,
         clarify_batch: bool,
+        project_sessions_paging: bool,
         device_bridge: bool,
         epoch: String,
         version: Option<String>,

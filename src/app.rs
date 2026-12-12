@@ -156,6 +156,8 @@ use unread_sessions::UnreadSessions;
 mod profile_editor;
 #[path = "profiles.rs"]
 mod profiles;
+#[path = "projects.rs"]
+mod projects;
 #[path = "session_dialog.rs"]
 mod session_dialog;
 #[path = "session_import.rs"]
@@ -215,12 +217,14 @@ mod pet_game_sync;
 mod pet_sharpen;
 
 enum Call {
+    Projects(projects::Request),
     Mcp(u64, mcp_panel::Action),
     Create {
         draft: String,
         request: String,
         profile: String,
         draft_upload: bool,
+        assign_project: Option<String>,
     },
     Replay(String),
     Resume {
@@ -310,6 +314,7 @@ pub struct Desktop {
     agents: agents::Agents,
     next: Option<usize>,
     profiles: Profiles,
+    projects: projects::Projects,
     profile_editor: profile_editor::ProfileEditor,
     archived_only: bool,
     /// Reminder bubble beside the archived toggle after it stays on a while.
@@ -553,6 +558,7 @@ impl Desktop {
             agents: agents::Agents::default(),
             next: None,
             profiles: Profiles::default(),
+            projects: Default::default(),
             profile_editor: profile_editor::ProfileEditor::default(),
             archived_only: false,
             archived_hint: false,
@@ -677,6 +683,7 @@ impl Desktop {
         self.cron = cron_tasks::CronTasks::default();
         self.agents = agents::Agents::default();
         self.profiles = Profiles::default();
+        self.projects = Default::default();
         self.profile_editor = profile_editor::ProfileEditor::default();
         self.notified_prompts.clear();
         self.pending_bookmark = None;
@@ -1119,6 +1126,10 @@ impl Desktop {
     }
 
     fn new_chat_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_draft_tab(ChatTab::draft(), window, cx);
+    }
+
+    fn open_draft_tab(&mut self, mut tab: ChatTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open || self.gateway.is_none() {
             return;
         }
@@ -1126,7 +1137,6 @@ impl Desktop {
             // A new conversation is never archived, so show the list it lands in.
             self.set_archived_only(false, window, cx);
         }
-        let mut tab = ChatTab::draft();
         tab.profile = self.active_profile().to_owned();
         let id = tab.id.clone();
         self.workspace_mut().tabs.push(tab);
@@ -1305,6 +1315,7 @@ impl Desktop {
             .find(|tab| tab.id == draft)
         {
             tab.session = Some(key.to_owned());
+            tab.project = None;
             tab.title = title.to_owned();
             tab.profile = profile;
         }
@@ -1325,6 +1336,7 @@ impl Desktop {
             cx.notify();
             return;
         };
+        self.scope_projects(&scope.profile);
         let requested = scope.clone();
         let loaded = self.rows.len();
         let runtime = self.runtime.clone();
@@ -1364,6 +1376,12 @@ impl Desktop {
                 match result {
                     Ok(Ok(page)) => {
                         this.profiles.ready = true;
+                        if scope.query.is_empty() && !scope.archived {
+                            this.projects.observe_membership(&page.rows);
+                            if offset == 0 {
+                                this.refresh_project_tree();
+                            }
+                        }
                         if scope.query.is_empty()
                             && !page.rows.is_empty()
                             && !page.rows.iter().any(|row| row["unread"].is_boolean())
@@ -1540,10 +1558,12 @@ impl Desktop {
                 canonical,
                 clarify_batch,
                 device_bridge,
+                project_sessions_paging,
                 epoch,
                 version,
             } => {
                 self.out = Some(out);
+                self.projects = projects::Projects::new(project_sessions_paging);
                 self.import_unavailable = false;
                 self.reactions_unavailable = false;
                 self.device_connected(device_bridge);
@@ -1605,6 +1625,8 @@ impl Desktop {
                 self.model_controls.picker = None;
                 self.status = if retry { "正在重连" } else { "未连接" };
                 self.out = None;
+                self.projects = Default::default();
+                self.sidebar_list.invalidate();
                 self.stop_idle_cron_poll();
                 self.work_monitor = activity::WorkMonitor::default();
                 self.busy_input = BusyInput::default();
@@ -1703,6 +1725,7 @@ impl Desktop {
 
     fn lost(&mut self, call: Call, timeout: bool, cx: &mut Context<Self>) {
         match call {
+            Call::Projects(request) => self.project_lost(request, timeout),
             Call::Mcp(request, _) => self.mcp_lost(request),
             Call::Create { .. } => {
                 self.banner = Some(tr("未收到新会话确认，草稿已保留").into());
@@ -2059,13 +2082,15 @@ impl Desktop {
         let response = &frame["result"];
         let error = frame.get("error").filter(|value| !value.is_null());
         match call {
+            Call::Projects(request) => self.project_response(request, response, error, window, cx),
             Call::Mcp(request, action) => self.mcp_reply(request, action, response, error, cx),
             Call::Create {
                 draft,
                 request,
                 profile,
                 draft_upload,
-            } => self.created(draft, request, profile, draft_upload, response, error, window, cx),
+                assign_project,
+            } => self.created(draft, request, profile, draft_upload, assign_project, response, error, window, cx),
             Call::Branch {
                 target,
                 through,
@@ -2657,7 +2682,13 @@ impl Desktop {
                 params["service_tier"] = json!(speed);
             }
         }
-        self.call("session.create", params, Call::Create { draft, request, profile, draft_upload });
+        let assign_project = self.draft_project(&draft).and_then(|project| {
+            projects::apply_launch(&mut params, project, self.canonical, self.projects.membership)
+                .filter(|_| !self.projects.patch_unavailable)
+        });
+        self.call("session.create", params, Call::Create {
+            draft, request, profile, draft_upload, assign_project,
+        });
     }
 
     fn created(
@@ -2666,6 +2697,7 @@ impl Desktop {
         request: String,
         profile: String,
         draft_upload: bool,
+        assign_project: Option<String>,
         response: &Value,
         error: Option<&Value>,
         window: &mut Window,
@@ -2721,6 +2753,9 @@ impl Desktop {
         self.sessions.insert(key.clone(), session);
         self.end_attach(&key, cx);
         self.aliases.insert(runtime.to_owned(), key.clone());
+        if let Some(id) = assign_project {
+            self.patch_session(&key, &profile, projects::membership_patch(Some(&id)), window, cx);
+        }
         let Some(prepared) = prepared else {
             self.bind_created_tab(&draft, &key, tr("新会话"), "", window, cx);
             self.persist(cx);
@@ -3109,8 +3144,8 @@ impl Desktop {
                         .await
                 })
                 .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result.map_err(|error| error.to_string()));
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result);
             let _ = view.update_in(cx, |this, window, cx| {
                 if this
                     .gateway
@@ -3155,6 +3190,12 @@ impl Desktop {
                         }
                     }
                     Err(error) => {
+                        if patch.get("project_membership").is_some()
+                            && crate::gateway::missing_rest_method(&error)
+                        {
+                            this.projects.patch_unavailable = true;
+                        }
+                        let error = error.to_string();
                         if !this.settle_rename(rename, Some(error.clone()), window, cx) {
                             this.banner = Some(error.into());
                         }

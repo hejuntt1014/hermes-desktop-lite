@@ -11,6 +11,7 @@ use gpui::{
 };
 use gpui_component::scroll::Scrollbar;
 
+use super::projects_view::ProjectItem;
 use crate::session::Summary;
 
 use super::{
@@ -19,6 +20,7 @@ use super::{
 };
 
 enum Item {
+    Project(ProjectItem),
     Section {
         label: &'static str,
         pinned: bool,
@@ -37,6 +39,7 @@ enum Item {
 impl Item {
     fn same_key(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Project(a), Self::Project(b)) => a == b,
             (Self::Section { label: a, .. }, Self::Section { label: b, .. }) => a == b,
             (Self::Date(a), Self::Date(b)) => a == b,
             (Self::Session { row: a, .. }, Self::Session { row: b, .. }) => {
@@ -118,14 +121,22 @@ impl Desktop {
             .and_then(|workspace| workspace.pinned_order.get(profile))
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let mut items = project(
+        let show_projects = !searching && !self.archived_only && self.projects.ready;
+        let mut items = Vec::new();
+        if show_projects {
+            items.extend(self.project_items().into_iter().map(Item::Project));
+        }
+        items.extend(project(
             &self.rows,
+            show_projects
+                .then_some(&self.projects)
+                .filter(|state| state.can_browse()),
             today,
             searching,
             self.archived_only,
             self.profiles.ready,
             order,
-        );
+        ));
         if more {
             items.push(Item::More);
         }
@@ -149,10 +160,16 @@ impl Desktop {
                 .count();
             if prefix != visible.items.len() || prefix != items.len() {
                 let cursor = visible.state.logical_scroll_top();
-                let mapped = visible
-                    .items
-                    .get(cursor.item_ix)
-                    .and_then(|chosen| items.iter().position(|item| item.same_key(chosen)));
+                // Keep the projects header visible when its first reply arrives
+                // after the session list. Preserve the anchor for scrolled lists.
+                let mapped = if cursor.item_ix == 0 && prefix == 0 && show_projects {
+                    Some(0)
+                } else {
+                    visible
+                        .items
+                        .get(cursor.item_ix)
+                        .and_then(|chosen| items.iter().position(|item| item.same_key(chosen)))
+                };
                 visible
                     .state
                     .splice(prefix..visible.items.len(), items.len() - prefix);
@@ -196,6 +213,9 @@ impl Desktop {
                 return div().into_any_element();
             };
             let row = match item {
+                Item::Project(item) => {
+                    desktop.project_row(item, now, entity.downgrade(), app.reduce_motion())
+                }
                 Item::Section { label, pinned } => div()
                     .h(px(26.))
                     .flex()
@@ -332,6 +352,7 @@ impl Desktop {
 
 fn project(
     rows: &[Summary],
+    projects: Option<&crate::app::projects::Projects>,
     today: NaiveDate,
     searching: bool,
     archived: bool,
@@ -340,7 +361,13 @@ fn project(
 ) -> Vec<Item> {
     let mut items = Vec::with_capacity(rows.len());
     for pinned in [true, false] {
-        let matching: Vec<_> = rows.iter().filter(|row| row.pinned == pinned).collect();
+        let matching: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                row.pinned == pinned
+                    && (pinned || projects.is_none_or(|p| !p.filed.contains(&row.id)))
+            })
+            .collect();
         if matching.is_empty() && (!ready || searching || archived) {
             continue;
         }
