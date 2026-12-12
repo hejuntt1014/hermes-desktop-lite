@@ -9,6 +9,7 @@ mod surface;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
+    time::Duration,
 };
 
 use base64::Engine as _;
@@ -16,6 +17,7 @@ use gpui::{AppContext, Context, Entity, RenderImage, ScrollHandle, Window};
 use gpui_component::input::{InputEvent, InputState};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{
@@ -30,6 +32,8 @@ pub(super) enum Op {
     Status,
     Thumbnail,
     Observe,
+    Acquire,
+    Release,
     Start,
     Install,
 }
@@ -40,6 +44,8 @@ impl Op {
             Self::Status => "display.status",
             Self::Thumbnail => "display.thumbnail",
             Self::Observe => "display.observe",
+            Self::Acquire => "display.lease.acquire",
+            Self::Release => "display.lease.release",
             Self::Start => "display.start",
             Self::Install => "display.install",
         }
@@ -50,6 +56,17 @@ pub(super) struct Request {
     profile: String,
     op: Op,
     id: Uuid,
+    viewer_id: Option<String>,
+}
+
+impl Request {
+    fn params(&self) -> Value {
+        let mut params = json!({"profile": self.profile});
+        if let Some(viewer_id) = &self.viewer_id {
+            params["viewer_id"] = json!(viewer_id);
+        }
+        params
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -113,10 +130,73 @@ impl Status {
     }
 }
 
+// The id is a capability minted for this attach. Only its hash appears
+// in lease events, and a human holder may be a different viewer.
+pub(super) struct Control {
+    viewer_id: String,
+    viewer_hash: String,
+    pending: Option<(Op, Uuid)>,
+    pub error: Option<String>,
+}
+
+impl Control {
+    fn new(viewer_id: &str) -> Self {
+        Self {
+            viewer_id: viewer_id.to_owned(),
+            viewer_hash: Sha256::digest(viewer_id.as_bytes())[..6]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            pending: None,
+            error: None,
+        }
+    }
+
+    pub fn action(&self, status: &Status) -> Op {
+        if status.human() && status.lease.viewer_hash.as_ref() == Some(&self.viewer_hash) {
+            Op::Release
+        } else {
+            Op::Acquire
+        }
+    }
+
+    fn interactive(&self, status: &Status) -> bool {
+        self.action(status) == Op::Release && !matches!(self.pending, Some((Op::Release, _)))
+    }
+
+    fn finish(&mut self, response: &Value, error: Option<&Value>) -> Option<Lease> {
+        self.pending = None;
+        if let Some(error) = error {
+            self.error = (!method_missing(error)).then(|| rpc_error(error));
+            return None;
+        }
+        let lease = Lease::deserialize(&response["lease"]).ok();
+        self.error = lease.is_none().then(|| tr("未收到网关确认").into());
+        lease
+    }
+}
+
 pub(super) enum Viewer {
-    Connecting(Uuid),
-    Live(Entity<surface::Surface>),
+    Connecting(Uuid, u8),
+    Live {
+        surface: Entity<surface::Surface>,
+        control: Control,
+    },
     Failed(String),
+}
+
+// Match the bridge client's loop guard. A stable attachment starts a new
+// budget, while a bridge that keeps evicting watchers gets three retries.
+fn eviction_retry(code: Option<u16>, elapsed: Duration, previous: u8) -> Option<u8> {
+    if code != Some(4000) {
+        return None;
+    }
+    let count = if elapsed < Duration::from_secs(10) {
+        previous + 1
+    } else {
+        1
+    };
+    (count <= 3).then_some(count)
 }
 
 #[derive(Default)]
@@ -245,6 +325,12 @@ impl Screens {
             return matches!(screen.viewer, None | Some(Viewer::Failed(_)))
                 && screen.status.as_ref().and_then(Status::action) == Some(op);
         }
+        if matches!(op, Op::Acquire | Op::Release) {
+            return matches!((&screen.viewer, &screen.status),
+                (Some(Viewer::Live { control, .. }), Some(status))
+                    if control.pending.is_none() && control.action(status) == op
+                        && self.supports(Op::Release));
+        }
         screen.pending.is_none()
             && (op == Op::Status || screen.status.as_ref().and_then(Status::action) == Some(op))
     }
@@ -316,9 +402,15 @@ impl Desktop {
             // Only the agent pane owns a live socket.
             if !agents.panel.open || !wanted.contains(profile) {
                 screen.viewer = None;
-            } else if let Some(Viewer::Live(surface)) = &screen.viewer {
+            } else if let Some(Viewer::Live { surface, control }) = &screen.viewer {
                 surface.update(cx, |surface, cx| {
-                    surface.sync_input(screen.status.as_ref(), cx)
+                    surface.sync_input(
+                        screen
+                            .status
+                            .as_ref()
+                            .is_some_and(|s| control.interactive(s)),
+                        cx,
+                    )
                 });
             }
             if wanted.contains(profile) {
@@ -363,6 +455,42 @@ impl Desktop {
     }
 
     pub(super) fn screen_call(&mut self, profile: &str, op: Op) {
+        self.request_screen(profile, op, 0);
+    }
+
+    pub(super) fn change_screen_control(
+        &mut self,
+        profile: &str,
+        target: gpui::EntityId,
+        op: Op,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let screens = &self.agents.screens;
+        let Some(screen) = screens.get(profile) else {
+            return;
+        };
+        let Some(Viewer::Live { surface, .. }) = &screen.viewer else {
+            return;
+        };
+        // A click from a replaced viewer must never take over on a new ticket.
+        if surface.entity_id() != target
+            || !surface.read(cx).ready()
+            || !screens.can_request(screen, op)
+        {
+            return;
+        }
+        if op == Op::Release {
+            surface.update(cx, |surface, _| surface.reset_input());
+            self.workspace_focus.focus(window, cx);
+        } else {
+            surface.read(cx).focus.clone().focus(window, cx);
+        }
+        self.screen_call(profile, op);
+        cx.notify();
+    }
+
+    fn request_screen(&mut self, profile: &str, op: Op, evictions: u8) {
         let screens = &self.agents.screens;
         let Some(screen) = screens.get(profile) else {
             return;
@@ -371,22 +499,32 @@ impl Desktop {
             return;
         }
         let id = Uuid::new_v4();
+        let viewer_id = if matches!(op, Op::Acquire | Op::Release) {
+            let Some(Viewer::Live { control, .. }) = &screen.viewer else {
+                return;
+            };
+            Some(control.viewer_id.clone())
+        } else {
+            None
+        };
         let request = Request {
             profile: profile.into(),
             op,
             id,
+            viewer_id,
         };
-        if !self.call(
-            op.method(),
-            json!({"profile":profile}),
-            Call::Screen(request),
-        ) {
+        if !self.call(op.method(), request.params(), Call::Screen(request)) {
             return;
         }
         let screen = self.agents.screens.entries.get_mut(profile).unwrap();
         if op == Op::Observe {
             screen.clear_preview();
-            screen.viewer = Some(Viewer::Connecting(id));
+            screen.viewer = Some(Viewer::Connecting(id, evictions));
+        } else if matches!(op, Op::Acquire | Op::Release) {
+            if let Some(Viewer::Live { control, .. }) = &mut screen.viewer {
+                control.pending = Some((op, id));
+                control.error = None;
+            }
         } else if op == Op::Thumbnail {
             screen.thumbnail = Some(id);
         } else {
@@ -405,13 +543,53 @@ impl Desktop {
         error: Option<&Value>,
         cx: &mut Context<Self>,
     ) {
-        let Request { profile, op, id } = request;
+        let Request {
+            profile,
+            op,
+            id,
+            viewer_id,
+        } = request;
         let screens = &mut self.agents.screens;
+        if matches!(op, Op::Acquire | Op::Release) {
+            if error.is_some_and(method_missing) {
+                screens.missing.insert(op);
+            }
+            if let Some(screen) = screens.entries.get_mut(&profile)
+                && let Some(Viewer::Live { control, .. }) = &mut screen.viewer
+                && control.pending == Some((op, id))
+            {
+                if let Some(lease) = control.finish(response, error) {
+                    screen.apply_lease(lease);
+                }
+            } else if op == Op::Acquire
+                && viewer_id.is_some()
+                && error.is_none()
+                && screens.supports(Op::Release)
+            {
+                // The clean socket close may have preceded the acquire.
+                // The gateway only releases if this exact viewer still holds.
+                let release = Request {
+                    profile,
+                    op: Op::Release,
+                    id,
+                    viewer_id,
+                };
+                self.call(
+                    Op::Release.method(),
+                    release.params(),
+                    Call::Screen(release),
+                );
+            }
+            return;
+        }
         let Some(screen) = screens.entries.get_mut(&profile) else {
             return;
         };
         if op == Op::Observe {
-            if !matches!(screen.viewer, Some(Viewer::Connecting(current)) if current == id) {
+            let Some(Viewer::Connecting(current, evictions)) = screen.viewer else {
+                return;
+            };
+            if current != id {
                 return;
             }
             if error.is_some_and(method_missing) {
@@ -427,7 +605,7 @@ impl Desktop {
             let ticket = string(response, "ticket");
             let viewer_id = string(response, "viewer_id");
             if ticket.is_empty()
-                || viewer_id.is_empty()
+                || viewer_id.trim().is_empty()
                 || response["path"] != "/api/display/ws"
                 || !screen.apply_status(&profile, response)
             {
@@ -446,9 +624,11 @@ impl Desktop {
                 screen.viewer = Some(Viewer::Failed(tr("连接失败").into()));
                 return;
             };
-            let surface =
-                surface::Surface::connect(profile, viewer_id.to_owned(), url, &self.runtime, cx);
-            screen.viewer = Some(Viewer::Live(surface));
+            let surface = surface::Surface::connect(profile, evictions, url, &self.runtime, cx);
+            screen.viewer = Some(Viewer::Live {
+                surface,
+                control: Control::new(viewer_id),
+            });
             return;
         }
         if op == Op::Thumbnail {
@@ -837,10 +1017,95 @@ mod tests {
     }
 
     #[test]
+    fn control_follows_the_minted_hash_and_newest_lease_only() {
+        let mut screens = watching(status(true, true));
+        let screen = screens.entries.get_mut("ops").unwrap();
+        let mut control = Control::new("srv-viewer-0001");
+        let held = json!({"lease":{"holder":"human","epoch":3,"viewer_hash":"db47e2e3bc00"}});
+        control.pending = Some((Op::Acquire, Uuid::new_v4()));
+        assert!(!control.interactive(screen.status.as_ref().unwrap()));
+        screen.apply_lease(control.finish(&held, None).unwrap());
+        let status = screen.status.as_ref().unwrap();
+        assert!(control.interactive(status));
+        assert_eq!(control.action(status), Op::Release);
+        assert!(!Control::new("fresh-watcher").interactive(status));
+
+        control.pending = Some((Op::Release, Uuid::new_v4()));
+        assert!(!control.interactive(status));
+        let released = json!({"lease":{"holder":"agent","epoch":4}});
+        screen.apply_lease(control.finish(&released, None).unwrap());
+        assert!(!control.interactive(screen.status.as_ref().unwrap()));
+
+        // A takeover event can overtake an acquire response on the RPC socket.
+        control.pending = Some((Op::Acquire, Uuid::new_v4()));
+        screen.apply_lease(
+            Lease::deserialize(&json!({
+                "holder":"human","epoch":6,"viewer_hash":"another"
+            }))
+            .unwrap(),
+        );
+        screen.apply_lease(control.finish(&held, None).unwrap());
+        let status = screen.status.as_ref().unwrap();
+        assert_eq!(control.action(status), Op::Acquire);
+        assert!(!control.interactive(status));
+    }
+
+    #[test]
+    fn control_requests_are_scoped_and_watch_uses_a_fresh_identity() {
+        let mut request = Request {
+            profile: "ops".into(),
+            op: Op::Observe,
+            id: Uuid::new_v4(),
+            viewer_id: None,
+        };
+        assert_eq!(request.params(), json!({"profile":"ops"}));
+        request.viewer_id = Some("minted".into());
+        for (op, method) in [
+            (Op::Acquire, "display.lease.acquire"),
+            (Op::Release, "display.lease.release"),
+        ] {
+            request.op = op;
+            assert_eq!(request.op.method(), method);
+            assert_eq!(
+                request.params(),
+                json!({"profile":"ops","viewer_id":"minted"})
+            );
+        }
+        let mut control = Control::new("minted");
+        control.pending = Some((Op::Acquire, request.id));
+        assert!(control.finish(&Value::Null, None).is_none());
+        assert!(control.pending.is_none());
+        assert!(control.error.is_some());
+        let missing = json!({"code":-32601});
+        assert!(control.finish(&Value::Null, Some(&missing)).is_none());
+        assert!(control.error.is_none());
+    }
+
+    #[test]
+    fn only_control_taken_retries_and_rapid_evictions_stop_after_three() {
+        let rapid = Duration::from_secs(9);
+        for code in [None, Some(1000), Some(1006), Some(4001)] {
+            assert_eq!(eviction_retry(code, rapid, 0), None);
+        }
+        for previous in 0..3 {
+            assert_eq!(
+                eviction_retry(Some(4000), rapid, previous),
+                Some(previous + 1)
+            );
+        }
+        assert_eq!(eviction_retry(Some(4000), rapid, 3), None);
+        assert_eq!(
+            eviction_retry(Some(4000), Duration::from_secs(10), 3),
+            Some(1)
+        );
+    }
+
+    #[test]
     fn observing_suspends_previews_and_a_stop_invalidates_the_ticket_request() {
         let mut screens = watching(status(true, true));
         assert!(screens.can_request(&screens.entries["ops"], Op::Observe));
-        screens.entries.get_mut("ops").unwrap().viewer = Some(Viewer::Connecting(Uuid::new_v4()));
+        screens.entries.get_mut("ops").unwrap().viewer =
+            Some(Viewer::Connecting(Uuid::new_v4(), 0));
         screens.event("display.status", &status(true, true));
         assert!(!screens.can_request(&screens.entries["ops"], Op::Observe));
         assert!(!screens.can_request(&screens.entries["ops"], Op::Thumbnail));

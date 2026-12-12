@@ -63,35 +63,44 @@ pub(super) async fn run(
     url: Url,
     input: mpsc::Receiver<Input>,
     frames: mpsc::Sender<Arc<RenderImage>>,
-) {
+) -> Option<u16> {
     let dial = timeout(TIMEOUT, connect_async(url.as_str()));
     let mut socket = tokio::select! {
         result = dial => match result {
             Ok(Ok((socket, _))) => socket,
-            _ => return,
+            _ => return None,
         },
-        _ = frames.closed() => return,
+        _ = frames.closed() => return None,
     };
     let mut client = Client {
         socket: &mut socket,
         input,
         chunk: Bytes::new(),
+        close_code: None,
     };
     tokio::select! {
         _ = frames.closed() => {}
         _ = client.stream(&frames) => {}
     }
-    let close = CloseFrame {
-        code: CloseCode::Normal,
-        reason: Default::default(),
-    };
-    let _ = timeout(Duration::from_secs(1), socket.close(Some(close))).await;
+    let code = client.close_code;
+    if code.is_some() {
+        // tungstenite queued the reply when we read the peer's close.
+        let _ = timeout(Duration::from_secs(1), socket.flush()).await;
+    } else {
+        let close = CloseFrame {
+            code: CloseCode::Normal,
+            reason: Default::default(),
+        };
+        let _ = timeout(Duration::from_secs(1), socket.close(Some(close))).await;
+    }
+    code
 }
 
 struct Client<'a, T> {
     socket: &'a mut WebSocketStream<T>,
     input: mpsc::Receiver<Input>,
     chunk: Bytes,
+    close_code: Option<u16>,
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin> Client<'_, T> {
@@ -111,6 +120,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<'_, T> {
                     msg = self.socket.next() => match msg {
                         Some(Ok(Message::Binary(bytes))) => self.chunk = bytes,
                         Some(Ok(Message::Ping(_) | Message::Pong(_))) => self.socket.flush().await?,
+                        Some(Ok(Message::Close(frame))) => {
+                            self.close_code = frame.map(|frame| frame.code.into());
+                            bail!("display stream closed");
+                        }
                         _ => bail!("display stream ended"),
                     }
                 }
@@ -315,6 +328,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preserves_control_taken_code_even_during_handshake() {
+        let (mut socket, mut server) = sockets().await;
+        let (_tx, input) = mpsc::channel(1);
+        let mut client = Client {
+            socket: &mut socket,
+            input,
+            chunk: Bytes::new(),
+            close_code: None,
+        };
+        server
+            .close(Some(CloseFrame {
+                code: 4000.into(),
+                reason: "control-taken".into(),
+            }))
+            .await
+            .unwrap();
+        assert!(client.handshake().await.is_err());
+        assert_eq!(client.close_code, Some(4000));
+    }
+
+    #[tokio::test]
     async fn fragmented_handshake_and_overlapping_copy() {
         let (mut socket, mut server) = sockets().await;
         let (_tx, input) = mpsc::channel(1);
@@ -322,6 +356,7 @@ mod tests {
             socket: &mut socket,
             input,
             chunk: Bytes::new(),
+            close_code: None,
         };
         let mut wire = VERSION.to_vec();
         wire.extend([2, 2, 1, 0, 0, 0, 0]); // security list and success
@@ -377,6 +412,7 @@ mod tests {
         let mut client = Client {
             socket: &mut socket,
             input,
+            close_code: None,
             chunk: Bytes::from_static(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 3, 0, 4, 255, 255, 255, 33]),
         };
         assert!(client.update(&mut image).await.unwrap());

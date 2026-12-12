@@ -1,6 +1,6 @@
 //! Keep high-frequency repaint and input local to the mounted Screen pane.
 use super::{
-    Desktop, Status, Viewer,
+    Desktop, Op, Viewer, eviction_retry,
     rfb::{self, Input},
 };
 use crate::{i18n::text as tr, style::MUTED, theme::ink};
@@ -10,21 +10,19 @@ use gpui::{
     Pixels, Point, Render, RenderImage, ScrollEvent, Size, Subscription, Task, Window, canvas, div,
     img, prelude::*, px,
 };
-use sha2::{Digest, Sha256};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 use tokio::{runtime::Handle, sync::mpsc};
 
 pub(in crate::app) struct Surface {
     frame: Option<(Arc<RenderImage>, Entity<()>)>,
     bounds: Bounds<Pixels>,
-    viewer_hash: String,
-    pub interactive: bool,
+    interactive: bool,
     input: mpsc::Sender<Input>,
     buttons: u8,
     pointer: (u16, u16),
     pressed: HashMap<String, u32>,
     modifiers: Modifiers,
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
     _keys: Subscription,
     _output: Task<()>,
     watching_focus: bool,
@@ -33,17 +31,19 @@ pub(in crate::app) struct Surface {
 impl Surface {
     pub(super) fn connect(
         profile: String,
-        viewer_id: String,
+        evictions: u8,
         url: url::Url,
         runtime: &Handle,
         cx: &mut Context<Desktop>,
     ) -> Entity<Self> {
         let (send, input) = mpsc::channel(256);
         let (frames, mut recv) = mpsc::channel(1);
-        runtime.spawn(rfb::run(url, input, frames));
+        let dialed = Instant::now();
+        let stream = runtime.spawn(rfb::run(url, input, frames));
         let desktop = cx.weak_entity();
         cx.new(|cx: &mut Context<Self>| {
             let output = cx.spawn(async move |view, cx| {
+                let mut first = true;
                 while let Some(image) = recv.recv().await {
                     if view
                         .update(cx, |this, cx| {
@@ -55,13 +55,30 @@ impl Surface {
                     {
                         return;
                     }
+                    if first {
+                        first = false;
+                        // Enable Take control only once RFB is ready for input.
+                        let _ = desktop.update(cx, |_, cx| cx.notify());
+                    }
                 }
+                let code = stream.await.ok().flatten();
                 let _ = desktop.update(cx, |this, cx| {
                     if let Some(screen) = this.agents.screens.entries.get_mut(&profile)
-                        && let Some(Viewer::Live(active)) = &screen.viewer
+                        && let Some(Viewer::Live {
+                            surface: active, ..
+                        }) = &screen.viewer
                         && active.entity_id() == view.entity_id()
                     {
-                        screen.viewer = Some(Viewer::Failed(tr("连接已断开").into()));
+                        let error = if code == Some(4000) {
+                            tr("其他用户已接管屏幕")
+                        } else {
+                            tr("连接已断开")
+                        };
+                        screen.viewer = Some(Viewer::Failed(error.into()));
+                        if let Some(attempt) = eviction_retry(code, dialed.elapsed(), evictions) {
+                            // A new ticket and viewer identity always start in watch mode.
+                            this.request_screen(&profile, Op::Observe, attempt);
+                        }
                         cx.notify();
                     }
                 });
@@ -92,10 +109,6 @@ impl Surface {
             Self {
                 frame: None,
                 bounds: Bounds::default(),
-                viewer_hash: Sha256::digest(viewer_id.as_bytes())[..6]
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect(),
                 interactive: false,
                 input: send,
                 buttons: 0,
@@ -110,11 +123,11 @@ impl Surface {
         })
     }
 
-    // A human holder may be a different viewer on this very same profile.
-    pub(super) fn sync_input(&mut self, status: Option<&Status>, cx: &mut Context<Self>) {
-        let allowed = status.is_some_and(|s| {
-            s.human() && s.lease.viewer_hash.as_deref() == Some(self.viewer_hash.as_str())
-        });
+    pub fn ready(&self) -> bool {
+        self.frame.is_some() && !self.input.is_closed()
+    }
+
+    pub(super) fn sync_input(&mut self, allowed: bool, cx: &mut Context<Self>) {
         if allowed != self.interactive {
             self.interactive = allowed;
             self.buttons = 0;
@@ -145,7 +158,7 @@ impl Surface {
         self.modifiers = next;
     }
 
-    fn reset_input(&mut self) {
+    pub(super) fn reset_input(&mut self) {
         for (_, symbol) in self.pressed.drain() {
             let _ = self.input.try_send(Input::Key(symbol, false));
         }
@@ -177,6 +190,7 @@ impl Render for Surface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut pane = div()
             .id("screen-surface")
+            .track_focus(&self.focus)
             .size_full()
             .relative()
             .overflow_hidden();
@@ -210,7 +224,6 @@ impl Render for Surface {
         let view = cx.weak_entity();
         pane = pane
             .key_context("HermesScreen")
-            .track_focus(&self.focus)
             .child(
                 canvas(
                     |_, _, _| (),

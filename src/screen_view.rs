@@ -50,13 +50,34 @@ impl Desktop {
                     .truncate()
                     .child(format!("{} · {}", agent.title, tr("屏幕"))),
             );
-        if let Viewer::Live(surface) = viewer
-            && !surface.read(cx).interactive
+        let screens = &self.agents.screens;
+        if let Viewer::Live { surface, control } = viewer
+            && let Some(screen) = screens.get(&profile)
+            && let Some(status) = &screen.status
         {
-            header = header.child(quiet(tr("仅观看")));
+            let op = control.action(status);
+            let (mode, label) = if op == Op::Release {
+                (tr("你正在控制"), tr("交还给智能体"))
+            } else {
+                (tr("仅观看"), tr("接管屏幕"))
+            };
+            header = header.child(quiet(mode).flex_none()).child(div().flex_1());
+            if screens.supports(op) && screens.supports(Op::Release) {
+                let enabled = surface.read(cx).ready() && screens.can_request(screen, op);
+                let target = surface.entity_id();
+                let name = profile.clone();
+                header = header.child(action_button("screen-control", label, enabled).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        if enabled {
+                            this.change_screen_control(&name, target, op, window, cx);
+                        }
+                    }),
+                ));
+            }
+        } else {
+            header = header.child(div().flex_1());
         }
         header = header
-            .child(div().flex_1())
             .child(control("screen-back", tr("返回")).on_click(
                 cx.listener(move |this, _, window, cx| this.close_screen(&profile, window, cx)),
             ))
@@ -67,8 +88,19 @@ impl Desktop {
         let body = div().flex_1().min_h_0().overflow_hidden();
         let body =
             match viewer {
-                Viewer::Connecting(_) => body.child(empty_state(icons::DESKTOP, tr("正在连接"))),
-                Viewer::Live(surface) => body.child(surface.clone()),
+                Viewer::Connecting(_, attempts) => body.child(empty_state(
+                    icons::DESKTOP,
+                    if *attempts == 0 {
+                        tr("正在连接")
+                    } else {
+                        tr("其他用户已接管屏幕，正在重新连接…")
+                    },
+                )),
+                Viewer::Live { surface, control } => body
+                    .flex()
+                    .flex_col()
+                    .children(control.error.clone().map(error_note))
+                    .child(div().flex_1().min_h_0().child(surface.clone())),
                 Viewer::Failed(error) => {
                     let profile = agent.name.clone();
                     body.flex()
