@@ -239,6 +239,7 @@ enum Call {
     Rewrite(String, String),
     SlashSuggestions(Lookup),
     CatalogSlash(slash_menu::Scope, String),
+    SidePrompt(slash_menu::SideRequest),
     PathSuggestions(PathLookup),
     CancelQueued(String, String),
     ReplaceQueued(String, String, String),
@@ -747,7 +748,10 @@ impl Desktop {
             .get(session.timing_key(key))
     }
 
-    fn save_transcript_timings(&mut self, key: &str, cx: &mut Context<Self>) {
+    fn save_transcript_updates(&mut self, key: &str, cx: &mut Context<Self>) {
+        for receipt in std::mem::take(&mut self.sessions.get_mut(key).unwrap().side_results) {
+            self.store_command_receipt(key, receipt);
+        }
         let session = &self.sessions[key];
         if session.recorded_timings.is_empty() {
             return;
@@ -1530,6 +1534,7 @@ impl Desktop {
                     .iter()
                     .filter(|(_, session)| {
                         session.running || session.uncertain || !session.prompts.is_empty()
+                            || !session.side_tasks.is_empty()
                     })
                     .map(|(key, _)| key.clone())
                     .collect();
@@ -1668,6 +1673,7 @@ impl Desktop {
             Call::CatalogSlash(scope, command) => {
                 self.slash_result(scope, command, &Value::Null, None)
             }
+            Call::SidePrompt(request) => self.side_prompt_response(request, &Value::Null, None),
             Call::SkillDispatch(key, _) => {
                 self.attachment_failed(&key, tr("未收到技能请求确认").into());
             }
@@ -1910,7 +1916,7 @@ impl Desktop {
                 session.refresh = false;
             }
             if starting_pet_question { self.pet_question_started(&key); }
-            self.save_transcript_timings(&key, cx);
+            self.save_transcript_updates(&key, cx);
             self.refresh_received_attachments(&key, &rewritten);
             self.cache_received_attachments(&key, incoming, cx);
             if let Some((runtime, profile, sequence)) = peer_prompt {
@@ -2087,6 +2093,7 @@ impl Desktop {
             Call::CatalogSlash(scope, command) => {
                 self.slash_result(scope, command, response, error)
             }
+            Call::SidePrompt(request) => self.side_prompt_response(request, response, error),
             Call::PathSuggestions(lookup) => {
                 if error.is_none() {
                     self.reference_response(lookup, response, cx);
@@ -2134,7 +2141,7 @@ impl Desktop {
                 } else {
                     session.seq = 0;
                 }
-                self.save_transcript_timings(&key, cx);
+                self.save_transcript_updates(&key, cx);
                 self.resume(&key, true);
             }
             Call::Resume {
@@ -2369,7 +2376,7 @@ impl Desktop {
             self.device.finish_screen_turn(&session.runtime, key);
         }
         let refresh = std::mem::take(&mut session.refresh);
-        self.save_transcript_timings(key, cx);
+        self.save_transcript_updates(key, cx);
         if refresh {
             self.attach(key, true);
         } else if self.selected.as_deref() == Some(key) {

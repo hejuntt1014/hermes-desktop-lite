@@ -3,7 +3,7 @@ use crate::theme::{ink, rgb, rgba};
 use crate::i18n::text as tr;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     time::Duration,
 };
 
@@ -14,6 +14,7 @@ use gpui::{
 use serde_json::{Value, json};
 
 use crate::{
+    command_receipt::CommandReceipt,
     session::{Row, SessionTarget, Summary, string},
     settings::{Prepared, SkillSubmission},
     style::{ACCENT, INK, MUTED},
@@ -71,6 +72,64 @@ const REASONING_EFFORTS: &[&str] = &[
     "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
 ];
 const REASONING_DISPLAY: &[&str] = &["show", "hide", "on", "off", "full", "clamp"];
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SidePrompt {
+    Btw,
+    Background,
+}
+
+impl SidePrompt {
+    fn parse(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("btw") {
+            Some(Self::Btw)
+        } else if name.eq_ignore_ascii_case("background") || name.eq_ignore_ascii_case("bg") {
+            Some(Self::Background)
+        } else {
+            None
+        }
+    }
+
+    fn method(self) -> &'static str {
+        match self {
+            Self::Btw => "prompt.btw",
+            Self::Background => "prompt.background",
+        }
+    }
+
+    fn command(self) -> &'static str {
+        match self {
+            Self::Btw => "btw",
+            Self::Background => "background",
+        }
+    }
+}
+
+fn slash_parts(text: &str) -> Option<(&str, &str)> {
+    let body = text.trim().strip_prefix('/')?;
+    let (name, arg) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
+    Some((name, arg.trim()))
+}
+
+pub(super) fn is_side_prompt(text: &str) -> bool {
+    slash_parts(text).is_some_and(|(name, _)| SidePrompt::parse(name).is_some())
+}
+
+pub(super) struct SideRequest {
+    scope: Scope,
+    kind: SidePrompt,
+    text: String,
+}
+
+impl SideRequest {
+    fn params(&self) -> Value {
+        let mut params = json!({"session_id": self.scope.runtime, "text": self.text});
+        if !self.scope.profile.is_empty() {
+            params["profile"] = json!(self.scope.profile);
+        }
+        params
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Scope {
@@ -130,6 +189,7 @@ pub(super) struct SlashMenu {
     debounce: Option<Task<()>>,
     catalogs: VecDeque<(Scope, Vec<Choice>)>,
     catalog_status: CatalogStatus,
+    unavailable: HashSet<SidePrompt>,
     outputs: HashMap<String, (String, SharedString)>,
 }
 
@@ -234,6 +294,8 @@ impl Desktop {
     }
 
     pub(super) fn refresh_slash_connection(&mut self, cx: &mut Context<Self>) {
+        self.slash_menu.unavailable.clear();
+        self.slash_menu.catalogs.clear();
         self.slash_menu.query = None;
         let text = self.composer.read(cx).value();
         self.slash_changed(&text, cx);
@@ -445,6 +507,11 @@ impl Desktop {
                 .iter()
                 .filter(|row| !lookup.preserve_draft || row.group == SKILL_GROUP)
                 .filter(|row| row.skill || !lookup.scope.runtime.is_empty())
+                .filter(|row| {
+                    SidePrompt::parse(&row.name).is_none_or(|kind| {
+                        !row.skill && !self.slash_menu.unavailable.contains(&kind)
+                    })
+                })
                 .cloned();
             let mut visible: Vec<Choice> = Vec::new();
             for row in local.chain(server).filter(|row| {
@@ -644,13 +711,16 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(body) = text.trim().strip_prefix('/') else {
+        let Some((name, arg)) = slash_parts(text) else {
             return false;
         };
+        if let Some(kind) = SidePrompt::parse(name) {
+            self.run_side_prompt(kind, arg, window, cx);
+            return true;
+        }
         if !self.draft_files().is_empty() {
             return false;
         }
-        let (name, arg) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
         let name = name.to_ascii_lowercase();
         let command = match name.as_str() {
             "reset" => "new",
@@ -662,7 +732,6 @@ impl Desktop {
             "v" => "version",
             name => name,
         };
-        let arg = arg.trim();
         if command == "reasoning" && !arg.is_empty() {
             let value = arg.to_ascii_lowercase();
             let value = value.as_str();
@@ -821,6 +890,97 @@ impl Desktop {
         Summary::from_wire(&json!({"id":id,"profile":profile,"title":tab.title}))
     }
 
+    fn run_side_prompt(
+        &mut self,
+        kind: SidePrompt,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scope = self.command_scope();
+        let problem = if self.slash_menu.unavailable.contains(&kind) {
+            Some(tr("当前网关不支持此操作"))
+        } else if text.is_empty() {
+            Some(match kind {
+                SidePrompt::Btw => tr("请在 /btw 后输入问题"),
+                SidePrompt::Background => tr("请在 /background 或 /bg 后输入任务内容"),
+            })
+        } else if !self.draft_files().is_empty() {
+            Some(tr("此命令不支持附件，请先移除附件"))
+        } else if self.selected.is_none() {
+            Some(tr("请先打开一个会话"))
+        } else if scope.runtime.is_empty() {
+            Some(tr("请等待会话恢复后再执行此命令"))
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            self.banner = Some(problem.into());
+            cx.notify();
+            return;
+        }
+        let request = SideRequest {
+            scope,
+            kind,
+            text: text.to_owned(),
+        };
+        if self.call(kind.method(), request.params(), Call::SidePrompt(request)) {
+            self.composer
+                .update(cx, |field, cx| field.set_value("", window, cx));
+            self.draft_changed(cx);
+        } else {
+            self.banner = Some(tr("网关请求失败").into());
+            cx.notify();
+        }
+    }
+
+    pub(super) fn side_prompt_response(
+        &mut self,
+        request: SideRequest,
+        response: &Value,
+        error: Option<&Value>,
+    ) {
+        let SideRequest { scope, kind, text } = request;
+        let unsupported = error.is_some_and(|error| error["code"] == -32601);
+        if unsupported {
+            self.slash_menu.unavailable.insert(kind);
+            if let Some(query) = self.slash_menu.query.clone().filter(|q| !q.arguments) {
+                self.collect_slash_rows(&query, Vec::new());
+            }
+        }
+        let Some(session) = self
+            .sessions
+            .get_mut(&scope.draft)
+            .filter(|s| s.profile == scope.profile)
+        else {
+            return;
+        };
+        let id = string(response, "task_id").trim();
+        let status = if unsupported {
+            tr("当前网关不支持此操作").to_owned()
+        } else if let Some(error) = error {
+            rpc_error(error)
+        } else if id.is_empty() {
+            tr("未收到网关确认").to_owned()
+        } else {
+            // The worker can finish before the RPC reply reaches us.
+            if session.has_side_result(id) {
+                return;
+            }
+            session.side_tasks.insert(id.to_owned());
+            let started = match kind {
+                SidePrompt::Btw => tr("正在根据当前会话快照回答问题"),
+                SidePrompt::Background => tr("后台任务已启动，完成后将在此显示结果"),
+            };
+            format!("{started} · {id}")
+        };
+        self.store_slash_output(
+            scope.draft,
+            kind.command().into(),
+            format!("{status}\n{text}"),
+        );
+    }
+
     fn run_remote_slash(
         &mut self,
         command: &str,
@@ -896,42 +1056,46 @@ impl Desktop {
         } else {
             text
         };
-        if let Some(session) = self.sessions.get_mut(&key) {
-            let after = session
-                .rows
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(index, row)| session.display_row_id(index, row));
-            let profile = session.profile.clone();
-            let receipt = crate::command_receipt::CommandReceipt::recorded(after, command, &text);
-            session.command_receipts.push(receipt.clone());
-            self.workspace_mut()
-                .command_receipts
-                .entry(profile)
-                .or_default()
-                .entry(key.clone())
-                .or_default()
-                .push(receipt);
-            if let Err(error) = self.settings.save() {
-                self.banner = Some(
-                    crate::i18n::format_text!(
-                        "无法保存命令回执 · {error}",
-                        "Could not save command result · {error}"
-                    )
-                    .into(),
-                );
-            }
-            if self.selected.as_deref() == Some(key.as_str()) {
-                self.timeline_raw_count = None;
-                self.sync_list();
-            }
+        if self.sessions.contains_key(&key) {
+            self.store_command_receipt(&key, CommandReceipt::recorded(None, command, &text));
             return;
         }
         let end = text.floor_char_boundary(text.len().min(32_000));
         self.slash_menu
             .outputs
             .insert(key, (command, text[..end].to_owned().into()));
+    }
+
+    pub(super) fn store_command_receipt(&mut self, key: &str, mut receipt: CommandReceipt) {
+        let session = self.sessions.get_mut(key).unwrap();
+        receipt.after = session
+            .rows
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, row)| session.display_row_id(index, row));
+        let profile = session.profile.clone();
+        session.command_receipts.push(receipt.clone());
+        self.workspace_mut()
+            .command_receipts
+            .entry(profile)
+            .or_default()
+            .entry(key.to_owned())
+            .or_default()
+            .push(receipt);
+        if let Err(error) = self.settings.save() {
+            self.banner = Some(
+                crate::i18n::format_text!(
+                    "无法保存命令回执 · {error}",
+                    "Could not save command result · {error}"
+                )
+                .into(),
+            );
+        }
+        if self.selected.as_deref() == Some(key) {
+            self.timeline_raw_count = None;
+            self.sync_list();
+        }
     }
 
     fn set_reasoning_display(&mut self, value: &str) -> bool {
@@ -1345,8 +1509,8 @@ fn catalog_choices(response: &Value) -> Vec<Choice> {
             let usage = meta["usage"].as_u64().unwrap_or(0);
             row.browse = usage > 0 || meta["origin"] != "bundled";
             skills.push((usage, row));
-        } else if !choices.iter().any(|row| row.name == name)
-            && let Some(choice) = remote_choice(response, name)
+        } else if let Some(choice) = remote_choice(response, name)
+            && !choices.iter().any(|row| row.name == choice.name)
         {
             choices.push(choice);
         }
@@ -1357,9 +1521,6 @@ fn catalog_choices(response: &Value) -> Vec<Choice> {
 }
 
 fn remote_choice(response: &Value, name: &str) -> Option<Choice> {
-    let &(_, hint, group) = REMOTE_COMMANDS
-        .iter()
-        .find(|(command, _, _)| *command == name)?;
     let key = format!("/{name}");
     if response["commands"][&key]["desktop"]
         .as_str()
@@ -1367,6 +1528,17 @@ fn remote_choice(response: &Value, name: &str) -> Option<Choice> {
     {
         return None;
     }
+    // The gateway lists /bg. Offer the long spelling and make the alias searchable.
+    if let Some(kind) = SidePrompt::parse(name) {
+        let hint = match kind {
+            SidePrompt::Btw => "根据当前会话提问，不打断回复",
+            SidePrompt::Background => "在后台独立执行任务（/bg）",
+        };
+        return Some(Choice::new(kind.command(), hint, "会话", false));
+    }
+    let &(_, hint, group) = REMOTE_COMMANDS
+        .iter()
+        .find(|(command, _, _)| *command == name)?;
     let mut choice = Choice::new(name, hint, group, false);
     choice.options = response["sub"][&key]
         .as_array()
@@ -1432,4 +1604,57 @@ fn valid_name(value: &str) -> bool {
         && value
             .chars()
             .all(|character| character.is_alphanumeric() || matches!(character, '-' | '_' | '.'))
+}
+
+#[cfg(test)]
+mod side_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn catalog_offers_one_text_action_per_advertised_command() {
+        let pairs = json!([["/btw", ""], ["/bg", ""]]);
+        let choices = catalog_choices(&json!({
+            "categories": [{"name":"Session", "pairs":pairs}],
+            "pairs": pairs,
+            "commands": {"/btw":{"desktop":null}, "/bg":{"desktop":null}}
+        }));
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0].name, "btw");
+        assert_eq!(choices[1].name, "background");
+        assert!(choices.iter().all(|c| !c.skill && c.options.is_empty()));
+        assert!(catalog_choices(&json!({"pairs":[["/help",""]]})).is_empty());
+        assert!(remote_choice(&json!({"commands":{"/bg":{"desktop":"hidden"}}}), "bg").is_none());
+    }
+
+    #[test]
+    fn both_background_spellings_and_btw_use_the_live_session() {
+        for (input, method) in [
+            ("/bg", "prompt.background"),
+            ("/BACKGROUND", "prompt.background"),
+            ("/btw", "prompt.btw"),
+        ] {
+            let draft = format!("  {input}\t first\nsecond  ");
+            assert!(is_side_prompt(&draft));
+            let (name, arg) = slash_parts(&draft).unwrap();
+            let request = SideRequest {
+                scope: Scope {
+                    draft: "tab".into(),
+                    runtime: "live".into(),
+                    profile: "work".into(),
+                },
+                kind: SidePrompt::parse(name).unwrap(),
+                text: arg.into(),
+            };
+            assert_eq!(request.kind.method(), method);
+            assert_eq!(
+                request.params(),
+                json!({
+                    "session_id":"live", "profile":"work", "text":"first\nsecond"
+                })
+            );
+        }
+        assert_eq!(slash_parts("/btw  "), Some(("btw", "")));
+        assert!(!is_side_prompt("/bgjob hello"));
+        assert!(!is_side_prompt("mention /btw"));
+    }
 }

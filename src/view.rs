@@ -2411,7 +2411,7 @@ impl Desktop {
             tr("上传附件中")
         } else if self.creating() || loading {
             tr("请稍候")
-        } else if queueing {
+        } else if queueing && !super::slash_menu::is_side_prompt(&composer_text) {
             tr("加入队列")
         } else {
             tr("发送")
@@ -3531,7 +3531,10 @@ fn escape_markdown(value: &str) -> SharedString {
 }
 
 fn command_receipt_row(receipt: &crate::command_receipt::CommandReceipt, index: usize) -> Div {
-    let command = format!("/{}", receipt.command);
+    let command = match &receipt.task_id {
+        Some(id) => format!("/{} · {id}", receipt.command),
+        None => format!("/{}", receipt.command),
+    };
     let output = SharedString::from(receipt.output.clone());
     let multiline = output.contains('\n') || output.chars().take(150).count() == 150;
     let name = div()
