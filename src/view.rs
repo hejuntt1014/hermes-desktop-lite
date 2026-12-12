@@ -533,7 +533,7 @@ impl Render for ChatTranscript {
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.schedule_cache_tick(cx);
-        self.sync_mcp_scope(cx);
+        self.sync_mcp_scope(window, cx);
         self.sync_provider_scope(window, cx);
         self.sync_skills_scope(window, cx);
         let winter = self.ambient_effect().is_some();

@@ -440,6 +440,9 @@ impl Desktop {
                                         .flex_1()
                                         .min_h_0()
                                         .overflow_y_scroll()
+                                        .when(page == SettingsPage::Mcp, |area| {
+                                            area.track_scroll(self.settings_view.mcp.scroll())
+                                        })
                                         .when(page == SettingsPage::Skills, |area| {
                                             area.when_some(self.settings_view.skills.as_ref(), |area, panel| {
                                                 area.track_scroll(panel.scroll())
