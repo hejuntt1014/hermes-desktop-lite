@@ -9,6 +9,12 @@ pub(super) fn translate(source: &str) -> &str {
         "回复" => "Reply",
         "取消回复" => "Cancel reply",
         "你" => "You",
+        "附件不能为空，每个最多 15 MB，合计最多 25 MB" => {
+            "Use non-empty files up to 15 MB each and 25 MB in total"
+        }
+        "群聊一次最多发送 8 个附件" => "Send up to 8 attachments at a time in a group",
+        "粘贴文件" => "Paste files",
+        "剪贴板中没有文件路径" => "No file paths on the clipboard",
         "智能体" => "Agents",
         "智能体和群聊" => "Agents and groups",
         "管理智能体和群聊" => "Manage agents and groups",

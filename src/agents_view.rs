@@ -1128,6 +1128,69 @@ impl Desktop {
         )
     }
 
+    fn room_file_view(
+        &self,
+        room: &Room,
+        event: &crate::app::agents::RoomEvent,
+        file: &crate::app::group_files::RoomFile,
+        scope: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let download = self.agents.methods.contains("groups.attachment.download")
+            && !event.event_id.is_empty();
+        let previews = self.agents.feeds.get(&room.id).map(|f| &f.previews);
+        let image = previews.and_then(|p| p.images.get(&file.attachment_id));
+        let preview = file.kind == "image" && download && image.is_none();
+        let source = (room.id.clone(), event.event_id.clone(), file.clone());
+        let save = source.clone();
+        let key = format!("{scope}-{}-{}", event.seq, file.attachment_id);
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .items_start()
+            .children(image.map(|(image, _)| {
+                div()
+                    .w(px(220.))
+                    .h(px(144.))
+                    .rounded(px(5.))
+                    .overflow_hidden()
+                    .child(crate::app::media_view::image_on_checkerboard(image.clone()))
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .min_w_0()
+                    .child(super::file_chip(file.name.clone().into()))
+                    .children(preview.then(|| {
+                        let ready = previews.is_none_or(|p| p.loading.is_none());
+                        action_button(
+                            SharedString::from(format!("preview-{key}")),
+                            tr("预览"),
+                            ready,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.load_room_preview(&source.0, Some((&source.1, &source.2)));
+                            cx.notify();
+                        }))
+                    }))
+                    .children(download.then(|| {
+                        control(SharedString::from(format!("save-{key}")), tr("下载")).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.save_room_file(
+                                    save.0.clone(),
+                                    save.1.clone(),
+                                    save.2.clone(),
+                                    cx,
+                                )
+                            }),
+                        )
+                    })),
+            )
+    }
+
     /// The main area for a group chat tab: header, settings, log.
     pub(super) fn room_main(&self, id: &str, window: &Window, cx: &mut Context<Self>) -> Div {
         let Some(room) = self.agents.room(id) else {
@@ -1311,6 +1374,10 @@ impl Desktop {
                         .pl_2()
                         .truncate()
                     });
+                let files = event
+                    .files
+                    .iter()
+                    .map(|f| self.room_file_view(room, event, f, "history", cx));
                 let row = row.group("room-message");
                 Some(match line {
                     Line::User(text) => row.py_1().child(
@@ -1323,13 +1390,10 @@ impl Desktop {
                             .border_color(rgb(USER_MESSAGE_BORDER))
                             .line_height((message_size * 1.3).max(px(19.)))
                             .children(context)
-                            .child(super::markdown(
-                                id,
-                                text.clone().into(),
-                                true,
-                                message_size,
-                                window,
-                            ))
+                            .children(files)
+                            .children((!text.is_empty()).then(|| {
+                                super::markdown(id, text.clone().into(), true, message_size, window)
+                            }))
                             .children(reply),
                     ),
                     Line::Member { member, text } => row.py_1().child(
@@ -1360,6 +1424,7 @@ impl Desktop {
                                     .flex_col()
                                     .gap_1()
                                     .children(context)
+                                    .children(files)
                                     .children(
                                         tools
                                             .get(event.event_id.as_str())
@@ -1781,7 +1846,14 @@ impl Desktop {
     }
 
     /// The group chat's composer: the same box as a chat's, minus the tools.
-    pub(super) fn room_composer(&self, id: &str, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn room_composer(
+        &mut self,
+        id: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let files = self.draft_files();
+        self.prepare_draft_thumbnails(&files, cx);
         let feed = self.agents.feeds.get(id);
         let state = self.agents.states.get(id);
         let room = self.agents.room(id);
@@ -1886,13 +1958,15 @@ impl Desktop {
                 ),
             );
         }
-        let error = feed.and_then(|feed| feed.error.clone()).or_else(|| {
-            self.agents
-                .room_ui
-                .error
-                .clone()
-                .filter(|_| self.agents.room_ui.settings.is_none())
-        });
+        let error = feed
+            .and_then(|feed| feed.post_error.clone().or_else(|| feed.error.clone()))
+            .or_else(|| {
+                self.agents
+                    .room_ui
+                    .error
+                    .clone()
+                    .filter(|_| self.agents.room_ui.settings.is_none())
+            });
         if let Some(error) = error {
             stack = stack.child(
                 notice_card(DANGER)
@@ -1908,6 +1982,7 @@ impl Desktop {
                                     this.agents.feeds.get_mut(&this.agents.room_ui.room)
                                 {
                                     feed.error = None;
+                                    feed.post_error = None;
                                 }
                                 cx.notify();
                             })),
@@ -1971,7 +2046,12 @@ impl Desktop {
         }
         let focused = composer.read(cx).focus_handle(cx).is_focused(window);
         let has_text = !composer.read(cx).value().trim().is_empty();
-        let can_send = has_text && self.out.is_some();
+        let uploads = self.agents.methods.contains("groups.attachment.upload");
+        let editable = !sending && self.out.is_some();
+        let can_send = editable
+            && !self.clipboard_loading()
+            && (has_text || !files.is_empty())
+            && (files.is_empty() || uploads);
         let send = div()
             .id("room-send")
             .size(px(26.))
@@ -1994,32 +2074,42 @@ impl Desktop {
                 }
             }));
         let mention = self.room_mention_open(window, cx);
-        let input = div()
-            .key_context(if mention {
-                "HermesRoomComposer HermesCompletionOpen"
-            } else {
-                "HermesRoomComposer"
-            })
-            .on_action(cx.listener(|this, _: &crate::PreviousCompletion, _, cx| {
-                this.move_room_mention(true, cx)
-            }))
-            .on_action(cx.listener(|this, _: &crate::NextCompletion, _, cx| {
-                this.move_room_mention(false, cx)
-            }))
-            .on_action(cx.listener(|this, _: &crate::AcceptCompletion, window, cx| {
-                this.choose_room_mention(None, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &crate::CloseCompletion, _, cx| {
-                this.dismiss_room_mention(cx)
-            }))
-            .child(
-                super::text_field(&composer)
-                    .appearance(false)
-                    .bordered(false)
-                    .bg(gpui::transparent_black())
-                    .px_1()
-                    .disabled(self.out.is_none()),
-            );
+        let input =
+            div()
+                .when(uploads && editable, |input| {
+                    input.capture_action(cx.listener(
+                        |this, _: &gpui_component::input::Paste, window, cx| {
+                            this.paste_composer(true, window, cx)
+                        },
+                    ))
+                })
+                .key_context(if mention {
+                    "HermesRoomComposer HermesCompletionOpen"
+                } else {
+                    "HermesRoomComposer"
+                })
+                .on_action(cx.listener(|this, _: &crate::PreviousCompletion, _, cx| {
+                    this.move_room_mention(true, cx)
+                }))
+                .on_action(cx.listener(|this, _: &crate::NextCompletion, _, cx| {
+                    this.move_room_mention(false, cx)
+                }))
+                .on_action(
+                    cx.listener(|this, _: &crate::AcceptCompletion, window, cx| {
+                        this.choose_room_mention(None, window, cx)
+                    }),
+                )
+                .on_action(cx.listener(|this, _: &crate::CloseCompletion, _, cx| {
+                    this.dismiss_room_mention(cx)
+                }))
+                .child(
+                    super::text_field(&composer)
+                        .appearance(false)
+                        .bordered(false)
+                        .bg(gpui::transparent_black())
+                        .px_1()
+                        .disabled(!editable),
+                );
         let popup = mention.then(|| {
             let state = &self.agents.room_ui.mention;
             let rows = state.rows.iter().enumerate().map(|(index, (tag, title))| {
@@ -2042,30 +2132,47 @@ impl Desktop {
                 rows,
             )
         });
-        stack = stack.child(div().w_full().relative().children(popup).child(
-            panel()
-                .w_full()
-                .rounded(px(6.))
-                .bg(crate::theme::composer(0xf9f9fb).alpha(0.93))
-                .border_color(rgb(if focused { ACCENT } else { LINE }))
-                .when(crate::ambience::enabled(), |panel| {
-                    crate::ambience::panel(panel, crate::ambience::PANEL_CORNERS, true)
-                        .border_color(crate::ambience::edge(focused))
-                })
-                .overflow_hidden()
-                .child(
-                    div()
-                        .min_h(px(35.))
-                        .px_2()
-                        .py(px(4.))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .child(div().flex_1().min_w_0().child(input))
-                        .children(sending.then(|| quiet(tr("发送中…"))))
-                        .child(send),
-                ),
-        ));
+        stack = stack.child(
+            div().w_full().relative().children(popup).child(
+                panel()
+                    .id("room-composer-panel")
+                    .when(uploads && editable, |panel| {
+                        panel
+                            .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
+                                style.border_color(rgb(ACCENT))
+                            })
+                            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                                this.drop_files(paths.paths(), cx)
+                            }))
+                    })
+                    .children(
+                        (!files.is_empty())
+                            .then(|| self.draft_attachments(&files, None, editable, cx)),
+                    )
+                    .w_full()
+                    .rounded(px(6.))
+                    .bg(crate::theme::composer(0xf9f9fb).alpha(0.93))
+                    .border_color(rgb(if focused { ACCENT } else { LINE }))
+                    .when(crate::ambience::enabled(), |panel| {
+                        crate::ambience::panel(panel, crate::ambience::PANEL_CORNERS, true)
+                            .border_color(crate::ambience::edge(focused))
+                    })
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .min_h(px(35.))
+                            .px_2()
+                            .py(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .children(uploads.then(|| self.composer_tools(editable, cx)))
+                            .child(div().flex_1().min_w_0().child(input))
+                            .children(sending.then(|| quiet(tr("发送中…"))))
+                            .child(send),
+                    ),
+            ),
+        );
         div()
             .w_full()
             .flex_none()

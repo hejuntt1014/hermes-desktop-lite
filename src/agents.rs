@@ -28,6 +28,7 @@ use serde_json::{Map, Value, json};
 
 use crate::session::{Summary, string};
 
+use super::group_files::{Download, Previews, RoomFile, RoomPost};
 use super::{Call, Desktop, rpc_error};
 
 pub(super) const BOT_CHAT_TITLE: &str = "Bot Chat";
@@ -509,6 +510,7 @@ pub(super) enum Line {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct RoomEvent {
+    pub files: Vec<RoomFile>,
     pub seq: u64,
     pub kind: String,
     pub line: Option<Line>,
@@ -608,7 +610,14 @@ impl RoomEvent {
             Line::Member { member, text } => (member.clone(), text),
             _ => return None,
         };
-        let quote = text.trim().lines().next()?.chars().take(160).collect();
+        let quote = text
+            .trim()
+            .lines()
+            .next()
+            .or_else(|| self.files.first().map(|f| f.name.as_str()))?
+            .chars()
+            .take(160)
+            .collect();
         (!self.thread.is_empty()).then(|| RoomReply {
             thread: self.thread.clone(),
             author,
@@ -714,6 +723,12 @@ impl RoomEvent {
             .flatten();
         Some(Self {
             seq,
+            files: payload["attachments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(RoomFile::parse)
+                .collect(),
             kind,
             line,
             member,
@@ -1087,6 +1102,8 @@ pub(super) fn room_members(picked: &[&Agent], hermes_taken: bool) -> Vec<Value> 
 
 #[derive(Default)]
 pub(super) struct Feed {
+    pub previews: Previews,
+    pub post_error: Option<SharedString>,
     pub reply: Option<RoomReply>,
     pub events: Vec<RoomEvent>,
     pub cursor: u64,
@@ -1392,7 +1409,9 @@ pub(super) enum AgentCall {
     RoomCreate(String),
     Members(String),
     Log(String),
-    Send(String),
+    Upload(Box<RoomPost>),
+    Download(Box<Download>),
+    Send(Box<RoomPost>),
     RoomAction(String),
     State(String),
     Context(String),
@@ -1760,17 +1779,46 @@ impl Desktop {
                 }
                 if again {
                     self.fetch_room_log(&id);
+                } else {
+                    self.load_room_preview(&id, None);
                 }
                 cx.notify();
             }
-            AgentCall::Send(id) => {
-                if let Some(feed) = self.agents.feeds.get_mut(&id) {
-                    feed.sending = feed.sending.saturating_sub(1);
-                    if let Some(error) = error {
-                        feed.error = Some(rpc_error(error).into());
+            AgentCall::Download(download) => self.room_downloaded(*download, response, error, cx),
+            AgentCall::Upload(mut post) => {
+                if let Some(error) = error {
+                    self.post_failed(&post.room, rpc_error(error), cx);
+                } else if let Some(file) = RoomFile::parse(response) {
+                    post.manifest.push(file);
+                    self.continue_post(*post, cx);
+                } else {
+                    self.post_failed(&post.room, tr("无法读取附件").into(), cx);
+                }
+            }
+            AgentCall::Send(post) => {
+                if let Some(error) = error {
+                    self.post_failed(&post.room, rpc_error(error), cx);
+                } else {
+                    if let Some(feed) = self.agents.feeds.get_mut(&post.room) {
+                        feed.sending = 0;
+                        feed.reply = None;
+                    }
+                    if self.agents.room_ui.room == post.room
+                        && let Some(input) = self.agents.room_ui.composer.clone()
+                        && let Some(window) = window
+                        && input.read(cx).value().trim() == post.text
+                    {
+                        input.update(cx, |field, cx| field.set_value("", window, cx));
+                    }
+                    if let Some(files) = self.workspace_mut().draft_files.get_mut(&post.key) {
+                        files.retain(|path| !post.files.contains(path));
+                        if files.is_empty() {
+                            self.workspace_mut().draft_files.remove(&post.key);
+                        }
+                        self.persist(cx);
                     }
                 }
-                self.fetch_room_log(&id);
+                self.fetch_room_log(&post.room);
                 cx.notify();
             }
             AgentCall::Members(id) => {
@@ -2616,27 +2664,38 @@ impl Desktop {
             return;
         }
         let text = composer.read(cx).value().trim().to_owned();
-        if text.is_empty() {
+        let files = self.draft_files();
+        if (text.is_empty() && files.is_empty())
+            || self.clipboard_loading()
+            || (!files.is_empty() && !self.agents.methods.contains("groups.attachment.upload"))
+            || self.out.is_none()
+        {
+            return;
+        }
+        let key = self.key();
+        let feed = self.agents.feeds.entry(id.clone()).or_default();
+        if feed.sending > 0 {
             return;
         }
         let event = uuid::Uuid::new_v4().simple().to_string();
-        let thread = self
-            .agents
-            .feeds
-            .get(&id)
-            .and_then(|f| f.reply.as_ref())
-            .map_or(&event, |r| &r.thread);
-        let sent = self.call(
-            "groups.send",
-            json!({"room_id": id, "event_id": event, "payload": {"text": text, "thread_id": thread}}),
-            Call::Agents(AgentCall::Send(id.clone())),
+        let thread = feed
+            .reply
+            .as_ref()
+            .map_or_else(|| event.clone(), |r| r.thread.clone());
+        feed.sending = 1;
+        feed.post_error = None;
+        self.continue_post(
+            RoomPost {
+                room: id,
+                key,
+                text,
+                id: event,
+                thread,
+                files,
+                manifest: Vec::new(),
+            },
+            cx,
         );
-        if sent {
-            let feed = self.agents.feeds.entry(id).or_default();
-            feed.sending += 1;
-            feed.reply = None;
-            composer.update(cx, |field, cx| field.set_value("", window, cx));
-        }
         cx.notify();
     }
 

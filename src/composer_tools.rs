@@ -19,6 +19,7 @@ impl Desktop {
     ) -> impl IntoElement + use<> {
         let desktop = cx.entity().downgrade();
         let online = self.out.is_some();
+        let room = self.active_room().is_some();
         let can_reference = online && self.active_workspace_scope().is_some();
         Button::new("composer-tools")
             .ghost()
@@ -26,10 +27,15 @@ impl Desktop {
             .size(px(24.))
             .p_0()
             .disabled(!may_edit_files)
-            .tooltip(tr("添加附件或引用"))
+            .tooltip(if room {
+                tr("添加附件")
+            } else {
+                tr("添加附件或引用")
+            })
             .child(svg_symbol(icons::PLUS, 13., MUTED))
             .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
-                menu.min_w(px(220.))
+                let menu = menu
+                    .min_w(px(220.))
                     .label(tr("附件"))
                     .item(menu_item(
                         &desktop,
@@ -44,8 +50,17 @@ impl Desktop {
                         icons::CLIPBOARD,
                         true,
                         |this, _, cx| this.paste_clipboard_image(cx),
-                    ))
-                    .separator()
+                    ));
+                if room {
+                    return menu.item(menu_item(
+                        &desktop,
+                        tr("粘贴文件"),
+                        icons::FILE_TEXT,
+                        true,
+                        |this, _, cx| this.paste_room_files(cx),
+                    ));
+                }
+                menu.separator()
                     .label(tr("工作区引用"))
                     .item(menu_item(
                         &desktop,

@@ -116,6 +116,8 @@ mod agents;
 mod cron_inbox;
 #[path = "cron_tasks.rs"]
 mod cron_tasks;
+#[path = "group_files.rs"]
+mod group_files;
 #[path = "stage.rs"]
 mod stage;
 pub(crate) use stage::Stage;

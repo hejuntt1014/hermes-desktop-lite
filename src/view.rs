@@ -2056,6 +2056,134 @@ impl Desktop {
         )
     }
 
+    fn draft_attachments(
+        &self,
+        files: &[std::path::PathBuf],
+        upload: Option<&crate::upload_progress::Display>,
+        may_edit_files: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        div()
+            .id("draft-attachments")
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .max_h(px(88.))
+            .overflow_y_scroll()
+            .px_2()
+            .pt_2()
+            .children(upload.filter(|upload| !files.contains(&upload.path)).map(|upload| upload_card(upload, cx)))
+            .children(files.iter().enumerate().map(|(index, path)| {
+                if let Some(upload) = upload.filter(|upload| &upload.path == path) {
+                    return upload_card(upload, cx).into_any_element();
+                }
+                let name = file_name(path);
+                let draft_session = self.selected.as_ref().and_then(|key| self.sessions.get(key));
+                let upload_error = draft_session.and_then(|session| session.draft_upload_errors.get(path));
+                let staged = draft_session.is_some_and(|session| session.staged_draft_files.contains_key(path));
+                let tooltip = SharedString::from(upload_error.cloned().unwrap_or_else(|| name.clone()));
+                let picture = is_image_file(path);
+                let thumbnail = self.media.draft_thumbnail(path);
+                let path = path.clone();
+                let chip = if picture {
+                    let image_path = path.clone();
+                    div().relative().flex_none().child(
+                        Button::new("preview-draft-image")
+                            .ghost()
+                            .compact()
+                            .h(px(38.))
+                            .pl(px(4.))
+                            .pr(px(if may_edit_files { 21. } else { 8. }))
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(rgb(0xdce4ef))
+                            .bg(rgba(0xffffffbb))
+                            .hover(|button| button.bg(rgb(0xecf3ff)).border_color(rgb(0xc8daf6)))
+                            .cursor_pointer()
+                            .when(!self.media.is_open(), |button| {
+                                button.tooltip(crate::i18n::format_text!(
+                                    "预览图片 · {name}",
+                                    "Preview image · {name}"
+                                ))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .w(px(37.))
+                                            .h(px(28.))
+                                            .flex_none()
+                                            .rounded(px(4.))
+                                            .bg(rgb(0xf0f3f8))
+                                            .overflow_hidden()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(if let Some(thumbnail) = thumbnail {
+                                                super::media_view::image_on_checkerboard(thumbnail)
+                                                    .into_any_element()
+                                            } else {
+                                                symbol(icons::PHOTO, 15.).into_any_element()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .max_w(px(139.))
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .text_color(ink(SECONDARY))
+                                            .child(name),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_draft_image(image_path.clone(), window, cx);
+                            })),
+                    )
+                } else {
+                    file_chip(name.into())
+                        .when(staged, |chip| chip.child(svg_symbol(icons::TASK_CHECK, 10., MUTED)))
+                        .children(upload_error.map(|_| div().flex_none().text_color(ink(DANGER)).child(tr("上传失败，发送时重试"))))
+                };
+                chip.id(("draft-file", index))
+                    .when(!picture, |chip| {
+                        chip.tooltip(move |window, cx| {
+                            Tooltip::new(tooltip.clone()).build(window, cx)
+                        })
+                    })
+                    .when(may_edit_files, |chip| {
+                        chip.child(
+                            div()
+                                .id("remove-file")
+                                .size(px(18.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(3.))
+                                .cursor_pointer()
+                                .when(picture, |button| {
+                                    button
+                                        .absolute()
+                                        .top(px(3.))
+                                        .right(px(3.))
+                                        .rounded_full()
+                                        .bg(rgba(0xffffffea))
+                                })
+                                .hover(|style| style.bg(rgb(0xdee7f5)))
+                                .child(svg_symbol(icons::TAB_CLOSE, 8., MUTED))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_file(&path, cx);
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            }))
+    }
+
     fn composer_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
         let session = self
@@ -2274,125 +2402,7 @@ impl Desktop {
         let upload = self.selected.as_ref()
             .and_then(|key| self.sessions.get(key)?.upload.as_ref())
             .filter(|upload| upload.started.elapsed() >= std::time::Duration::from_millis(180));
-        let attachments = div()
-            .id("draft-attachments")
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .items_center()
-            .max_h(px(88.))
-            .overflow_y_scroll()
-            .px_2()
-            .pt_2()
-            .children(upload.filter(|upload| !files.contains(&upload.path)).map(|upload| upload_card(upload, cx)))
-            .children(files.iter().enumerate().map(|(index, path)| {
-                if let Some(upload) = upload.filter(|upload| &upload.path == path) {
-                    return upload_card(upload, cx).into_any_element();
-                }
-                let name = file_name(path);
-                let draft_session = self.selected.as_ref().and_then(|key| self.sessions.get(key));
-                let upload_error = draft_session.and_then(|session| session.draft_upload_errors.get(path));
-                let staged = draft_session.is_some_and(|session| session.staged_draft_files.contains_key(path));
-                let tooltip = SharedString::from(upload_error.cloned().unwrap_or_else(|| name.clone()));
-                let picture = is_image_file(path);
-                let thumbnail = self.media.draft_thumbnail(path);
-                let path = path.clone();
-                let chip = if picture {
-                    let image_path = path.clone();
-                    div().relative().flex_none().child(
-                        Button::new("preview-draft-image")
-                            .ghost()
-                            .compact()
-                            .h(px(38.))
-                            .pl(px(4.))
-                            .pr(px(if may_edit_files { 21. } else { 8. }))
-                            .rounded(px(7.))
-                            .border_1()
-                            .border_color(rgb(0xdce4ef))
-                            .bg(rgba(0xffffffbb))
-                            .hover(|button| button.bg(rgb(0xecf3ff)).border_color(rgb(0xc8daf6)))
-                            .cursor_pointer()
-                            .when(!self.media.is_open(), |button| {
-                                button.tooltip(crate::i18n::format_text!(
-                                    "预览图片 · {name}",
-                                    "Preview image · {name}"
-                                ))
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .w(px(37.))
-                                            .h(px(28.))
-                                            .flex_none()
-                                            .rounded(px(4.))
-                                            .bg(rgb(0xf0f3f8))
-                                            .overflow_hidden()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(if let Some(thumbnail) = thumbnail {
-                                                super::media_view::image_on_checkerboard(thumbnail)
-                                                    .into_any_element()
-                                            } else {
-                                                symbol(icons::PHOTO, 15.).into_any_element()
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .max_w(px(139.))
-                                            .truncate()
-                                            .text_size(px(11.))
-                                            .text_color(ink(SECONDARY))
-                                            .child(name),
-                                    ),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_draft_image(image_path.clone(), window, cx);
-                            })),
-                    )
-                } else {
-                    file_chip(name.into())
-                        .when(staged, |chip| chip.child(svg_symbol(icons::TASK_CHECK, 10., MUTED)))
-                        .children(upload_error.map(|_| div().flex_none().text_color(ink(DANGER)).child(tr("上传失败，发送时重试"))))
-                };
-                chip.id(("draft-file", index))
-                    .when(!picture, |chip| {
-                        chip.tooltip(move |window, cx| {
-                            Tooltip::new(tooltip.clone()).build(window, cx)
-                        })
-                    })
-                    .when(may_edit_files, |chip| {
-                        chip.child(
-                            div()
-                                .id("remove-file")
-                                .size(px(18.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(3.))
-                                .cursor_pointer()
-                                .when(picture, |button| {
-                                    button
-                                        .absolute()
-                                        .top(px(3.))
-                                        .right(px(3.))
-                                        .rounded_full()
-                                        .bg(rgba(0xffffffea))
-                                })
-                                .hover(|style| style.bg(rgb(0xdee7f5)))
-                                .child(svg_symbol(icons::TAB_CLOSE, 8., MUTED))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.remove_file(&path, cx);
-                                })),
-                        )
-                    })
-                    .into_any_element()
-            }));
+        let attachments = self.draft_attachments(&files, upload, may_edit_files, cx);
         let label = if stop_only {
             tr("停止")
         } else if pasting {
