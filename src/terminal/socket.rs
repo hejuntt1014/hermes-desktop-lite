@@ -1,3 +1,4 @@
+use super::{Command, Event, Size, Status};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::time::Duration;
@@ -11,36 +12,8 @@ use url::Url;
 use crate::gateway::Gateway;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-type Size = (usize, usize);
 const TIMEOUT: Duration = Duration::from_secs(30);
 const META: &str = "\0HERMES_TERMINAL_META:";
-
-pub(super) enum Command {
-    Input(String),
-    Resize(Size),
-    Retry(Size),
-}
-
-pub(super) enum Event {
-    Ready {
-        shell: String,
-        cwd: String,
-        trimmed: bool,
-    },
-    Output(Vec<u8>, bool),
-    Stopped(Status),
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Status {
-    Connecting,
-    Live,
-    Disconnected,
-    Exited,
-    Busy,
-    Denied,
-    Superseded,
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

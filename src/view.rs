@@ -1212,11 +1212,16 @@ impl Desktop {
                 )
             })
             .when(!connecting && self.terminal_available(), |bar| {
+                let label = if self.gateway.as_ref().is_some_and(|gateway| gateway.is_local()) {
+                    tr("本地终端")
+                } else {
+                    tr("网关终端")
+                };
                 bar.child(
                     chrome("title-terminal", svg_symbol(icons::TERMINAL, 16., MUTED))
-                        .aria_label(tr("网关终端"))
+                        .aria_label(label)
                         .when(self.terminal_open(), |button| button.bg(rgb(SELECTED)))
-                        .tooltip(|window, cx| Tooltip::new(tr("网关终端")).build(window, cx))
+                        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx))),
                 )
             })

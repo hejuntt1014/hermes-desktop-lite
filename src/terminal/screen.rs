@@ -170,6 +170,7 @@ impl Render for Tab {
         let status = match self.status {
             Status::Live => None,
             Status::Connecting => Some(tr("正在连接")),
+            Status::StartFailed => Some(tr("无法启动本地终端")),
             Status::Exited => Some(tr("终端已退出或过期")),
             Status::Busy => Some(tr("终端数量已达上限")),
             Status::Denied => Some(tr("网关拒绝了终端连接")),

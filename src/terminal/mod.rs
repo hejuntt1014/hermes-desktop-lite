@@ -1,7 +1,9 @@
-//! Gateway-owned shells. Hiding the pane keeps its viewers alive. Removing
+//! Local PTYs and remote shells share a pane. Hiding it keeps tabs alive. Removing
 //! a tab or changing gateways drops its channels and disposes the shell.
 mod input;
+mod local;
 mod screen;
+mod shell;
 mod socket;
 
 use super::{
@@ -22,9 +24,38 @@ use gpui::{
 };
 use gpui_component::tooltip::Tooltip;
 use hermes_terminal::{Position, Terminal};
-use socket::{Command, Event, Host, Status};
 use std::{collections::HashMap, time::Duration};
 use tokio::sync::mpsc;
+
+type Size = (usize, usize);
+
+enum Command {
+    Input(String),
+    Resize(Size),
+    Retry(Size),
+}
+
+enum Event {
+    Ready {
+        shell: String,
+        cwd: String,
+        trimmed: bool,
+    },
+    Output(Vec<u8>, bool),
+    Stopped(Status),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Status {
+    Connecting,
+    StartFailed,
+    Live,
+    Disconnected,
+    Exited,
+    Busy,
+    Denied,
+    Superseded,
+}
 
 #[derive(Default)]
 pub(super) struct Terminals {
@@ -73,6 +104,7 @@ struct Tab {
     focus: FocusHandle,
     marked: String,
     _keys: Subscription,
+    _quit: Option<Subscription>,
     _output: Task<()>,
 }
 
@@ -81,7 +113,12 @@ impl Desktop {
         let Some(gateway) = self.gateway.clone() else {
             return;
         };
-        self.terminals.supported = false;
+        // Native local tickets cannot mint browser socket tickets.
+        self.terminals.probe = None;
+        self.terminals.supported = gateway.is_local();
+        if self.terminals.supported {
+            return;
+        }
         let fetch = self
             .runtime
             .spawn(async move { socket::ticket(&gateway).await.is_some() });
@@ -147,14 +184,15 @@ impl Desktop {
             .unwrap_or_default();
         let tabs = self.terminals.profiles.entry(profile.clone()).or_default();
         tabs.next += 1;
-        let host = Host {
-            gateway,
-            profile,
-            cwd,
-        };
         let (send, input) = mpsc::unbounded_channel();
         let (events, mut recv) = mpsc::channel(64);
-        self.runtime.spawn(host.run(input, events));
+        let local = if gateway.is_local() {
+            Some(self.runtime.spawn(local::run(cwd, input, events)))
+        } else {
+            let host = socket::Host { gateway, profile, cwd };
+            self.runtime.spawn(host.run(input, events));
+            None
+        };
         let desktop = cx.weak_entity();
         let tab = cx.new(|cx: &mut Context<Tab>| {
             let focus = cx.focus_handle();
@@ -202,6 +240,18 @@ impl Desktop {
                 focus,
                 marked: String::new(),
                 _keys: keys,
+                _quit: local.map(|task| {
+                    let mut task = Some(task);
+                    cx.on_app_quit(move |_, _| {
+                        let task = task.take();
+                        async move {
+                            if let Some(task) = task {
+                                task.abort();
+                                let _ = task.await;
+                            }
+                        }
+                    })
+                }),
                 _output: output,
             }
         });

@@ -1,5 +1,7 @@
 pub(super) fn translate(source: &str) -> &str {
     match source {
+        "本地终端" => "Local terminal",
+        "无法启动本地终端" => "Could not start the local terminal",
         "网关终端" => "Gateway terminal",
         "终端" => "Terminal",
         "新建终端" => "New terminal",
