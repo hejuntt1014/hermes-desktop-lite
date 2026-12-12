@@ -382,6 +382,16 @@ fn agent_menu(
     let Some(agent) = state.agents.agent(name) else {
         return menu;
     };
+    if state.can_duplicate_agent(agent) {
+        let source = name.to_owned();
+        menu = menu.item(menu_item(
+            desktop,
+            tr("复制智能体"),
+            icons::COPY,
+            true,
+            move |this, window, cx| this.duplicate_agent(&source, window, cx),
+        ));
+    }
     let pin = name.to_owned();
     menu = menu
         .min_w(px(160.))

@@ -401,9 +401,17 @@ impl Gateway {
 
     pub(crate) async fn save_workspace_file_progress(
         &self, path: &str, session: &str, profile: &str, destination: PathBuf,
+        progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<()> {
+        let response = self.workspace_file_response(reqwest::Method::GET, path, session, profile).await?;
+        Self::save_download(response, destination, progress).await
+    }
+
+    pub(crate) async fn save_download(
+        mut response: reqwest::Response,
+        destination: PathBuf,
         mut progress: impl FnMut(u64, Option<u64>),
     ) -> Result<()> {
-        let mut response = self.workspace_file_response(reqwest::Method::GET, path, session, profile).await?;
         if response.status() != StatusCode::OK {
             let status = response.status();
             return Err(anyhow::Error::new(HttpFailure { status, reason: None })
@@ -1480,6 +1488,25 @@ fn deleted_session_ids(id: &str, response: &Value) -> Result<Vec<String>> {
         tr("未收到网关确认")
     );
     Ok(ids)
+}
+
+#[cfg(test)]
+mod profile_ticket_tests {
+    use super::{NATIVE_HTTP, local_ticket_purpose};
+    use reqwest::Method;
+
+    #[test]
+    fn grants_depend_on_method_even_for_profiles_named_like_collection_routes() {
+        for method in [Method::PATCH, Method::DELETE] {
+            assert_eq!(
+                local_ticket_purpose(&method, "api/profiles/import"),
+                "native-profile-registry"
+            );
+        }
+        for path in ["api/profiles/import", "api/profiles/work/export", "api/profiles/work/export/download"] {
+            assert_eq!(local_ticket_purpose(&Method::POST, path), NATIVE_HTTP);
+        }
+    }
 }
 
 #[cfg(test)]

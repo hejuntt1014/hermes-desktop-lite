@@ -108,7 +108,7 @@ impl Desktop {
         cx.notify();
     }
 
-    fn forget_deleted_session(
+    pub(super) fn forget_deleted_session(
         &mut self,
         profile: &str,
         id: &str,

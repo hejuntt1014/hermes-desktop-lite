@@ -13,8 +13,9 @@ use gpui_component::{
     menu::{DropdownMenu, PopupMenuItem},
 };
 
-use crate::{
-    app::{profile_editor::NewProfile, profiles::Profile},
+use crate::app::{
+    profile_editor::{ProfileAction, ProfileForm},
+    profiles::Profile,
 };
 
 use super::{
@@ -50,8 +51,8 @@ impl Desktop {
                         .is_some_and(|model| model.id.to_lowercase().contains(&query))
             })
             .collect();
-        let content = if let Some(form) = self.profile_editor.create.as_ref() {
-            self.profile_create_form(form, cx)
+        let content = if let Some(form) = self.profile_editor.form.as_ref() {
+            self.profile_action_form(form, cx)
         } else {
             let selection = entries
                 .iter()
@@ -196,27 +197,7 @@ impl Desktop {
                                                     ),
                                                 ),
                                         )
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .border_t_1()
-                                                .border_color(rgb(LINE))
-                                                .p_2()
-                                                .child(
-                                                    control("new-profile", tr("新建档案"))
-                                                        .w_full()
-                                                        .justify_start()
-                                                        .gap_1()
-                                                        .child(svg_symbol(icons::PLUS, 13., MUTED))
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.start_profile_create(
-                                                                    window, cx,
-                                                                )
-                                                            },
-                                                        )),
-                                                ),
-                                        ),
+                                        .child(self.profile_creation_buttons(cx)),
                                 )
                                 .child(div().flex_1().min_w_0().min_h_0().child(content)),
                         ),
@@ -226,7 +207,7 @@ impl Desktop {
 
     fn profile_editor_row(&self, profile: &Profile, cx: &mut Context<Self>) -> Stateful<Div> {
         let name = profile.name.clone();
-        let selected = self.profile_editor.create.is_none() && name == self.profile_editor.selected;
+        let selected = self.profile_editor.form.is_none() && name == self.profile_editor.selected;
         div()
             .id(SharedString::from(format!("profile-editor-row-{name}")))
             .h(px(34.))
@@ -327,12 +308,36 @@ impl Desktop {
                             .is_default
                             .then(|| badge(tr("默认"), 0xe7efff, ACCENT)),
                     )
-                    .children(profile.has_env.then(|| badge(".env", 0xedf0f4, MUTED))),
+                    .children(profile.has_env.then(|| badge(".env", 0xedf0f4, MUTED)))
+                    .child(div().flex_1())
+                    .children(connected.then(|| self.profile_actions(cx))),
             )
             .children(
-                (!profile.path.is_empty())
-                    .then(|| muted(profile.path.clone()).font_family(crate::theme::code_family()).pt_1()),
+                self.profile_editor
+                    .notice
+                    .clone()
+                    .map(|text| muted(text).pt_2()),
             )
+            .children(self.profile_editor.exported.clone().map(|path| {
+                div()
+                    .pt_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(muted(tr("已导出到网关")))
+                    .child(muted(path.clone()).min_w_0().flex_1().truncate())
+                    .child(
+                        icon_button("copy-profile-path", icons::COPY, tr("复制压缩包路径"))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
+                            }),
+                    )
+            }))
+            .children((!profile.path.is_empty()).then(|| {
+                muted(profile.path.clone())
+                    .font_family(crate::theme::code_family())
+                    .pt_1()
+            }))
             .child(
                 div()
                     .pt_3()
@@ -579,11 +584,89 @@ impl Desktop {
         )
     }
 
-    fn profile_create_form(&self, form: &NewProfile, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn profile_creation_buttons(&self, cx: &mut Context<Self>) -> Div {
+        use ProfileAction::*;
+        let actions = [
+            (
+                Import,
+                "import-profile",
+                tr("导入配置档案"),
+                icons::FOLDER_OPEN,
+            ),
+            (Create, "new-profile", tr("新建档案"), icons::PLUS),
+        ];
+        div()
+            .flex_none()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .p_2()
+            .children(actions.into_iter().filter_map(|(action, id, title, icon)| {
+                self.profile_action_available(action).then(|| {
+                    control(id, title)
+                        .w_full()
+                        .justify_start()
+                        .gap_1()
+                        .child(svg_symbol(icon, 13., MUTED))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_profile_action(action, window, cx)
+                        }))
+                })
+            }))
+    }
+
+    fn profile_actions(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        use ProfileAction::*;
+        let desktop = cx.weak_entity();
+        let target = self.profile_editor.selected.clone();
+        let items: Vec<_> = [
+            (Rename, tr("重命名配置档案"), icons::RENAME),
+            (Export, tr("导出到网关"), icons::ARCHIVE),
+            (Download, tr("下载配置档案…"), icons::DOWNLOAD),
+            (Delete, tr("删除配置档案"), icons::TAB_CLOSE),
+        ]
+        .into_iter()
+        .filter(|(action, _, _)| self.profile_action_available(*action))
+        .collect();
+        div().flex_none().children((!items.is_empty()).then(|| {
+            Button::new("profile-actions")
+                .ghost()
+                .compact()
+                .size(px(23.))
+                .p_0()
+                .tooltip(tr("配置档案操作"))
+                .child(svg_symbol(icons::KEBAB, 14., MUTED))
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                    for &(action, label, icon) in &items {
+                        let target = target.clone();
+                        if action == Delete {
+                            menu = menu.separator();
+                        }
+                        menu = menu.item(super::tab_view::menu_item(
+                            &desktop,
+                            label,
+                            icon,
+                            true,
+                            move |this, window, cx| {
+                                if this.profile_editor.selected == target {
+                                    this.start_profile_action(action, window, cx);
+                                }
+                            },
+                        ));
+                    }
+                    menu
+                })
+        }))
+    }
+
+    fn profile_clone_source(
+        &self,
+        form: &ProfileForm,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let desktop = cx.entity().downgrade();
         let profiles = self.profiles.entries.clone();
         let source = form.source.clone().unwrap_or_else(|| tr("空白档案").into());
-        let choose_from = Button::new("profile-clone-source")
+        Button::new("profile-clone-source")
             .ghost()
             .compact()
             .disabled(form.busy)
@@ -608,11 +691,8 @@ impl Desktop {
                     let weak = desktop.clone();
                     menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
                         let _ = weak.update(cx, |this, cx| {
-                            if let Some(form) = this
-                                .profile_editor
-                                .create
-                                .as_mut()
-                                .filter(|form| !form.busy)
+                            if let Some(form) =
+                                this.profile_editor.form.as_mut().filter(|form| !form.busy)
                             {
                                 form.source.clone_from(&name);
                                 cx.notify();
@@ -621,69 +701,130 @@ impl Desktop {
                     }));
                 }
                 menu
-            });
+            })
+    }
+
+    fn profile_action_form(&self, form: &ProfileForm, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use ProfileAction::*;
+        let target = &form.target;
+        let (title, submit) = match form.action {
+            Create => (tr("新建配置档案"), tr("创建档案")),
+            Import => (tr("导入配置档案"), tr("导入配置档案")),
+            Delete => (tr("删除配置档案"), tr("删除")),
+            Rename => (tr("重命名配置档案"), tr("保存")),
+            Export => (tr("导出到网关"), tr("重试")),
+            Download => (tr("下载配置档案…"), tr("重试")),
+        };
+        let display_only = form.action == Rename && target == "default";
+        let can_submit = !form.busy
+            && self.out.is_some()
+            && (form.action != Delete || form.name.read(cx).value().trim() == target);
+        let hint = match form.action {
+            Delete => {
+                let warning = crate::i18n::format_text!(
+                    "将永久删除配置档案「{target}」及其智能体、会话、记忆和文件。此操作无法撤销。请输入「{target}」确认删除。",
+                    "This permanently deletes profile “{target}”, its agent, conversations, memories and files. This can’t be undone. Type “{target}” to confirm."
+                );
+                Some(error_line(warning.into()))
+            }
+            Rename if display_only => Some(muted(tr(
+                "默认配置档案只能修改显示名称，标识仍为 default。",
+            ))),
+            Rename => Some(muted(crate::i18n::format_text!(
+                "将更改配置档案「{target}」的标识和目录名称。",
+                "This changes the ID and directory name of profile “{target}”."
+            ))),
+            _ => None,
+        };
+        let field_label = if display_only {
+            tr("显示名称")
+        } else if form.action == Import {
+            tr("档案名称（留空则使用压缩包中的名称）")
+        } else {
+            tr("档案名称")
+        };
+        let submit = primary(
+            "submit-profile-action",
+            if form.busy {
+                tr("正在处理…")
+            } else {
+                submit
+            },
+            can_submit,
+        )
+        .when(form.action == Delete && can_submit, |button| {
+            button.bg(rgb(DANGER)).hover(|s| s.bg(rgb(DANGER)))
+        })
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if can_submit {
+                this.submit_profile_action(window, cx);
+            }
+        }));
+        let fields = div()
+            .max_w(px(390.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(ink(INK))
+                    .child(title),
+            )
+            .children(hint)
+            .children(form.archive.as_ref().map(|archive| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(muted(tr(
+                        "请选择可信的压缩包，路径必须在网关所在的机器上。",
+                    )))
+                    .child(super::text_field(archive).disabled(form.busy))
+            }))
+            .when(!matches!(form.action, Export | Download), |body| {
+                body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(muted(field_label))
+                        .child(super::text_field(&form.name).disabled(form.busy)),
+                )
+            })
+            .when(form.action == Create, |body| {
+                body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(muted(tr("复制自")))
+                        .child(self.profile_clone_source(form, cx)),
+                )
+            })
+            .children(form.error.clone().map(error_line))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .items_center()
+                    .gap_2()
+                    .when(!form.busy, |buttons| {
+                        buttons.child(control("cancel-profile-action", tr("取消")).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.escape_profile_editor(window, cx)
+                            }),
+                        ))
+                    })
+                    .child(submit),
+            );
         div()
-            .id("profile-create-content")
+            .id("profile-action-content")
             .size_full()
             .overflow_y_scroll()
             .p_4()
-            .child(
-                div()
-                    .max_w(px(390.))
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(ink(INK))
-                            .child(tr("新建配置档案")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(muted(tr("档案名称")))
-                            .child(crate::app::view::text_field(&form.name).disabled(form.busy)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(muted(tr("复制自")))
-                            .child(choose_from),
-                    )
-                    .children(form.error.clone().map(error_line))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .items_center()
-                            .gap_2()
-                            .child(control("cancel-profile-create", tr("取消")).on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.escape_profile_editor(window, cx)
-                                }),
-                            ))
-                            .child(
-                                primary(
-                                    "create-profile",
-                                    if form.busy {
-                                        tr("正在创建…")
-                                    } else {
-                                        tr("创建档案")
-                                    },
-                                    !form.busy && self.out.is_some(),
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| this.create_profile(window, cx),
-                                )),
-                            ),
-                    ),
-            )
+            .child(fields)
             .into_any_element()
     }
 }

@@ -33,6 +33,10 @@ impl UnreadSessions {
         *self = Self::default();
     }
 
+    pub(super) fn forget_profile(&mut self, name: &str) {
+        self.profiles.remove(name);
+    }
+
     pub(super) fn record(&mut self, profile: &str, id: &str, unread: bool) {
         self.profiles
             .entry(profile.to_owned())

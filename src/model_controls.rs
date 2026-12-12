@@ -308,6 +308,12 @@ pub(super) struct ModelControls {
 }
 
 impl ModelControls {
+    pub fn forget_profile(&mut self, name: &str) {
+        self.catalogs.remove(name);
+        self.menus.entries.retain(|scope, _| scope.profile != name);
+        self.menus.pending.retain(|scope, _| scope.profile != name);
+    }
+
     /// Refresh the default shown on draft tabs without switching live sessions.
     pub fn profile_default_changed(&mut self, profile: &str, choice: &ModelChoice) {
         let scope = MenuScope {

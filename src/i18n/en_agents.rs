@@ -65,6 +65,42 @@ pub(super) fn translate(source: &str) -> &str {
         "删除分组" => "Delete section",
         "只删除分组，保留其中的智能体。" => "The agents will stay on the list without a section.",
         "智能体列表保存失败，请刷新后重试" => "Couldn’t save the roster. Refresh and try again.",
+        "复制智能体" => "Duplicate agent",
+        "无法读取原智能体的头像" => "Could not read the original agent’s avatar",
+        "没有可用的副本名称" => "No available name for the copy",
+        "配置档案操作" => "Profile actions",
+        "无效的配置档案名称" => "Invalid profile name",
+        "重命名配置档案" => "Rename profile",
+        "删除配置档案" => "Delete profile",
+        "导入配置档案" => "Import profile",
+        "显示名称" => "Display name",
+        "默认配置档案只能修改显示名称，标识仍为 default。" => {
+            "Only the display name can change. The default profile keeps its ID, default."
+        }
+        "请输入显示名称" => "Enter a display name",
+        "请输入要删除的配置档案名称" => "Enter the name of the profile to delete",
+        "导出到网关" => "Export to gateway",
+        "下载配置档案…" => "Download profile…",
+        "已导出到网关" => "Exported to gateway",
+        "网关未返回配置档案压缩包" => "The gateway did not return a profile archive",
+        "请检查网关上的压缩包路径，并使用未被占用的档案名称。" => {
+            "Check the archive path on the gateway and choose an unused profile name."
+        }
+        "配置档案已下载" => "Profile downloaded",
+        "复制压缩包路径" => "Copy archive path",
+        "请输入网关上的压缩包路径" => "Enter the archive path on the gateway",
+        "网关上的 .tar.gz 文件路径" => "Path to a .tar.gz file on the gateway",
+        "请选择可信的压缩包，路径必须在网关所在的机器上。" => {
+            "Use a trusted archive on the machine running the gateway."
+        }
+        "档案名称（留空则使用压缩包中的名称）" => "Profile name (leave blank to use the archived name)",
+        "网关未确认配置档案操作" => "The gateway did not confirm the profile operation",
+        "当前网关不支持此操作" => "This gateway does not support this action",
+        "配置档案正在使用中，请稍后重试" => "Profile in use. Try again later.",
+        "请等 SOUL.md 加载完成并保存修改后再试。" => {
+            "Wait for SOUL.md to load and save any changes first."
+        }
+        "正在处理…" => "Working…",
         "新建智能体" => "New agent",
         "编辑智能体" => "Edit agent",
         "正在读取智能体设置…" => "Loading agent settings…",

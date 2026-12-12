@@ -33,6 +33,8 @@ use super::agent_config::{AgentConfig, ModelConfirmation};
 use super::group_files::{Download, Previews, RoomFile, RoomPost};
 use super::{Call, Desktop, rpc_error};
 
+#[path = "agent_duplicate.rs"]
+mod duplicate;
 #[path = "agent_roster.rs"]
 pub(super) mod roster;
 
@@ -1654,6 +1656,8 @@ pub(super) struct Agents {
     opening: HashSet<String>,
     pub panel: Panel,
     describe_unsupported: bool,
+    create_unsupported: bool,
+    assets_unsupported: bool,
     pub configure_unsupported: bool,
     pub groups_capable: Option<bool>,
     /// The gateway can run members' turns (rooms can be read without it).
@@ -1732,6 +1736,7 @@ impl Agents {
 
 pub(super) enum AgentCall {
     Roster,
+    Duplicate(Box<duplicate::Duplicate>),
     Organize,
     Avatar(String),
     SetAvatar(String),
@@ -1777,6 +1782,8 @@ impl Desktop {
     pub(super) fn agents_connected(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.agents.ready = false;
         self.agents.describe_unsupported = false;
+        self.agents.create_unsupported = false;
+        self.agents.assets_unsupported = false;
         self.agents.configure_unsupported = false;
         self.agents.groups_capable = None;
         self.agents.methods.clear();
@@ -1834,6 +1841,37 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(super) fn refresh_profile_rosters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_profiles(window, cx);
+        self.agents.organization.stale_poll |= self.agents.loading;
+        self.load_agents(cx);
+    }
+
+    pub(super) fn retire_agent_name(&mut self, old: &str, new: Option<&str>) {
+        self.agents.roster.retain(|agent| agent.name != old);
+        self.agents.avatar_requests.remove(old);
+        self.agents.avatars.remove(old);
+        self.agents.routines.remove(old);
+        if self.agents.soul_checked.remove(old)
+            && let Some(name) = new
+        {
+            self.agents.soul_checked.insert(name.to_owned());
+        }
+        self.agents.bot_chats.retain(|_, owner| {
+            if owner != old {
+                return true;
+            }
+            let Some(name) = new else { return false };
+            *owner = name.to_owned();
+            true
+        });
+        if matches!(&self.agents.panel.selection, Selection::Agent(name) if name == old) {
+            self.agents.panel.selection =
+                new.map_or(Selection::None, |name| Selection::Agent(name.to_owned()));
+            self.agents.panel.agent_form = None;
+        }
+    }
+
     pub(super) fn load_agents(&mut self, _cx: &mut Context<Self>) {
         if self.agents.loading || self.agents.organization.saving() || self.out.is_none() {
             return;
@@ -1875,6 +1913,8 @@ impl Desktop {
                 AgentCall::EditorDescribe(_) | AgentCall::Describe(_) | AgentCall::DefaultSoul => {
                     self.agents.describe_unsupported = true;
                 }
+                AgentCall::Create { .. } => self.agents.create_unsupported = true,
+                AgentCall::Avatar(_) | AgentCall::SetAvatar(_) => self.agents.assets_unsupported = true,
                 AgentCall::SaveEdit(..)
                 | AgentCall::Configure(_)
                 | AgentCall::Organize
@@ -1885,6 +1925,7 @@ impl Desktop {
             }
         }
         match call {
+            AgentCall::Duplicate(copy) => self.duplicate_reply(copy, response, error, window, cx),
             AgentCall::Organize => self.finish_roster_write(response, error, cx),
             AgentCall::Roster => {
                 self.agents.loading = false;
@@ -1947,8 +1988,12 @@ impl Desktop {
                 cx.spawn(async move |view, cx| {
                     if let Ok(Ok(image)) = job.await {
                         let _ = view.update(cx, |this, cx| {
-                            this.agents.avatars.insert(name, image);
-                            cx.notify();
+                            if this.agents.avatar_requests.contains(&name)
+                                && this.agents.agent(&name).is_some_and(|a| a.has_avatar)
+                            {
+                                this.agents.avatars.insert(name, image);
+                                cx.notify();
+                            }
                         });
                     }
                 })
@@ -2681,8 +2726,10 @@ impl Desktop {
                 })
                 .collect();
             let _ = view.update(cx, |this, cx| {
-                this.agents.routines.insert(name, routines);
-                cx.notify();
+                if this.agents.agent(&name).is_some() {
+                    this.agents.routines.insert(name, routines);
+                    cx.notify();
+                }
             });
         })
         .detach();

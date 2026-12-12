@@ -775,6 +775,8 @@ impl Desktop {
         let avatar_name = name.clone();
         let clear_name = name.clone();
         let hide_name = name.clone();
+        let profile_name = name.clone();
+        let copy_name = name.clone();
         let routine_name = name.clone();
         div()
             .size_full()
@@ -857,6 +859,20 @@ impl Desktop {
                                     }),
                                 )
                             }))
+                            .children(self.can_duplicate_agent(agent).then(|| {
+                                action_button("agent-duplicate", tr("复制智能体"), available)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.duplicate_agent(&copy_name, window, cx);
+                                    }))
+                            }))
+                            .child(action_button("agent-profile", tr("管理配置档案…"), available)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if available {
+                                        this.close_agents(window, cx);
+                                        this.open_profile_editor(window, cx);
+                                        this.select_profile_editor(profile_name.clone(), window, cx);
+                                    }
+                                })))
                             .child(
                                 action_button(
                                     "agent-avatar",
