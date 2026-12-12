@@ -1287,6 +1287,16 @@ impl Desktop {
                         }))
                 }))
                 .child(
+                    icon_button("room-overview", icons::LIST_DETAILS, tr("群聊概览"))
+                        .size(px(26.))
+                        .when(ui.overview, |b| b.bg(rgb(SELECTED)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let ui = &mut this.agents.room_ui;
+                            ui.overview = !ui.overview;
+                            cx.notify();
+                        })),
+                )
+                .child(
                     icon_button("room-settings", icons::SETTINGS, tr("群聊设置"))
                         .size(px(26.))
                         .when(settings_open, |button| button.bg(rgb(SELECTED)))
@@ -1520,7 +1530,153 @@ impl Desktop {
                     .as_ref()
                     .map(|settings| self.room_settings_view(room, state, settings, cx)),
             )
-            .child(log)
+            .child(if ui.overview {
+                let narrow = self.room_area_width(window) < 590.;
+                let overview = self.room_overview(room, events, state, &live, cx);
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .when(!narrow, |body| {
+                        body.child(log.min_w_0())
+                            .child(self.pane_divider(super::Pane::Overview, cx))
+                    })
+                    .child(
+                        overview
+                            .when(!narrow, |p| {
+                                p.w(px(self.overview_width(window))).flex_none()
+                            })
+                            .when(narrow, |p| p.flex_1()),
+                    )
+            } else {
+                div().flex().flex_col().flex_1().min_h_0().child(log)
+            })
+    }
+
+    fn room_overview(
+        &self,
+        room: &Room,
+        events: &[crate::app::agents::RoomEvent],
+        state: Option<&RoomState>,
+        live: &[String],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let pending = state.map_or(&[][..], |s| s.pending.as_slice());
+        let purpose = state
+            .map(|s| s.purpose.as_str())
+            .filter(|p| !p.is_empty())
+            .unwrap_or(tr("尚未设置用途"));
+        let mut sections = div()
+            .id("room-overview-list")
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_size(px(12.))
+            .text_color(ink(SECONDARY))
+            .child(caption(tr("用途")))
+            .child(div().flex_none().child(purpose.to_owned()))
+            .child(caption(tr("成员")).mt_2());
+        for member in &room.members {
+            let id = &member.member_id;
+            let waiting = pending.iter().any(|a| string(a, "member_id") == id);
+            let status = if waiting {
+                tr("需要你处理")
+            } else if live.contains(id) {
+                tr("工作中")
+            } else {
+                tr("空闲")
+            };
+            sections = sections.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .child(self.member_avatar(&member.profile, 22.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .child(room.member_label(id).unwrap_or_else(|| id.clone())),
+                    )
+                    .children(
+                        state
+                            .filter(|s| s.routing == "lead" && &s.lead == id)
+                            .map(|_| quiet(tr("负责人"))),
+                    )
+                    .child(quiet(status)),
+            );
+        }
+        sections = sections.child(counted_items(tr("待处理事项"), pending.len()));
+        for action in pending {
+            let name = room
+                .member_label(string(action, "member_id"))
+                .unwrap_or_else(|| room.name.clone());
+            let detail = if action["kind"] == "approval" {
+                tr("等待批准")
+            } else {
+                tr("需要你处理")
+            };
+            sections = sections.child(div().flex_none().child(format!("{name} · {detail}")));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (images, title) in [(true, tr("共享图片")), (false, tr("共享文件"))] {
+            let mut rows = Vec::new();
+            for event in events.iter().rev() {
+                for file in &event.files {
+                    if (file.kind == "image") == images && seen.insert(&file.attachment_id) {
+                        rows.push(
+                            self.room_file_view(room, event, file, "overview", cx)
+                                .flex_none(),
+                        );
+                    }
+                }
+            }
+            sections = sections
+                .child(counted_items(title, rows.len()))
+                .children(rows);
+        }
+        let links = crate::app::agents::shared_links(events);
+        sections = sections.child(counted_items(tr("共享链接"), links.len()));
+        for (index, link) in links.into_iter().enumerate() {
+            let url = link.to_owned();
+            sections = sections.child(
+                div()
+                    .id(("room-link", index))
+                    .flex_none()
+                    .truncate()
+                    .cursor_pointer()
+                    .text_color(ink(ACCENT))
+                    .hover(|s| s.underline())
+                    .child(url.clone())
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(rgb(super::CANVAS))
+            .child(
+                strip()
+                    .px_3()
+                    .child(div().flex_1().child(caption(tr("群聊概览"))))
+                    .child(
+                        icon_button("close-room-overview", icons::TAB_CLOSE, tr("关闭")).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.agents.room_ui.overview = false;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .child(sections)
     }
 
     fn disband_note(&self, id: &str, available: bool, cx: &mut Context<Self>) -> Div {
@@ -2219,6 +2375,17 @@ fn caption(text: &'static str) -> Div {
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(ink(MUTED))
         .child(text)
+}
+
+fn counted_items(label: &'static str, count: usize) -> Div {
+    div()
+        .mt_2()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .child(caption(label))
+        .child(quiet(count.to_string()))
 }
 
 fn counted(label: &'static str, used: usize, limit: usize) -> Div {

@@ -26,6 +26,7 @@ pub(super) fn workspace_dialog_size(window: &Window) -> gpui::Size<gpui::Pixels>
 pub(super) enum Pane {
     Sessions,
     Files,
+    Overview,
 }
 
 #[derive(Clone, Copy)]
@@ -123,10 +124,33 @@ impl Desktop {
         self.clamp_pane_width(Pane::Files, desired, window)
     }
 
+    pub(super) fn room_area_width(&self, window: &Window) -> f32 {
+        f32::from(window.viewport_size().width)
+            - if self.sidebar_open {
+                self.sidebar_width(window) + DIVIDER
+            } else {
+                0.
+            }
+    }
+
+    pub(super) fn overview_width(&self, window: &Window) -> f32 {
+        let width = self
+            .agents
+            .room_ui
+            .overview_width
+            .map(f32::from)
+            .unwrap_or(310.);
+        self.clamp_pane_width(Pane::Overview, width, window)
+    }
+
     fn clamp_pane_width(&self, pane: Pane, desired: f32, window: &Window) -> f32 {
         let available = f32::from(window.viewport_size().width);
         let (min, max) = match pane {
             Pane::Sessions => (180., (available - 305. - DIVIDER).clamp(180., 420.)),
+            Pane::Overview => (
+                260.,
+                (self.room_area_width(window) - 320. - DIVIDER).clamp(260., 460.),
+            ),
             Pane::Files => (
                 140.,
                 (f32::from(workspace_dialog_size(window).width) - 180. - DIVIDER).clamp(140., 490.),
@@ -139,6 +163,7 @@ impl Desktop {
         let dragging = self.pane_resize.is_some_and(|active| active.pane == pane);
         let (id, title) = match pane {
             Pane::Sessions => ("session-divider", tr("调整会话侧栏宽度，双击恢复默认")),
+            Pane::Overview => ("overview-divider", tr("调整群聊概览宽度，双击恢复默认")),
             Pane::Files => ("file-divider", tr("调整文件列表宽度，双击恢复默认")),
         };
         div()
@@ -166,6 +191,7 @@ impl Desktop {
                         this.pane_resize = None;
                         match pane {
                             Pane::Sessions => this.settings.display.sidebar_width = 237,
+                            Pane::Overview => this.agents.room_ui.overview_width = None,
                             Pane::Files => this.settings.display.file_list_width = None,
                         }
                         this.finish_pane_layout(pane, cx);
@@ -173,6 +199,7 @@ impl Desktop {
                     }
                     let width = match pane {
                         Pane::Sessions => this.sidebar_width(window),
+                        Pane::Overview => this.overview_width(window),
                         Pane::Files => this.file_list_width(window),
                     };
                     this.pane_resize = Some(PaneResize {
@@ -198,11 +225,21 @@ impl Desktop {
             self.finish_pane_resize(cx);
             return;
         }
-        let desired = resize.width + f32::from(event.position.x) - resize.start;
+        let delta = f32::from(event.position.x) - resize.start;
+        let desired = resize.width
+            + if resize.pane == Pane::Overview {
+                -delta
+            } else {
+                delta
+            };
         let width = self.clamp_pane_width(resize.pane, desired, window).round() as u16;
         let changed = match resize.pane {
             Pane::Sessions if self.settings.display.sidebar_width != width => {
                 self.settings.display.sidebar_width = width;
+                true
+            }
+            Pane::Overview if self.agents.room_ui.overview_width != Some(width) => {
+                self.agents.room_ui.overview_width = Some(width);
                 true
             }
             Pane::Files if self.settings.display.file_list_width != Some(width) => {

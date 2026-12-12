@@ -754,6 +754,27 @@ fn failure_text(error: &Value) -> String {
     }
 }
 
+/// Web links only. Local paths and other URI schemes are never launch targets.
+pub(super) fn shared_links(events: &[RoomEvent]) -> Vec<&str> {
+    static WEB: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"(?i)https?://[^\s<>()\[\]"']+"#).unwrap());
+    let mut seen = HashSet::new();
+    let mut links = Vec::new();
+    for event in events.iter().rev() {
+        if let Some(Line::User(text) | Line::Member { text, .. }) = &event.line {
+            for found in WEB.find_iter(text) {
+                let link = found
+                    .as_str()
+                    .trim_end_matches(['.', ',', ';', ':', '!', '?', '。', '，', '！', '）']);
+                if seen.insert(link) && url::Url::parse(link).is_ok_and(|u| u.has_host()) {
+                    links.push(link);
+                }
+            }
+        }
+    }
+    links
+}
+
 /// Members whose turn has started and not yet ended, in the order they started.
 pub(super) fn replying(events: &[RoomEvent]) -> Vec<String> {
     let mut live: Vec<String> = Vec::new();
@@ -1164,6 +1185,8 @@ impl Default for Panel {
 /// The group chat open in the main area: its composer and header controls.
 #[derive(Default)]
 pub(super) struct RoomUi {
+    pub overview: bool,
+    pub overview_width: Option<u16>,
     pub room: String,
     pub composer: Option<gpui::Entity<gpui_component::input::InputState>>,
     _composer_events: Vec<gpui::Subscription>,
@@ -3604,6 +3627,26 @@ mod tests {
         assert_eq!(quotes[&2].seq, 1);
         assert_eq!(quotes[&3].seq, 1);
         assert!(!quotes.contains_key(&4));
+    }
+
+    #[test]
+    fn shared_links_are_unique_web_urls_newest_first() {
+        let messages = [
+            event(
+                1,
+                "message.user",
+                json!({"text":"[docs](https://a.test/docs) file:///tmp/x"}),
+            ),
+            event(
+                2,
+                "message.member",
+                json!({"text":"http://b.test。 https://a.test/docs."}),
+            ),
+        ];
+        assert_eq!(
+            shared_links(&messages),
+            vec!["http://b.test", "https://a.test/docs"]
+        );
     }
 
     #[test]

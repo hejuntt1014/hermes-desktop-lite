@@ -13,6 +13,17 @@ pub(super) fn translate(source: &str) -> &str {
             "Use non-empty files up to 15 MB each and 25 MB in total"
         }
         "群聊一次最多发送 8 个附件" => "Send up to 8 attachments at a time in a group",
+        "群聊概览" => "Group overview",
+        "空闲" => "Idle",
+        "共享图片" => "Shared images",
+        "共享文件" => "Shared files",
+        "共享链接" => "Shared links",
+        "尚未设置用途" => "No purpose set",
+        "待处理事项" => "Pending decisions",
+        "等待批准" => "Awaiting approval",
+        "调整群聊概览宽度，双击恢复默认" => {
+            "Resize group overview, double-click to reset"
+        }
         "粘贴文件" => "Paste files",
         "剪贴板中没有文件路径" => "No file paths on the clipboard",
         "智能体" => "Agents",
