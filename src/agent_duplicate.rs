@@ -35,6 +35,11 @@ impl Duplicate {
         for key in ["chat", "created", "image", "groups", "group", "hidden"] {
             meta.remove(key);
         }
+        // Only a stored colour travels with the copy. Its automatic swatch
+        // belongs to the new profile name.
+        if agent.color.is_none() {
+            meta.remove("color");
+        }
         let avatar = agent
             .meta
             .get("image")
@@ -43,7 +48,6 @@ impl Duplicate {
             .map(str::to_owned);
         let mut meta = Value::Object(meta);
         meta["title"] = json!(format_text!("{title}（副本）", "{title} (copy)"));
-        meta["color"] = json!(color_text(agent.swatch()));
         meta["description"] = json!(agent.description);
         Self {
             source: agent.name.clone(),
@@ -193,10 +197,17 @@ impl Desktop {
         let name = copy.name;
         if created {
             self.agents.avatar_requests.remove(&name);
-            if self.agents.panel.selection == Selection::Agent(copy.source)
+            if self.agents.panel.open
+                && self.agents.panel.selection == Selection::Agent(copy.source.clone())
                 && self.agents.panel.agent_form.is_none()
             {
+                let fallback = self
+                    .agents
+                    .agent(&copy.source)
+                    .map(|agent| self.agents.detail_model(agent).to_owned())
+                    .unwrap_or_default();
                 self.agents.panel.selection = Selection::Agent(name.clone());
+                self.describe_agent_model(&name, fallback);
             }
         }
         if let Err(reason) = result {
@@ -233,6 +244,21 @@ mod tests {
             format!("{}-10", "a".repeat(61))
         );
         assert!(copy_name("test", |_| true).is_none());
+    }
+
+    #[test]
+    fn automatic_colour_stays_automatic_on_the_copy() {
+        let source = Agent::from_wire(&json!({"name":"default","is_default":true}), 0.).unwrap();
+        let mut copy = Duplicate::new(&source, "default-2".into());
+        assert!(
+            copy.advance(&json!({"ok":true,"name":"default-2"}))
+                .unwrap()
+        );
+        let (_, config) = copy.request();
+        assert!(config["ui_meta"][META_KEY].get("color").is_none());
+        let duplicate = Agent::from_wire(&config, 0.).unwrap();
+        assert_eq!(duplicate.color, None);
+        assert_ne!(duplicate.swatch(), source.swatch());
     }
 
     #[test]

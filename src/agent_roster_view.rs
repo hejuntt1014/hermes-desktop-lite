@@ -410,14 +410,15 @@ fn agent_menu(
         ));
     if state.agents.screens.supports_auto_open(name) {
         let profile = name.to_owned();
-        let target = desktop.clone();
         menu = menu.item(
-            PopupMenuItem::new(tr("自动打开屏幕"))
-                .checked(agent.screen_auto_open())
-                .on_click(move |_, _, cx| {
-                    let _ =
-                        target.update(cx, |this, cx| this.toggle_screen_auto_open(&profile, cx));
-                }),
+            menu_item(
+                desktop,
+                tr("自动打开屏幕"),
+                icons::DESKTOP,
+                true,
+                move |this, _, cx| this.toggle_screen_auto_open(&profile, cx),
+            )
+            .checked(agent.screen_auto_open()),
         );
     }
     menu = menu.separator().label(tr("移到分组"));

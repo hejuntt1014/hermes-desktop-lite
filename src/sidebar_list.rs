@@ -9,7 +9,7 @@ use gpui::{
     Context, Div, IntoElement, ListAlignment, ListOffset, ListSizingBehavior, ListState, div, list,
     prelude::*, px,
 };
-use gpui_component::scroll::Scrollbar;
+use gpui_component::{scroll::Scrollbar, tooltip::Tooltip};
 
 use super::projects_view::ProjectItem;
 use crate::session::Summary;
@@ -26,7 +26,6 @@ enum Item {
         pinned: bool,
     },
     Date(String),
-    EmptyPins,
     EmptySessions,
     Session {
         row: Summary,
@@ -46,7 +45,7 @@ impl Item {
                 a.id == b.id && a.profile == b.profile
             }
             (Self::More, Self::More) => true,
-            (Self::EmptyPins, Self::EmptyPins) | (Self::EmptySessions, Self::EmptySessions) => true,
+            (Self::EmptySessions, Self::EmptySessions) => true,
             _ => false,
         }
     }
@@ -217,6 +216,12 @@ impl Desktop {
                     desktop.project_row(item, now, entity.downgrade(), app.reduce_motion())
                 }
                 Item::Section { label, pinned } => div()
+                    .id(("session-section", index))
+                    .when(*pinned, |header| {
+                        header.tooltip(|window, cx| {
+                            Tooltip::new(tr("Shift + 单击置顶 · 拖动排序")).build(window, cx)
+                        })
+                    })
                     .h(px(26.))
                     .flex()
                     .items_center()
@@ -255,15 +260,6 @@ impl Desktop {
                     entity.downgrade(),
                     app.reduce_motion(),
                 ),
-                Item::EmptyPins => div()
-                    .py_1()
-                    .pl(px(27.))
-                    .pr_2()
-                    .text_size(px(11.))
-                    .line_height(px(16.))
-                    .text_color(ink(MUTED))
-                    .child(tr("Shift + 单击置顶 · 拖动排序"))
-                    .into_any_element(),
                 Item::EmptySessions => div()
                     .px_2()
                     .py_1()
@@ -368,7 +364,7 @@ fn project(
                     && (pinned || projects.is_none_or(|p| !p.filed.contains(&row.id)))
             })
             .collect();
-        if matching.is_empty() && (!ready || searching || archived) {
+        if matching.is_empty() && (pinned || !ready || searching || archived) {
             continue;
         }
         if !archived || searching {
@@ -384,11 +380,7 @@ fn project(
             });
         }
         if matching.is_empty() {
-            items.push(if pinned {
-                Item::EmptyPins
-            } else {
-                Item::EmptySessions
-            });
+            items.push(Item::EmptySessions);
             continue;
         }
         let mut entries = if searching {
@@ -447,4 +439,29 @@ fn project(
         }
     }
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_header_requires_a_pinned_session() {
+        let today = Local::now().date_naive();
+        let list = |rows: &[Summary]| project(rows, None, today, false, false, true, &[]);
+        let mut row = Summary::from_wire(&serde_json::json!({"id":"s"})).unwrap();
+        assert!(matches!(
+            list(&[]).as_slice(),
+            [Item::Section { pinned: false, .. }, Item::EmptySessions]
+        ));
+        assert!(matches!(
+            list(std::slice::from_ref(&row)).first(),
+            Some(Item::Section { pinned: false, .. })
+        ));
+        row.pinned = true;
+        assert!(matches!(
+            list(&[row]).as_slice(),
+            [Item::Section { pinned: true, .. }, Item::Session { .. }, ..]
+        ));
+    }
 }

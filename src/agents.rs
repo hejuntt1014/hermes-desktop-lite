@@ -144,7 +144,7 @@ impl Agent {
             },
             is_default: row["is_default"] == true,
             has_avatar: row["has_avatar"] == true,
-            model: string(row, "model").to_owned(),
+            model: string(row, "model").trim().to_owned(),
             provider: string(row, "provider").to_owned(),
             chat,
             chat_tip,
@@ -1475,6 +1475,8 @@ pub(super) struct RoomForm {
 pub(super) struct Panel {
     pub open: bool,
     pub selection: Selection,
+    // The selected profile and its resolved model when profiles.list has no pin.
+    detail_model: Option<(String, String)>,
     pub agent_form: Option<AgentForm>,
     pub room_form: Option<RoomForm>,
     pub busy: bool,
@@ -1486,6 +1488,7 @@ impl Default for Panel {
         Self {
             open: false,
             selection: Selection::None,
+            detail_model: None,
             agent_form: None,
             room_form: None,
             busy: false,
@@ -1700,6 +1703,22 @@ impl Agents {
         self.roster.iter().find(|agent| agent.name == name)
     }
 
+    pub fn detail_model<'a>(&'a self, agent: &'a Agent) -> &'a str {
+        if !agent.model.is_empty() {
+            return &agent.model;
+        }
+        if let Some((name, model)) = &self.panel.detail_model
+            && name == &agent.name
+            && !model.is_empty()
+        {
+            return model;
+        }
+        self.roster
+            .iter()
+            .find(|a| a.is_default)
+            .map_or("", |a| a.model.as_str())
+    }
+
     pub fn room(&self, id: &str) -> Option<&Room> {
         self.rooms.iter().find(|room| room.id == id)
     }
@@ -1754,6 +1773,7 @@ pub(super) enum AgentCall {
     SetAvatar(String),
     Configure(String),
     EditorDescribe(gpui::EntityId),
+    DetailModel(String),
     EditorModels(gpui::EntityId),
     SaveEdit(gpui::EntityId, Value),
     Create {
@@ -1794,6 +1814,7 @@ impl Desktop {
     pub(super) fn agents_connected(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.agents.ready = false;
         self.agents.describe_unsupported = false;
+        self.agents.panel.detail_model = None;
         self.agents.create_unsupported = false;
         self.agents.assets_unsupported = false;
         self.agents.configure_unsupported = false;
@@ -1932,7 +1953,10 @@ impl Desktop {
     ) {
         if error.is_some_and(|error| error["code"] == -32601) {
             match &call {
-                AgentCall::EditorDescribe(_) | AgentCall::Describe(_) | AgentCall::DefaultSoul => {
+                AgentCall::EditorDescribe(_)
+                | AgentCall::DetailModel(_)
+                | AgentCall::Describe(_)
+                | AgentCall::DefaultSoul => {
                     self.agents.describe_unsupported = true;
                 }
                 AgentCall::Create { .. } => self.agents.create_unsupported = true,
@@ -1998,7 +2022,7 @@ impl Desktop {
                             Call::Agents(AgentCall::Avatar(name)),
                         );
                     }
-                    self.refresh_agent_routines(cx);
+                    self.refresh_agent_details(cx);
                 }
                 cx.notify();
             }
@@ -2030,6 +2054,17 @@ impl Desktop {
             }
             AgentCall::EditorDescribe(id) => {
                 self.agent_config_snapshot(id, response, error, window, cx);
+            }
+            AgentCall::DetailModel(name) => {
+                let model = string(&response["model"], "default").trim();
+                if error.is_none()
+                    && !model.is_empty()
+                    && let Some((profile, value)) = &mut self.agents.panel.detail_model
+                    && *profile == name
+                {
+                    *value = model.to_owned();
+                    cx.notify();
+                }
             }
             AgentCall::EditorModels(id) => self.agent_model_options(id, response, cx),
             AgentCall::SaveEdit(id, patch) => {
@@ -2709,14 +2744,35 @@ impl Desktop {
             .collect()
     }
 
-    // ── Routines ────────────────────────────────────────────────────────
+    // ── Agent details ──────────────────────────────────────────────────
 
-    fn refresh_agent_routines(&mut self, cx: &mut Context<Self>) {
+    fn describe_agent_model(&mut self, name: &str, fallback: String) {
+        self.agents.panel.detail_model = Some((name.to_owned(), fallback));
+        if !self.agents.describe_unsupported {
+            self.call(
+                "profiles.describe",
+                json!({"name": name}),
+                Call::Agents(AgentCall::DetailModel(name.to_owned())),
+            );
+        }
+    }
+
+    fn refresh_agent_details(&mut self, cx: &mut Context<Self>) {
         let Selection::Agent(name) = self.agents.panel.selection.clone() else {
             return;
         };
         if !self.agents.panel.open {
             return;
+        }
+        // profiles.list reads the raw file. Resolve inherited settings with
+        // profiles.describe once per selection, even as the roster refreshes.
+        if self.agents.agent(&name).is_some_and(|a| a.model.is_empty()) {
+            let cached = self.agents.panel.detail_model.as_ref();
+            if cached.is_none_or(|(id, _)| id != &name) {
+                self.describe_agent_model(&name, String::new());
+            }
+        } else {
+            self.agents.panel.detail_model = None;
         }
         let Some(gateway) = self.gateway.clone() else {
             return;
@@ -2802,7 +2858,7 @@ impl Desktop {
             Selection::NewRoom => self.start_room_form(window, cx),
             other => {
                 self.agents.panel.selection = other;
-                self.refresh_agent_routines(cx);
+                self.refresh_agent_details(cx);
             }
         }
         self.workspace_focus.focus(window, cx);
@@ -2817,6 +2873,7 @@ impl Desktop {
             self.agents.screens.dismiss(profile, std::time::Instant::now());
         }
         self.agents.panel.open = false;
+        self.agents.panel.detail_model = None;
         self.agents.panel.agent_form = None;
         self.agents.panel.room_form = None;
         self.workspace_focus.focus(window, cx);
@@ -2828,7 +2885,7 @@ impl Desktop {
         self.agents.panel.agent_form = None;
         self.agents.panel.room_form = None;
         self.agents.panel.error = None;
-        self.refresh_agent_routines(cx);
+        self.refresh_agent_details(cx);
         cx.notify();
     }
 
@@ -4010,6 +4067,21 @@ mod tests {
         assert_eq!(patch["ui_meta_expected_revisions"]["hermes-bots"], 3);
         assert_eq!(patch["ui_meta"]["hermes-bots"]["title"], "Ops Desk");
         assert!(patch["ui_meta"]["hermes-bots"]["created"].is_i64());
+    }
+
+    #[test]
+    fn details_prefer_the_profiles_own_model_over_fallbacks() {
+        let mut agents = Agents::default();
+        let mut default = agent("default", None);
+        default.model = "gateway-default".into();
+        agents.roster.push(default);
+        let mut copy = agent("work-2", Some("Work (copy)"));
+        assert_eq!(agents.detail_model(&copy), "gateway-default");
+        agents.panel.detail_model = Some((copy.name.clone(), "inherited".into()));
+        assert_eq!(agents.detail_model(&copy), "inherited");
+        assert_eq!(agents.detail_model(&agent("other", None)), "gateway-default");
+        copy.model = "custom".into();
+        assert_eq!(agents.detail_model(&copy), "custom");
     }
 
     #[test]

@@ -782,8 +782,9 @@ impl Desktop {
         if agent.title != agent.name {
             subtitle.push_str(&format!(" · {}", agent.name));
         }
-        if !agent.model.is_empty() {
-            subtitle.push_str(&format!(" · {}", agent.model));
+        let model = self.agents.detail_model(agent);
+        if !model.is_empty() {
+            subtitle.push_str(&format!(" · {model}"));
         }
         let open_name = name.clone();
         let edit_name = name.clone();
@@ -1954,7 +1955,9 @@ impl Desktop {
                 Some(match line {
                     Line::User(text) => row.py_1().child(
                         div()
+                            .relative()
                             .px(px(super::MESSAGE_INSET))
+                            .when(reply.is_some(), |bubble| bubble.pr(px(60.)))
                             .py_2()
                             .rounded(px(4.))
                             .bg(rgb(USER_MESSAGE_BACKGROUND))
@@ -1973,7 +1976,7 @@ impl Desktop {
                             .children((!text.is_empty()).then(|| {
                                 super::markdown(id, text.clone().into(), true, message_size, window)
                             }))
-                            .children(reply),
+                            .children(reply.map(|button| button.absolute().top_1().right_1())),
                     ),
                     Line::Member { member, text } => row.py_1().child(
                         div()
