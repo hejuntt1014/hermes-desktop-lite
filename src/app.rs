@@ -75,6 +75,8 @@ mod settings_view;
 mod auto_archive;
 #[path = "mcp_panel.rs"]
 mod mcp_panel;
+#[path = "provider_panel.rs"]
+mod provider_panel;
 use settings_view::SettingsView;
 #[path = "palette.rs"]
 mod palette;
