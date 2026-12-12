@@ -11,8 +11,9 @@ use gpui::{
 };
 
 use crate::app::agents::{
-    Activity, Agent, COLORS, Line, MAX_MEMBERS, MIN_MEMBERS, NOTES_LIMIT, PURPOSE_LIMIT, Pause,
-    Room, RoomSettings, RoomState, RoomTools, Selection, handle, hermes_taken, paused_discussions, replying,
+    Activity, Agent, COLORS, Line, MAX_MEMBERS, MIN_MEMBERS, MemberPhase, NOTES_LIMIT,
+    PURPOSE_LIMIT, Pause, Room, RoomProgress, RoomSettings, RoomState, RoomTools, Selection,
+    handle, hermes_taken, paused_discussions,
 };
 use crate::session::string;
 use std::collections::HashMap;
@@ -1202,7 +1203,12 @@ impl Desktop {
         let feed = self.agents.feeds.get(&room.id);
         let events = feed.map_or(&[][..], |feed| feed.events.as_slice());
         let state = self.agents.states.get(&room.id);
-        let live = replying(events);
+        let progress = RoomProgress::read(
+            events,
+            state,
+            feed.and_then(|f| f.reply.as_ref()),
+            chrono::Utc::now().timestamp() as f64,
+        );
         let ui = &self.agents.room_ui;
         let available = self.out.is_some() && !ui.busy;
         let (stop_id, rename_id, disband_id, save_id, settings_id) = (
@@ -1277,15 +1283,17 @@ impl Desktop {
                     }),
                 ))
                 .child(title)
-                .children((!live.is_empty()).then(|| {
-                    icon_button("room-stop", icons::STOP, tr("停止回复"))
-                        .size(px(26.))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.out.is_some() {
-                                this.stop_room(&stop_id, cx)
-                            }
-                        }))
-                }))
+                .children(
+                    (progress.busy() || state.is_some_and(|s| s.working)).then(|| {
+                        icon_button("room-stop", icons::STOP, tr("停止回复"))
+                            .size(px(26.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.out.is_some() {
+                                    this.stop_room(&stop_id, cx)
+                                }
+                            }))
+                    }),
+                )
                 .child(
                     icon_button("room-overview", icons::LIST_DETAILS, tr("群聊概览"))
                         .size(px(26.))
@@ -1532,7 +1540,7 @@ impl Desktop {
             )
             .child(if ui.overview {
                 let narrow = self.room_area_width(window) < 590.;
-                let overview = self.room_overview(room, events, state, &live, cx);
+                let overview = self.room_overview(room, events, state, &progress, cx);
                 div()
                     .flex()
                     .flex_1()
@@ -1559,7 +1567,7 @@ impl Desktop {
         room: &Room,
         events: &[crate::app::agents::RoomEvent],
         state: Option<&RoomState>,
-        live: &[String],
+        progress: &RoomProgress,
         cx: &mut Context<Self>,
     ) -> Div {
         let pending = state.map_or(&[][..], |s| s.pending.as_slice());
@@ -1586,10 +1594,13 @@ impl Desktop {
             let waiting = pending.iter().any(|a| string(a, "member_id") == id);
             let status = if waiting {
                 tr("需要你处理")
-            } else if live.contains(id) {
-                tr("工作中")
             } else {
-                tr("空闲")
+                progress
+                    .members
+                    .get(id)
+                    .copied()
+                    .unwrap_or(MemberPhase::Idle)
+                    .label()
             };
             sections = sections.child(
                 div()
@@ -1611,6 +1622,31 @@ impl Desktop {
                     )
                     .child(quiet(status)),
             );
+        }
+        if let Some(state) = state {
+            let totals = [
+                ("queued", tr("排队中")),
+                ("running", tr("运行中")),
+                ("stopping", tr("正在停止")),
+                ("failed", tr("失败")),
+                ("settled", tr("已完成")),
+                ("cancelled", tr("已取消")),
+                ("indeterminate", tr("待确认")),
+            ]
+            .into_iter()
+            .filter_map(|(key, label)| {
+                state
+                    .counts
+                    .get(key)
+                    .filter(|n| **n > 0)
+                    .map(|count| format!("{label} {count}"))
+            })
+            .collect::<Vec<_>>();
+            if !totals.is_empty() {
+                sections = sections
+                    .child(caption(tr("任务统计")).mt_2())
+                    .child(quiet(totals.join(" · ")));
+            }
         }
         sections = sections.child(counted_items(tr("待处理事项"), pending.len()));
         for action in pending {
@@ -2013,7 +2049,12 @@ impl Desktop {
         let feed = self.agents.feeds.get(id);
         let state = self.agents.states.get(id);
         let room = self.agents.room(id);
-        let live = feed.map_or_else(Vec::new, |feed| replying(&feed.events));
+        let progress = RoomProgress::read(
+            feed.map_or(&[], |f| f.events.as_slice()),
+            state,
+            feed.and_then(|f| f.reply.as_ref()),
+            chrono::Utc::now().timestamp() as f64,
+        );
         let sending = feed.is_some_and(|feed| feed.sending > 0);
         let mut stack = div().w_full().flex().flex_col().gap_2();
         if let (Some(state), Some(room)) = (state, room) {
@@ -2145,25 +2186,35 @@ impl Desktop {
                     ),
             );
         }
-        if let Some(room) = room.filter(|_| !live.is_empty()) {
-            let names: Vec<String> = live
-                .iter()
-                .map(|member| room.member_label(member).unwrap_or_else(|| member.clone()))
-                .collect();
+        if let Some(room) = room.filter(|_| progress.busy() || state.is_some_and(|s| s.working)) {
+            let mut parts = Vec::new();
+            if let Some(round) = progress.round {
+                parts.push(match state.and_then(|s| s.max_rounds) {
+                    Some(max) => {
+                        crate::i18n::format_text!("第 {round}/{max} 轮", "Round {round}/{max}")
+                    }
+                    None => crate::i18n::format_text!("第 {round} 轮", "Round {round}"),
+                });
+            }
+            for member in &room.members {
+                let id = &member.member_id;
+                if let Some(phase) = progress.members.get(id).filter(|p| p.live()) {
+                    let name = room.member_label(id).unwrap_or_else(|| id.clone());
+                    parts.push(format!("{} · {}", name, phase.label()));
+                }
+            }
+            if parts.is_empty() {
+                parts.push(tr("工作中").to_owned())
+            }
             stack = stack.child(
                 div()
                     .px_1()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .text_size(px(11.5))
-                    .text_color(ink(MUTED))
                     .child(div().size(px(6.)).rounded_full().bg(rgb(ACCENT)))
-                    .child(crate::i18n::format_text!(
-                        "{} 正在回复…",
-                        "{} replying…",
-                        names.join(tr("、"))
-                    )),
+                    .children(parts.into_iter().map(quiet)),
             );
         }
         let Some(composer) = self

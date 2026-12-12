@@ -510,6 +510,7 @@ pub(super) enum Line {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct RoomEvent {
+    pub round: Option<u64>,
     pub files: Vec<RoomFile>,
     pub seq: u64,
     pub kind: String,
@@ -723,6 +724,7 @@ impl RoomEvent {
             .flatten();
         Some(Self {
             seq,
+            round: payload["round_index"].as_u64(),
             files: payload["attachments"]
                 .as_array()
                 .into_iter()
@@ -900,6 +902,9 @@ pub(super) fn paused_discussions(events: &[RoomEvent], max_continues: u64) -> Ha
 /// from `groups.state`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct RoomState {
+    pub counts: HashMap<String, u64>,
+    pub activity: Option<Vec<Value>>,
+    pub max_rounds: Option<u64>,
     pub purpose: String,
     pub notes: String,
     pub routing: String,
@@ -924,7 +929,21 @@ impl RoomState {
             notes: string(context, "notes").to_owned(),
             routing,
             lead: string(context, "lead_member_id").to_owned(),
-            working: driver["working"] == true,
+            working: driver["working"] == true
+                || driver["member_activity"]
+                    .as_array()
+                    .is_some_and(|rows| !rows.is_empty())
+                || ["queued", "running", "stopping"]
+                    .iter()
+                    .any(|&k| driver["counts"][k].as_u64().unwrap_or(0) > 0),
+            counts: driver["counts"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, n)| Some((key.clone(), n.as_u64()?)))
+                .collect(),
+            activity: driver["member_activity"].as_array().cloned(),
+            max_rounds: driver["max_rounds"].as_u64().filter(|n| *n > 0),
             pending: driver["pending_actions"]
                 .as_array()
                 .cloned()
@@ -955,6 +974,153 @@ impl RoomState {
 
     pub fn failed(&self) -> bool {
         self.last_error.is_some() || self.pending.iter().any(|action| action["kind"] == "retry")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MemberPhase {
+    Idle,
+    Queued,
+    Running,
+    Stalled,
+    Stopping,
+    Failed,
+    Settled,
+    Cancelled,
+    Unavailable,
+}
+
+impl MemberPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => tr("空闲"),
+            Self::Queued => tr("排队中"),
+            Self::Running => tr("运行中"),
+            Self::Stalled => tr("已停滞"),
+            Self::Stopping => tr("正在停止"),
+            Self::Failed => tr("失败"),
+            Self::Settled => tr("已完成"),
+            Self::Cancelled => tr("已取消"),
+            Self::Unavailable => tr("暂时不可用"),
+        }
+    }
+
+    pub fn live(self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Running | Self::Stalled | Self::Stopping
+        )
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RoomProgress {
+    pub members: HashMap<String, MemberPhase>,
+    pub round: Option<u64>,
+}
+
+impl RoomProgress {
+    pub fn read(
+        events: &[RoomEvent],
+        state: Option<&RoomState>,
+        reply: Option<&RoomReply>,
+        now: f64,
+    ) -> Self {
+        let mut progress = Self::default();
+        let discussions: HashMap<_, _> = events
+            .iter()
+            .filter(|e| e.kind == "message.user")
+            .map(|e| (e.thread.as_str(), e.event_id.as_str()))
+            .collect();
+        // Counts include retained tasks from older discussions. Only the log
+        // can identify a member's last outcome in a current discussion.
+        for event in events {
+            if event.member.is_empty()
+                || (!event.discussion.is_empty()
+                    && discussions.get(event.thread.as_str()).copied()
+                        != Some(event.discussion.as_str()))
+            {
+                continue;
+            }
+            let phase = match event.kind.as_str() {
+                "turn.failed" => MemberPhase::Failed,
+                "turn.settled" => MemberPhase::Settled,
+                "turn.cancelled" => MemberPhase::Cancelled,
+                "turn.deferred" | "member.unavailable" => MemberPhase::Unavailable,
+                _ => continue,
+            };
+            progress.members.insert(event.member.clone(), phase);
+        }
+        let Some(rows) = state.and_then(|s| s.activity.as_ref()) else {
+            for id in replying(events) {
+                progress.members.insert(id, MemberPhase::Running);
+            }
+            return progress;
+        };
+        let focus = reply.map(|r| r.thread.as_str()).or_else(|| {
+            events
+                .iter()
+                .rev()
+                .find(|e| e.kind == "message.user")
+                .map(|e| e.thread.as_str())
+        });
+        // A running thread wins over a queued one. Prefer the focused
+        // thread among equal candidates.
+        let owner = rows
+            .iter()
+            .max_by_key(|row| {
+                (
+                    row["status"] != "queued",
+                    row["thread_id"].as_str() == focus,
+                )
+            })
+            .and_then(|row| row["thread_id"].as_str());
+        for row in rows {
+            let id = string(row, "member_id");
+            if id.is_empty() {
+                continue;
+            }
+            let last = row["progress_at"]
+                .as_f64()
+                .or_else(|| row["started_at"].as_f64());
+            let phase = match string(row, "status") {
+                "queued" => MemberPhase::Queued,
+                "stopping" => MemberPhase::Stopping,
+                "failed" => MemberPhase::Failed,
+                "settled" => MemberPhase::Settled,
+                "stalled" => MemberPhase::Stalled,
+                _ if last.is_some_and(|t| now - t >= 120.) => MemberPhase::Stalled,
+                _ => MemberPhase::Running,
+            };
+            if row["thread_id"].as_str() == owner {
+                progress.round = progress
+                    .round
+                    .max(row["round_index"].as_u64().map(|r| r.saturating_add(1)));
+            }
+            if phase != MemberPhase::Queued || !progress.members.get(id).is_some_and(|p| p.live()) {
+                progress.members.insert(id.to_owned(), phase);
+            }
+        }
+        if !rows.is_empty()
+            && progress.round.is_none()
+            && let Some(thread) = owner.or(focus)
+        {
+            progress.round = events
+                .iter()
+                .rev()
+                .find(|e| {
+                    e.thread == thread
+                        && e.round.is_some()
+                        && discussions.get(thread).copied() == Some(e.discussion.as_str())
+                })
+                .and_then(|e| e.round)
+                .map(|r| r.saturating_add(1));
+        }
+        progress
+    }
+
+    pub fn busy(&self) -> bool {
+        self.members.values().any(|p| p.live())
     }
 }
 
@@ -1460,13 +1626,19 @@ impl Desktop {
             Call::Agents(AgentCall::Capabilities),
         );
         self.agents.poll = Some(cx.spawn(async move |view, cx| {
+            let mut ticks = 0;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(30))
-                    .await;
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                ticks = (ticks + 1) % 6;
                 if view
                     .update(cx, |this, cx| {
-                        if this.out.is_some() && this.agents_visible() {
+                        if let Some(room) = this.active_room()
+                            && this.agents.states.get(&room).is_some_and(|s| s.working)
+                            && this.agents.methods.contains("groups.state")
+                        {
+                            this.fetch_room_state(&room);
+                        }
+                        if ticks == 0 && this.out.is_some() && this.agents_visible() {
                             this.load_agents(cx);
                         }
                     })
@@ -3798,6 +3970,42 @@ mod tests {
             ),
             Some(Line::Status("Ops 把这条交给了 Res".into()))
         );
+    }
+
+    #[test]
+    fn room_activity_prefers_live_tasks_and_current_discussions() {
+        let events = [
+            event(1, "message.user", json!({"thread_id":"a"})),
+            event(
+                2,
+                "turn.failed",
+                json!({"thread_id":"a","discussion_event_id":"a","member_id":"ops"}),
+            ),
+            event(
+                3,
+                "turn.settled",
+                json!({"thread_id":"a","discussion_event_id":"a","member_id":"dev"}),
+            ),
+            event(4, "message.user", json!({"thread_id":"b"})),
+        ];
+        let state = RoomState::from_wire(&json!({"driver_status":{"max_rounds":5,
+        "counts":{"failed":10,"queued":2},"member_activity":[
+            {"member_id":"qa","thread_id":"a","round_index":2,"status":"running","progress_at":10},
+            {"member_id":"qa","thread_id":"b","round_index":0,"status":"queued"},
+            {"member_id":"pm","thread_id":"b","round_index":0,"status":"queued"}
+        ]}}));
+        let progress = RoomProgress::read(&events, Some(&state), None, 130.);
+        assert_eq!(progress.round, Some(3));
+        assert_eq!(progress.members["qa"], MemberPhase::Stalled);
+        assert_eq!(progress.members["pm"], MemberPhase::Queued);
+        assert_eq!(progress.members["ops"], MemberPhase::Failed);
+        assert_eq!(progress.members["dev"], MemberPhase::Settled);
+        assert_eq!(
+            RoomProgress::read(&events, Some(&state), None, 129.).members["qa"],
+            MemberPhase::Running
+        );
+        assert!(state.working);
+        assert_eq!(state.counts["failed"], 10);
     }
 
     #[test]

@@ -24,6 +24,10 @@ pub(super) fn translate(source: &str) -> &str {
         "调整群聊概览宽度，双击恢复默认" => {
             "Resize group overview, double-click to reset"
         }
+        "已停滞" => "Stalled",
+        "暂时不可用" => "Unavailable",
+        "正在停止" => "Stopping",
+        "任务统计" => "Task totals",
         "粘贴文件" => "Paste files",
         "剪贴板中没有文件路径" => "No file paths on the clipboard",
         "智能体" => "Agents",
