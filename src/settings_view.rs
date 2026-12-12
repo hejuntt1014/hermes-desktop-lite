@@ -35,6 +35,7 @@ pub(super) enum SettingsPage {
     Providers,
     Skills,
     Mcp,
+    Toolsets,
     Shortcuts,
     Pet,
 }
@@ -55,6 +56,7 @@ impl SettingsPage {
             Self::Providers => tr("模型提供商"),
             Self::Skills => tr("技能"),
             Self::Mcp => "MCP",
+            Self::Toolsets => tr("工具集"),
             Self::Shortcuts => tr("键盘快捷键"),
             Self::Pet => tr("桌面宠物"),
         }
@@ -71,6 +73,7 @@ impl SettingsPage {
             Self::Providers => icons::MODEL_STAR,
             Self::Skills => icons::ZAP,
             Self::Mcp => icons::SETTINGS,
+            Self::Toolsets => icons::LIST_DETAILS,
             Self::Shortcuts => icons::TERMINAL,
             Self::Pet => icons::PET,
         }
@@ -81,6 +84,7 @@ pub(super) struct SettingsView {
     pub(super) mcp: super::mcp_panel::Panel,
     pub(super) providers: super::provider_panel::Panel,
     pub(super) skills: Option<super::skills_panel::Panel>,
+    pub(super) toolsets: Option<super::toolsets_panel::Panel>,
     pub page: SettingsPage,
     gateway_expanded: bool,
     pub connection_error: Option<gpui::SharedString>,
@@ -131,6 +135,7 @@ impl SettingsView {
             mcp: Default::default(),
             providers: Default::default(),
             skills: None,
+            toolsets: None,
             connection_error: None,
             focus: cx.focus_handle(),
             previous_focus: None,
@@ -310,6 +315,7 @@ impl Desktop {
                     Some(SettingsPage::Providers),
                     Some(SettingsPage::Skills),
                     Some(SettingsPage::Mcp),
+                    Some(SettingsPage::Toolsets),
                     Some(SettingsPage::Shortcuts),
                 ]
                 .into_iter()
@@ -367,6 +373,7 @@ impl Desktop {
             SettingsPage::Providers => self.provider_preferences(cx),
             SettingsPage::Skills => self.skills_preferences(window, cx),
             SettingsPage::Mcp => self.mcp_preferences(cx),
+            SettingsPage::Toolsets => self.toolsets_preferences(cx),
             SettingsPage::Shortcuts => shortcuts(),
             SettingsPage::Pet => self.pet_preferences(window, cx),
         };
@@ -445,6 +452,11 @@ impl Desktop {
                                         })
                                         .when(page == SettingsPage::Skills, |area| {
                                             area.when_some(self.settings_view.skills.as_ref(), |area, panel| {
+                                                area.track_scroll(panel.scroll())
+                                            })
+                                        })
+                                        .when(page == SettingsPage::Toolsets, |area| {
+                                            area.when_some(self.settings_view.toolsets.as_ref(), |area, panel| {
                                                 area.track_scroll(panel.scroll())
                                             })
                                         })

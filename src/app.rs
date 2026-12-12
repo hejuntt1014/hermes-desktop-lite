@@ -79,6 +79,8 @@ mod mcp_panel;
 mod provider_panel;
 #[path = "skills_panel.rs"]
 mod skills_panel;
+#[path = "toolsets_panel.rs"]
+mod toolsets_panel;
 use settings_view::SettingsView;
 #[path = "palette.rs"]
 mod palette;

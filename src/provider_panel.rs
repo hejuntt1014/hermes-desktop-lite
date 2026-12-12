@@ -197,6 +197,12 @@ impl Panel {
 }
 
 impl Desktop {
+    pub(super) fn open_provider_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(SettingsPage::Providers, window, cx);
+        self.sync_provider_scope(window, cx);
+        self.settings_view.providers.section = Section::Keys;
+    }
+
     pub(super) fn sync_provider_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let visible = self.settings_open && self.settings_view.page == SettingsPage::Providers;
         let panel = &self.settings_view.providers;
