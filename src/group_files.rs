@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use super::{
     Call, Desktop, agents::AgentCall, attachment_ops::file_name, workspace_files::download_name,
 };
+use crate::settings::PendingRoomPost;
 use crate::{i18n::text as tr, session::string};
 
 const MAX_FILE: usize = 15_000_000;
@@ -49,12 +50,17 @@ pub(super) struct RoomPost {
 }
 
 impl RoomPost {
-    pub fn params(&self) -> Value {
-        let mut payload = json!({"thread_id":self.thread,"text":self.text});
+    fn prepared(self) -> PendingRoomPost {
+        let mut payload = json!({"text":self.text,"thread_id":self.thread});
         if !self.manifest.is_empty() {
-            payload["attachments"] = json!(self.manifest);
+            payload["attachments"] = json!(self.manifest)
         }
-        json!({"room_id":self.room,"event_id":self.id,"payload":payload})
+        PendingRoomPost {
+            id: self.id,
+            key: self.key,
+            files: self.files,
+            payload,
+        }
     }
 }
 
@@ -100,6 +106,30 @@ pub(super) struct Download {
 }
 
 impl Desktop {
+    pub(super) fn dispatch_room_post(
+        &mut self,
+        room: String,
+        post: PendingRoomPost,
+        retry: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let feed = self.agents.feeds.entry(room.clone()).or_default();
+        feed.sending = Some(post.id.clone());
+        feed.post_error = None;
+        if !self.call(
+            "groups.send",
+            post.request(&room),
+            Call::Agents(AgentCall::Send {
+                room: room.clone(),
+                event: post.id,
+                retry,
+            }),
+        ) {
+            self.post_failed(&room, tr("网关未连接").into(), cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn continue_post(&mut self, post: RoomPost, cx: &mut Context<Self>) {
         if post.files.len() > MAX_FILES {
             self.post_failed(&post.room, tr("群聊一次最多发送 8 个附件").into(), cx);
@@ -107,13 +137,27 @@ impl Desktop {
         }
         let Some(path) = post.files.get(post.manifest.len()).cloned() else {
             let room = post.room.clone();
-            if !self.call(
-                "groups.send",
-                post.params(),
-                Call::Agents(AgentCall::Send(Box::new(post))),
-            ) {
-                self.post_failed(&room, tr("网关未连接").into(), cx);
+            let post = post.prepared();
+            let draft = self
+                .workspace_mut()
+                .room_drafts
+                .entry(room.clone())
+                .or_default();
+            if draft.pending.is_some() {
+                return;
             }
+            draft.pending = Some(post.clone());
+            // The gateway must never receive an event we cannot retry after restart.
+            if !self.persist_checked(cx) {
+                self.workspace_mut()
+                    .room_drafts
+                    .entry(room.clone())
+                    .or_default()
+                    .pending = None;
+                self.post_failed(&room, tr("无法保存群聊草稿").into(), cx);
+                return;
+            }
+            self.dispatch_room_post(room, post, false, cx);
             return;
         };
         let remaining = MAX_TOTAL.saturating_sub(post.manifest.iter().map(|f| f.size).sum());
@@ -129,7 +173,7 @@ impl Desktop {
                         .agents
                         .feeds
                         .get(&post.room)
-                        .is_some_and(|f| f.sending > 0)
+                        .is_some_and(|f| f.sending.as_ref() == Some(&post.id))
                 {
                     return;
                 }
@@ -155,7 +199,7 @@ impl Desktop {
 
     pub(super) fn post_failed(&mut self, room: &str, error: String, cx: &mut Context<Self>) {
         if let Some(feed) = self.agents.feeds.get_mut(room) {
-            feed.sending = 0;
+            feed.sending = None;
             feed.post_error = Some(error.into());
         }
         cx.notify();
@@ -340,7 +384,7 @@ mod tests {
             manifest: vec![file],
         };
         assert_eq!(
-            post.params()["payload"],
+            post.prepared().request("r")["payload"],
             json!({"thread_id":"t","text":"","attachments":[{"attachment_id":"att_a","name":"test","mime":"text/plain","size":3,"kind":"file"}]})
         );
     }

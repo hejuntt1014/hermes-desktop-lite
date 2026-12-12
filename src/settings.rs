@@ -444,6 +444,30 @@ pub enum ReasoningVisibility {
     Hidden,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RoomReply {
+    pub thread: String,
+    pub author: String,
+    pub quote: String,
+}
+
+/// The exact request is retained once uploads have finished. A retry must
+/// never rebuild the manifest from files that may have changed on disk.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingRoomPost {
+    pub id: String,
+    pub key: String,
+    pub files: Vec<PathBuf>,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct RoomDraft {
+    pub text: String,
+    pub reply: Option<RoomReply>,
+    pub pending: Option<PendingRoomPost>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Workspace {
@@ -473,6 +497,8 @@ pub struct Workspace {
     pub agent_seen: BTreeMap<String, f64>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub room_seen: BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub room_drafts: BTreeMap<String, RoomDraft>,
     pub pending_submissions: BTreeMap<String, Prepared>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub followups: BTreeMap<String, Vec<Prepared>>,

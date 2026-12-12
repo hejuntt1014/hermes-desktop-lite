@@ -1206,7 +1206,7 @@ impl Desktop {
         let progress = RoomProgress::read(
             events,
             state,
-            feed.and_then(|f| f.reply.as_ref()),
+            self.room_draft(id).and_then(|d| d.reply.as_ref()),
             chrono::Utc::now().timestamp() as f64,
         );
         let ui = &self.agents.room_ui;
@@ -1365,19 +1365,22 @@ impl Desktop {
                 let row = div().w_full().px(px(super::TRANSCRIPT_INSET));
                 let id = SharedString::from(format!("room-{}-{}", room.id, event.seq));
                 let seq = event.seq;
-                let reply = event.reply().map(|_| {
-                    div()
-                        .flex()
-                        .justify_end()
-                        .invisible()
-                        .group_hover("room-message", |s| s.visible())
-                        .child(
-                            control(SharedString::from(format!("reply-{seq}")), tr("回复"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.reply_in_room(seq, window, cx)
-                                })),
-                        )
-                });
+                let reply = event
+                    .reply()
+                    .filter(|_| !self.room_post_locked(&room.id))
+                    .map(|_| {
+                        div()
+                            .flex()
+                            .justify_end()
+                            .invisible()
+                            .group_hover("room-message", |s| s.visible())
+                            .child(
+                                control(SharedString::from(format!("reply-{seq}")), tr("回复"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.reply_in_room(seq, window, cx)
+                                    })),
+                            )
+                    });
                 let context = quotes
                     .get(&seq)
                     .and_then(|message| message.reply())
@@ -1407,6 +1410,13 @@ impl Desktop {
                             .border_1()
                             .border_color(rgb(USER_MESSAGE_BORDER))
                             .line_height((message_size * 1.3).max(px(19.)))
+                            .children(event.scheduled.as_ref().map(|name| {
+                                quiet(crate::i18n::format_text!(
+                                    "定时消息 · {name}",
+                                    "Scheduled · {name}"
+                                ))
+                                .mb_1()
+                            }))
                             .children(context)
                             .children(files)
                             .children((!text.is_empty()).then(|| {
@@ -1533,11 +1543,13 @@ impl Desktop {
                 ui.confirm_disband
                     .then(|| self.disband_note(&room.id, available, cx)),
             )
-            .children(
-                ui.settings
-                    .as_ref()
-                    .map(|settings| self.room_settings_view(room, state, settings, cx)),
-            )
+            .children(ui.settings.as_ref().map(|settings| {
+                div()
+                    .id("room-settings-scroll")
+                    .max_h((window.viewport_size().height - px(230.)).max(px(140.)))
+                    .overflow_y_scroll()
+                    .child(self.room_settings_view(room, state, settings, cx))
+            }))
             .child(if ui.overview {
                 let narrow = self.room_area_width(window) < 590.;
                 let overview = self.room_overview(room, events, state, &progress, cx);
@@ -1653,12 +1665,21 @@ impl Desktop {
             let name = room
                 .member_label(string(action, "member_id"))
                 .unwrap_or_else(|| room.name.clone());
-            let detail = if action["kind"] == "approval" {
-                tr("等待批准")
-            } else {
-                tr("需要你处理")
+            let detail = match string(action, "kind") {
+                "approval" => tr("等待批准"),
+                "discard" => tr("丢弃任务"),
+                "retry" => tr("重试"),
+                _ => tr("需要你处理"),
             };
-            sections = sections.child(div().flex_none().child(format!("{name} · {detail}")));
+            sections = sections.child(
+                div()
+                    .flex_none()
+                    .child(format!("{name} · {detail}"))
+                    .children(
+                        crate::app::agents::approval_operation(action)
+                            .map(|op| quiet(op.to_owned()).truncate()),
+                    ),
+            );
         }
         let mut seen = std::collections::HashSet::new();
         for (images, title) in [(true, tr("共享图片")), (false, tr("共享文件"))] {
@@ -1883,6 +1904,16 @@ impl Desktop {
         let notes_len = settings.notes.read(cx).value().len();
         let available = self.out.is_some() && !self.agents.room_ui.busy;
         let save_id = room.id.clone();
+        let profile = self.active_profile();
+        let delivery = format!(
+            "room:{}@{}",
+            room.id,
+            if profile.is_empty() {
+                "default"
+            } else {
+                profile
+            }
+        );
         let mut routing = div().flex().flex_col().gap(px(2.));
         for (mode, label, hint) in options {
             let picked = settings.routing == mode;
@@ -1967,6 +1998,30 @@ impl Desktop {
                 .child(
                     div()
                         .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(caption(tr("定时消息投递地址")))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(ink(SECONDARY))
+                                .child(delivery.clone()),
+                        )
+                        .child(
+                            icon_button("copy-delivery", icons::COPY, tr("复制投递地址")).on_click(
+                                move |_, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        delivery.clone(),
+                                    ))
+                                },
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
                         .flex_col()
                         .gap_1()
                         .child(caption(tr("没有点名的消息由谁回答")))
@@ -2037,7 +2092,7 @@ impl Desktop {
         )
     }
 
-    /// The group chat's composer: the same box as a chat's, minus the tools.
+    /// Room messages share the ordinary composer’s attachment controls.
     pub(super) fn room_composer(
         &mut self,
         id: &str,
@@ -2052,96 +2107,122 @@ impl Desktop {
         let progress = RoomProgress::read(
             feed.map_or(&[], |f| f.events.as_slice()),
             state,
-            feed.and_then(|f| f.reply.as_ref()),
+            self.room_draft(id).and_then(|d| d.reply.as_ref()),
             chrono::Utc::now().timestamp() as f64,
         );
-        let sending = feed.is_some_and(|feed| feed.sending > 0);
+        let sending = feed.is_some_and(|feed| feed.sending.is_some());
+        let pending = self.pending_room_post(id).is_some();
         let mut stack = div().w_full().flex().flex_col().gap_2();
         if let (Some(state), Some(room)) = (state, room) {
-            for (index, action) in state.approvals().enumerate() {
+            let available = self.out.is_some() && !self.agents.room_ui.busy;
+            let mut cards = Vec::new();
+            for (index, action) in state.pending.iter().enumerate() {
                 let member = room
                     .member_label(string(action, "member_id"))
                     .unwrap_or_else(|| string(action, "member_id").to_owned());
-                let detail = action["approval"]["description"]
-                    .as_str()
-                    .or_else(|| action["approval"]["command"].as_str())
-                    .unwrap_or_default()
-                    .to_owned();
-                let (allow, deny) = (
-                    (id.to_owned(), action.clone()),
-                    (id.to_owned(), action.clone()),
-                );
-                stack = stack.child(
-                    notice_card(0xc68723)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(ink(MUTED))
-                                .child(crate::i18n::format_text!(
-                                    "{} 等待批准：{}",
-                                    "{} is waiting for approval: {}",
-                                    member,
-                                    detail
-                                )),
+                let approval = action["kind"] == "approval";
+                let discard = action["kind"] == "discard";
+                let confirming = discard && self.agents.room_ui.discard.as_ref() == Some(action);
+                let mut card = notice_card(if approval { 0xc68723 } else { DANGER }).flex_none();
+                let mut detail = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .text_color(ink(SECONDARY));
+                if approval {
+                    let operation = crate::app::agents::approval_operation(action);
+                    let description = string(&action["approval"], "description").trim();
+                    detail = detail
+                        .child(quiet(crate::i18n::format_text!(
+                            "{member} 等待批准",
+                            "{member} is waiting for approval"
+                        )))
+                        .child(div().child(operation.unwrap_or(tr("无法核实具体操作")).to_owned()))
+                        .children(
+                            (!description.is_empty() && Some(description) != operation)
+                                .then(|| quiet(description.to_owned())),
+                        );
+                } else if discard {
+                    detail = detail.child(if confirming {
+                        crate::i18n::format_text!(
+                            "丢弃 {member} 的任务？已经执行的操作无法撤销。",
+                            "Discard {member}'s task? Actions already taken cannot be undone."
                         )
-                        .child(
-                            action_button(
-                                SharedString::from(format!("room-allow-{index}")),
-                                tr("允许一次"),
-                                self.out.is_some(),
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.answer_room_action(&allow.0, &allow.1, Some("once"), cx)
-                                },
-                            )),
+                    } else {
+                        crate::i18n::format_text!(
+                            "{member} 的任务受阻",
+                            "{member}'s task is blocked"
                         )
-                        .child(
-                            control(SharedString::from(format!("room-deny-{index}")), tr("拒绝"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.answer_room_action(&deny.0, &deny.1, Some("deny"), cx)
-                                })),
-                        ),
-                );
+                    });
+                } else if action["kind"] == "retry" {
+                    detail = detail.child(crate::i18n::format_text!(
+                        "{} 的回复失败了",
+                        "{}'s reply failed",
+                        member
+                    ));
+                } else {
+                    continue;
+                }
+                card = card.child(detail);
+                if confirming {
+                    card = card.child(
+                        control(
+                            SharedString::from(format!("cancel-discard-{index}")),
+                            tr("取消"),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.agents.room_ui.discard = None;
+                            cx.notify();
+                        })),
+                    );
+                }
+                let mut offered = false;
+                for choice in [None, Some("once"), Some("deny")] {
+                    let Some(method) = crate::app::agents::action_method(action, choice) else {
+                        continue;
+                    };
+                    if !self.agents.methods.contains(method) {
+                        continue;
+                    }
+                    offered = true;
+                    let label = match choice {
+                        Some("once") => tr("允许一次"),
+                        Some(_) => tr("拒绝"),
+                        None if confirming => tr("确认丢弃"),
+                        None if discard => tr("丢弃任务"),
+                        None => tr("重试"),
+                    };
+                    let target = (id.to_owned(), action.clone());
+                    card = card.child(
+                        action_button(
+                            SharedString::from(format!("room-action-{index}-{choice:?}")),
+                            label,
+                            available,
+                        )
+                        .when(discard, |b| b.text_color(ink(DANGER)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if available {
+                                this.answer_room_action(&target.0, &target.1, choice, cx);
+                            }
+                        })),
+                    );
+                }
+                if offered || approval {
+                    cards.push(card);
+                }
             }
-            for (index, action) in state
-                .pending
-                .iter()
-                .filter(|action| action["kind"] == "retry")
-                .enumerate()
-            {
-                let member = room
-                    .member_label(string(action, "member_id"))
-                    .unwrap_or_else(|| string(action, "member_id").to_owned());
-                let retry = (id.to_owned(), action.clone());
+            if !cards.is_empty() {
                 stack = stack.child(
-                    notice_card(DANGER)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(ink(MUTED))
-                                .child(crate::i18n::format_text!(
-                                    "{} 的回复失败了",
-                                    "{}'s reply failed",
-                                    member
-                                )),
-                        )
-                        .child(
-                            action_button(
-                                SharedString::from(format!("room-retry-{index}")),
-                                tr("重试"),
-                                self.out.is_some(),
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.answer_room_action(&retry.0, &retry.1, None, cx)
-                                },
-                            )),
-                        ),
+                    div()
+                        .id("room-decisions")
+                        .max_h(px(185.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(cards),
                 );
             }
         }
@@ -2226,7 +2307,7 @@ impl Desktop {
         else {
             return div();
         };
-        if let Some(reply) = feed.and_then(|f| f.reply.as_ref()) {
+        if let Some(reply) = self.room_draft(id).and_then(|d| d.reply.as_ref()) {
             stack =
                 stack.child(
                     notice_card(ACCENT)
@@ -2238,23 +2319,33 @@ impl Desktop {
                                 reply.quote
                             ),
                         ))
-                        .child(
+                        .children((!pending && !sending).then(|| {
                             icon_button("cancel-room-reply", icons::TAB_CLOSE, tr("取消回复"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(feed) =
-                                        this.agents.feeds.get_mut(&this.agents.room_ui.room)
-                                    {
-                                        feed.reply = None;
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_room_reply(cx)))
+                        })),
                 );
+        }
+        if pending && !sending && self.agents.groups_capable == Some(true) {
+            stack = stack.child(
+                notice_card(ACCENT)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(tr("消息尚未确认，重试会使用同一条消息")),
+                    )
+                    .child(
+                        action_button("retry-room-send", tr("重试"), self.out.is_some()).on_click(
+                            cx.listener(|this, _, window, cx| this.send_room_message(window, cx)),
+                        ),
+                    ),
+            );
         }
         let focused = composer.read(cx).focus_handle(cx).is_focused(window);
         let has_text = !composer.read(cx).value().trim().is_empty();
         let uploads = self.agents.methods.contains("groups.attachment.upload");
-        let editable = !sending && self.out.is_some();
+        let editable =
+            !sending && !pending && self.out.is_some() && self.agents.groups_capable == Some(true);
         let can_send = editable
             && !self.clipboard_loading()
             && (has_text || !files.is_empty())

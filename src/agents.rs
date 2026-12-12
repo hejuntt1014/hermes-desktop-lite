@@ -27,6 +27,7 @@ use gpui::{AppContext as _, Context, RenderImage, SharedString, Task, Window};
 use serde_json::{Map, Value, json};
 
 use crate::session::{Summary, string};
+use crate::settings::{PendingRoomPost, RoomDraft, RoomReply};
 
 use super::group_files::{Download, Previews, RoomFile, RoomPost};
 use super::{Call, Desktop, rpc_error};
@@ -510,6 +511,7 @@ pub(super) enum Line {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct RoomEvent {
+    pub scheduled: Option<String>,
     pub round: Option<u64>,
     pub files: Vec<RoomFile>,
     pub seq: u64,
@@ -571,13 +573,6 @@ impl RoomTools {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct RoomReply {
-    pub thread: String,
-    pub author: String,
-    pub quote: String,
-}
-
 /// A member identifies the discussion explicitly. A further user post in the
 /// same thread has no parent id, so show the thread opener as context.
 pub(super) fn room_quotes(events: &[RoomEvent]) -> HashMap<u64, &RoomEvent> {
@@ -604,10 +599,41 @@ pub(super) fn room_quotes(events: &[RoomEvent]) -> HashMap<u64, &RoomEvent> {
     quotes
 }
 
+impl PendingRoomPost {
+    fn matches_receipt(&self, response: &Value) -> bool {
+        response["client_event_id"].as_str() == Some(self.id.as_str())
+            && response
+                .get("accepted")
+                .is_none_or(|accepted| accepted.as_bool() == Some(true))
+    }
+
+    fn logged(&self, events: &[RoomEvent]) -> bool {
+        use sha2::{Digest, Sha256};
+        // gateway.hosted_rooms.user_event_id uses a server-owned namespace.
+        let digest: String = Sha256::digest(self.id.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let id = format!("user:{digest}");
+        events
+            .iter()
+            .any(|e| e.kind == "message.user" && e.event_id == id)
+    }
+
+    pub(super) fn request(&self, room: &str) -> Value {
+        json!({"room_id":room,"event_id":self.id,"payload":self.payload})
+    }
+}
+
 impl RoomEvent {
     pub fn reply(&self) -> Option<RoomReply> {
         let (author, text) = match self.line.as_ref()? {
-            Line::User(text) => (tr("你").to_owned(), text),
+            Line::User(text) => (
+                self.scheduled
+                    .clone()
+                    .unwrap_or_else(|| tr("你").to_owned()),
+                text,
+            ),
             Line::Member { member, text } => (member.clone(), text),
             _ => return None,
         };
@@ -631,6 +657,17 @@ impl RoomEvent {
         let kind = string(event, "kind").to_owned();
         let payload = &event["payload"];
         let actor = &event["actor"];
+        let actor_id = string(actor, "id");
+        let scheduled = (kind == "message.user"
+            && actor["kind"] == "user"
+            && (actor_id.starts_with("cron:") || actor_id.starts_with("cron-notice:")))
+        .then(|| {
+            actor["display_name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(actor_id)
+                .to_owned()
+        });
         let member = Some(string(payload, "member_id"))
             .filter(|id| !id.is_empty())
             .or_else(|| Some(string(actor, "id")).filter(|id| !id.is_empty()))
@@ -724,6 +761,7 @@ impl RoomEvent {
             .flatten();
         Some(Self {
             seq,
+            scheduled,
             round: payload["round_index"].as_u64(),
             files: payload["attachments"]
                 .as_array()
@@ -1124,6 +1162,58 @@ impl RoomProgress {
     }
 }
 
+/// The gateway can send a tool label in place of a shell command. Only
+/// that form may use the description as the operation to authorize.
+pub(super) fn approval_operation(action: &Value) -> Option<&str> {
+    let approval = &action["approval"];
+    let command = string(approval, "command").trim();
+    if command.is_empty() {
+        return None;
+    }
+    if command.starts_with('<')
+        && command
+            .split_once('>')
+            .is_some_and(|(_, tail)| tail.starts_with(" ("))
+    {
+        let description = string(approval, "description").trim();
+        return (!description.is_empty()).then_some(description);
+    }
+    Some(command)
+}
+
+pub(super) fn action_method(action: &Value, choice: Option<&str>) -> Option<&'static str> {
+    if string(action, "member_id").trim().is_empty()
+        || string(action, "task_id").trim().is_empty()
+        || action["execution_generation"].as_u64().unwrap_or(0) == 0
+    {
+        return None;
+    }
+    match (string(action, "kind"), choice) {
+        ("retry", None) => Some("groups.retry"),
+        ("discard", None) => Some("groups.discard"),
+        ("approval", Some(choice @ ("once" | "deny"))) => {
+            let approval = &action["approval"];
+            let request = string(action, "request_id");
+            if request.trim().is_empty()
+                || ["request_id", "prompt_id"].iter().any(|&k| {
+                    approval
+                        .get(k)
+                        .is_some_and(|v| !v.is_null() && v.as_str() != Some(request))
+                })
+                || !approval["choices"]
+                    .as_array()?
+                    .iter()
+                    .any(|v| v.as_str() == Some(choice))
+                || (choice == "once" && approval_operation(action).is_none())
+            {
+                return None;
+            }
+            Some("groups.approve")
+        }
+        _ => None,
+    }
+}
+
 /// What a sidebar row's dot says, most urgent first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Activity {
@@ -1291,13 +1381,12 @@ pub(super) fn room_members(picked: &[&Agent], hermes_taken: bool) -> Vec<Value> 
 pub(super) struct Feed {
     pub previews: Previews,
     pub post_error: Option<SharedString>,
-    pub reply: Option<RoomReply>,
     pub events: Vec<RoomEvent>,
     pub cursor: u64,
     pub loading: bool,
     pub again: bool,
     pub error: Option<SharedString>,
-    pub sending: usize,
+    pub sending: Option<String>,
     pub scroll: gpui::ScrollHandle,
 }
 
@@ -1351,6 +1440,7 @@ impl Default for Panel {
 /// The group chat open in the main area: its composer and header controls.
 #[derive(Default)]
 pub(super) struct RoomUi {
+    pub discard: Option<Value>,
     pub overview: bool,
     pub overview_width: Option<u16>,
     pub room: String,
@@ -1590,9 +1680,15 @@ pub(super) enum AgentCall {
     Avatar(String),
     SetAvatar(String),
     Configure(String),
-    Create { name: String, meta: Value },
+    Create {
+        name: String,
+        meta: Value,
+    },
     ChatCreate(String),
-    ChatTitle { profile: String, stored: String },
+    ChatTitle {
+        profile: String,
+        stored: String,
+    },
     Capabilities,
     Rooms,
     RoomCreate(String),
@@ -1600,11 +1696,18 @@ pub(super) enum AgentCall {
     Log(String),
     Upload(Box<RoomPost>),
     Download(Box<Download>),
-    Send(Box<RoomPost>),
+    Send {
+        room: String,
+        event: String,
+        retry: bool,
+    },
     RoomAction(String),
     State(String),
     Context(String),
-    Continue { room: String, discussion: String },
+    Continue {
+        room: String,
+        discussion: String,
+    },
     Approve(String),
     DefaultSoul,
     Describe(String),
@@ -1918,6 +2021,20 @@ impl Desktop {
                         self.fetch_room_state(id);
                     }
                     self.sync_room_tabs(window, cx);
+                    if let Some(id) = self.active_room()
+                        && self
+                            .agents
+                            .feeds
+                            .get(&id)
+                            .is_some_and(|f| !f.loading && f.cursor > 0)
+                        && (self.pending_room_post(&id).is_some()
+                            || self
+                                .agents
+                                .room(&id)
+                                .is_some_and(|r| self.agents.feeds[&id].cursor < r.latest_seq))
+                    {
+                        self.fetch_room_log(&id);
+                    }
                 }
                 cx.notify();
             }
@@ -1969,6 +2086,16 @@ impl Desktop {
                     feed.scroll.scroll_to_bottom();
                 }
                 let again = std::mem::take(&mut feed.again) || full;
+                if let Some(pending) = self.pending_room_post(&id)
+                    && self
+                        .agents
+                        .feeds
+                        .get(&id)
+                        .is_some_and(|f| pending.logged(&f.events))
+                {
+                    let event = pending.id.clone();
+                    self.room_post_confirmed(&id, &event, window, cx);
+                }
                 if self.active_room().as_deref() == Some(id.as_str()) {
                     self.mark_room_seen(&id, cx);
                 }
@@ -1981,6 +2108,15 @@ impl Desktop {
             }
             AgentCall::Download(download) => self.room_downloaded(*download, response, error, cx),
             AgentCall::Upload(mut post) => {
+                if self
+                    .agents
+                    .feeds
+                    .get(&post.room)
+                    .and_then(|f| f.sending.as_ref())
+                    != Some(&post.id)
+                {
+                    return;
+                }
                 if let Some(error) = error {
                     self.post_failed(&post.room, rpc_error(error), cx);
                 } else if let Some(file) = RoomFile::parse(response) {
@@ -1990,30 +2126,33 @@ impl Desktop {
                     self.post_failed(&post.room, tr("无法读取附件").into(), cx);
                 }
             }
-            AgentCall::Send(post) => {
-                if let Some(error) = error {
-                    self.post_failed(&post.room, rpc_error(error), cx);
+            AgentCall::Send { room, event, retry } => {
+                let Some(pending) = self.pending_room_post(&room).filter(|p| p.id == event) else {
+                    return;
+                };
+                if error.is_none() && pending.matches_receipt(response) {
+                    self.room_post_confirmed(&room, &event, window, cx);
                 } else {
-                    if let Some(feed) = self.agents.feeds.get_mut(&post.room) {
-                        feed.sending = 0;
-                        feed.reply = None;
-                    }
-                    if self.agents.room_ui.room == post.room
-                        && let Some(input) = self.agents.room_ui.composer.clone()
-                        && let Some(window) = window
-                        && input.read(cx).value().trim() == post.text
-                    {
-                        input.update(cx, |field, cx| field.set_value("", window, cx));
-                    }
-                    if let Some(files) = self.workspace_mut().draft_files.get_mut(&post.key) {
-                        files.retain(|path| !post.files.contains(path));
-                        if files.is_empty() {
-                            self.workspace_mut().draft_files.remove(&post.key);
-                        }
+                    // A refusal of the retry says nothing about an earlier
+                    // request whose receipt was lost.
+                    if !retry && error.is_some_and(|e| e["data"]["admitted"] == false) {
+                        self.workspace_mut()
+                            .room_drafts
+                            .entry(room.clone())
+                            .or_default()
+                            .pending = None;
                         self.persist(cx);
                     }
+                    self.post_failed(
+                        &room,
+                        error
+                            .map(rpc_error)
+                            .unwrap_or_else(|| tr("未收到网关确认").to_owned()),
+                        cx,
+                    );
                 }
-                self.fetch_room_log(&post.room);
+                self.fetch_room_log(&room);
+                self.fetch_room_state(&room);
                 cx.notify();
             }
             AgentCall::Members(id) => {
@@ -2088,9 +2227,17 @@ impl Desktop {
             }
             AgentCall::State(id) => {
                 if error.is_none() && response.is_object() {
-                    self.agents
-                        .states
-                        .insert(id, RoomState::from_wire(response));
+                    let state = RoomState::from_wire(response);
+                    let ui = &mut self.agents.room_ui;
+                    if ui.room == id
+                        && ui
+                            .discard
+                            .as_ref()
+                            .is_some_and(|a| !state.pending.contains(a))
+                    {
+                        ui.discard = None;
+                    }
+                    self.agents.states.insert(id, state);
                     cx.notify();
                 }
             }
@@ -2115,9 +2262,9 @@ impl Desktop {
                 cx.notify();
             }
             AgentCall::Approve(id) => {
-                self.agents.room_ui.busy = false;
-                if let Some(error) = error {
-                    self.agents.room_ui.error = Some(rpc_error(error).into());
+                if self.agents.room_ui.room == id {
+                    self.agents.room_ui.busy = false;
+                    self.agents.room_ui.error = error.map(|e| rpc_error(e).into());
                 }
                 self.fetch_room_state(&id);
                 self.fetch_room_log(&id);
@@ -2814,17 +2961,88 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(super) fn room_draft(&self, id: &str) -> Option<&RoomDraft> {
+        self.workspace()?.room_drafts.get(id)
+    }
+
+    pub(super) fn pending_room_post(&self, id: &str) -> Option<&PendingRoomPost> {
+        self.room_draft(id)?.pending.as_ref()
+    }
+
+    pub(super) fn room_post_locked(&self, id: &str) -> bool {
+        self.pending_room_post(id).is_some()
+            || self
+                .agents
+                .feeds
+                .get(id)
+                .is_some_and(|f| f.sending.is_some())
+    }
+
+    fn room_post_confirmed(
+        &mut self,
+        room: &str,
+        event: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_room_post(room).is_none_or(|p| p.id != event) {
+            return;
+        }
+        let workspace = self.workspace_mut();
+        let Some(post) = workspace.room_drafts.remove(room).and_then(|d| d.pending) else {
+            return;
+        };
+        if let Some(files) = workspace.draft_files.get_mut(&post.key) {
+            files.retain(|file| !post.files.contains(file));
+            if files.is_empty() {
+                workspace.draft_files.remove(&post.key);
+            }
+        }
+        if let Some(feed) = self.agents.feeds.get_mut(room) {
+            feed.sending = None;
+            feed.post_error = None;
+        }
+        if self.agents.room_ui.room == room
+            && let Some(input) = self.agents.room_ui.composer.clone()
+            && let Some(window) = window
+        {
+            input.update(cx, |field, cx| field.set_value("", window, cx));
+        }
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_room_reply(&mut self, cx: &mut Context<Self>) {
+        let id = self.agents.room_ui.room.clone();
+        if !self.room_post_locked(&id)
+            && let Some(draft) = self.workspace_mut().room_drafts.get_mut(&id)
+        {
+            draft.reply = None;
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn reply_in_room(&mut self, seq: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let id = &self.agents.room_ui.room;
-        let Some(feed) = self.agents.feeds.get_mut(id) else {
+        let id = self.agents.room_ui.room.clone();
+        if self.room_post_locked(&id) {
+            return;
+        }
+        let Some(feed) = self.agents.feeds.get(&id) else {
             return;
         };
         let Some(event) = feed.events.iter().find(|e| e.seq == seq) else {
             return;
         };
-        feed.reply = event.reply();
+        let reply = event.reply();
         let author = (event.kind == "message.member").then(|| event.member.clone());
-        let member = self.agents.room(id).and_then(|r| {
+        self.workspace_mut()
+            .room_drafts
+            .entry(id.clone())
+            .or_default()
+            .reply = reply;
+        self.schedule_save(cx);
+        let member = self.agents.room(&id).and_then(|r| {
             r.members
                 .iter()
                 .find(|m| Some(&m.member_id) == author.as_ref())
@@ -2848,12 +3066,26 @@ impl Desktop {
         let Some(id) = self.active_room() else {
             return;
         };
-        if self.agents.room_ui.room != id {
+        if self.agents.room_ui.room != id || self.agents.groups_capable != Some(true) {
             return;
         }
         let Some(composer) = self.agents.room_ui.composer.clone() else {
             return;
         };
+        if self
+            .agents
+            .feeds
+            .get(&id)
+            .is_some_and(|f| f.sending.is_some())
+        {
+            return;
+        }
+        if let Some(post) = self.pending_room_post(&id).cloned() {
+            if self.out.is_some() {
+                self.dispatch_room_post(id, post, true, cx);
+            }
+            return;
+        }
         if self.room_mention_open(window, cx) {
             self.choose_room_mention(None, window, cx);
             return;
@@ -2868,16 +3100,19 @@ impl Desktop {
             return;
         }
         let key = self.key();
-        let feed = self.agents.feeds.entry(id.clone()).or_default();
-        if feed.sending > 0 {
-            return;
-        }
         let event = uuid::Uuid::new_v4().simple().to_string();
-        let thread = feed
+        let draft = self
+            .workspace_mut()
+            .room_drafts
+            .entry(id.clone())
+            .or_default();
+        draft.text = text.clone();
+        let thread = draft
             .reply
             .as_ref()
             .map_or_else(|| event.clone(), |r| r.thread.clone());
-        feed.sending = 1;
+        let feed = self.agents.feeds.entry(id.clone()).or_default();
+        feed.sending = Some(event.clone());
         feed.post_error = None;
         self.continue_post(
             RoomPost {
@@ -2902,6 +3137,18 @@ impl Desktop {
             let field = composer.read(cx);
             (field.value().to_string(), field.cursor())
         };
+        let room = self.agents.room_ui.room.clone();
+        if !self.room_post_locked(&room)
+            && self.room_draft(&room).map_or("", |d| d.text.as_str()) != value
+        {
+            self.workspace_mut()
+                .room_drafts
+                .entry(room)
+                .or_default()
+                .text = value.clone();
+            self.schedule_save(cx);
+            cx.notify();
+        }
         let token = mention_token(&value, cursor);
         let mention = &self.agents.room_ui.mention;
         if token == mention.token {
@@ -3037,7 +3284,7 @@ impl Desktop {
         cx.notify();
     }
 
-    /// Answers a member's approval request, or retries a failed turn.
+    /// Act only on the exact attempt still offered in the most recent state.
     pub(super) fn answer_room_action(
         &mut self,
         id: &str,
@@ -3045,20 +3292,36 @@ impl Desktop {
         choice: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        let Some(method) = action_method(action, choice) else {
+            return;
+        };
+        if self.agents.room_ui.room != id
+            || self.agents.room_ui.busy
+            || !self.agents.methods.contains(method)
+            || !self
+                .agents
+                .states
+                .get(id)
+                .is_some_and(|s| s.pending.contains(action))
+        {
+            return;
+        }
+        if method == "groups.discard" && self.agents.room_ui.discard.as_ref() != Some(action) {
+            self.agents.room_ui.discard = Some(action.clone());
+            cx.notify();
+            return;
+        }
+        self.agents.room_ui.discard = None;
         let mut params = json!({
             "room_id": id,
             "member_id": action["member_id"],
             "task_id": action["task_id"],
             "execution_generation": action["execution_generation"],
         });
-        let method = match choice {
-            Some(choice) => {
-                params["choice"] = json!(choice);
-                params["request_id"] = action["request_id"].clone();
-                "groups.approve"
-            }
-            None => "groups.retry",
-        };
+        if let Some(choice) = choice {
+            params["choice"] = json!(choice);
+            params["request_id"] = action["request_id"].clone();
+        }
         self.agents.room_ui.busy = self.call(
             method,
             params,
@@ -3183,15 +3446,19 @@ impl Desktop {
     }
 
     pub(super) fn membership_busy(&self, id: &str) -> bool {
-        self.agents
-            .states
-            .get(id)
-            .is_some_and(|s| s.working || !s.pending.is_empty())
-            || self
-                .agents
-                .feeds
-                .get(id)
-                .is_some_and(|f| f.sending > 0 || !replying(&f.events).is_empty())
+        self.agents.states.get(id).is_some_and(|s| {
+            s.working
+                || !s.pending.is_empty()
+                || s.counts.get("indeterminate").copied().unwrap_or(0) > 0
+        }) || self.agents.feeds.get(id).is_some_and(|f| {
+            f.sending.is_some()
+                || (self
+                    .agents
+                    .states
+                    .get(id)
+                    .is_none_or(|s| s.activity.is_none())
+                    && !replying(&f.events).is_empty())
+        })
     }
 
     pub(super) fn save_members(&mut self, cx: &mut Context<Self>) {
@@ -3308,9 +3575,15 @@ impl Desktop {
         if self.agents.room_ui.room == id && self.agents.room_ui.composer.is_some() {
             return;
         }
+        let draft = self
+            .room_draft(id)
+            .map(|d| d.text.clone())
+            .unwrap_or_default();
         let composer = cx.new(|cx| {
-            gpui_component::input::InputState::new(window, cx)
-                .placeholder(tr("发消息，用 @ 点名某个成员，@all 叫所有人"))
+            let mut field = gpui_component::input::InputState::new(window, cx)
+                .placeholder(tr("发消息，用 @ 点名某个成员，@all 叫所有人"));
+            field.set_value(draft, window, cx);
+            field
         });
         let events = vec![
             cx.subscribe_in(&composer, window, |this, _, event, window, cx| {
@@ -3494,7 +3767,10 @@ impl Desktop {
 
     pub(super) fn room_activity(&self, room: &Room) -> Option<Activity> {
         let state = self.agents.states.get(&room.id);
-        if state.is_some_and(|state| state.approvals().next().is_some()) {
+        if state.is_some_and(|state| {
+            state.approvals().next().is_some()
+                || state.pending.iter().any(|a| a["kind"] == "discard")
+        }) {
             return Some(Activity::NeedsYou);
         }
         if state.is_some_and(RoomState::failed) {
@@ -3819,6 +4095,60 @@ mod tests {
             shared_links(&messages),
             vec!["http://b.test", "https://a.test/docs"]
         );
+    }
+
+    #[test]
+    fn approval_needs_the_exact_offer_and_a_visible_operation() {
+        let mut action = json!({"kind":"approval","task_id":"t","execution_generation":1,"member_id":"m",
+            "request_id":"r","approval":{"description":"summary","choices":["deny","once"]}});
+        assert_eq!(action_method(&action, Some("once")), None);
+        assert_eq!(action_method(&action, Some("deny")), Some("groups.approve"));
+        action["approval"]["command"] = json!("pwd");
+        assert_eq!(approval_operation(&action), Some("pwd"));
+        assert_eq!(action_method(&action, Some("once")), Some("groups.approve"));
+        action["approval"]["prompt_id"] = json!("other");
+        assert_eq!(action_method(&action, Some("once")), None);
+        action["approval"] =
+            json!({"command":"<terminal> (rule)","description":"Run pwd","choices":["deny"]});
+        assert_eq!(approval_operation(&action), Some("Run pwd"));
+        assert_eq!(action_method(&action, Some("once")), None);
+        action["kind"] = json!("discard");
+        assert_eq!(action_method(&action, None), Some("groups.discard"));
+        action["execution_generation"] = json!(0);
+        assert_eq!(action_method(&action, None), None);
+    }
+
+    #[test]
+    fn scheduler_identity_is_never_inferred_from_a_name() {
+        for (id, scheduled) in [("cron:1", true), ("cron-notice:2", true), ("uid:3", false)] {
+            let row=RoomEvent::from_wire(&json!({"seq":1,"kind":"message.user","actor":{"kind":"user","id":id,"display_name":"cron:task"},"payload":{"text":"test"}}),None).unwrap();
+            assert_eq!(row.scheduled.is_some(), scheduled);
+        }
+    }
+
+    #[test]
+    fn only_the_matching_receipt_or_durable_user_event_confirms_a_room_send() {
+        let post = PendingRoomPost {
+            id: "abc".into(),
+            key: "room:r".into(),
+            files: vec![],
+            payload: json!({"thread_id":"topic","text":"hello"}),
+        };
+        assert!(!post.matches_receipt(&json!({"accepted":true})));
+        assert!(!post.matches_receipt(&json!({"accepted":true,"client_event_id":"other"})));
+        assert!(!post.matches_receipt(&json!({"accepted":false,"client_event_id":"abc"})));
+        assert!(post.matches_receipt(&json!({"accepted":true,"client_event_id":"abc"})));
+        let stored: PendingRoomPost = serde_json::from_value(json!(post)).unwrap();
+        assert_eq!(post.request("r"), stored.request("r"));
+        let mut message = event(
+            1,
+            "message.user",
+            json!({"thread_id":"topic","text":"hello"}),
+        );
+        assert!(!post.logged(&[message.clone()]));
+        message.event_id =
+            "user:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into();
+        assert!(post.logged(&[message]));
     }
 
     #[test]

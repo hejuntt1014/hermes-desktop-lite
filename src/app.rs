@@ -773,6 +773,10 @@ impl Desktop {
     }
 
     fn persist(&mut self, cx: &mut Context<Self>) {
+        self.persist_checked(cx);
+    }
+
+    fn persist_checked(&mut self, cx: &mut Context<Self>) -> bool {
         // A theme on preview is never recorded: the file keeps the one before it.
         let previewing = self
             .theme_designer
@@ -794,7 +798,9 @@ impl Desktop {
             cx.notify();
         } else {
             self.prune_clipboard_files();
+            return true;
         }
+        false
     }
 
     fn draft_changed(&mut self, cx: &mut Context<Self>) {

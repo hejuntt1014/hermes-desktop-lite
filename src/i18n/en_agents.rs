@@ -28,6 +28,15 @@ pub(super) fn translate(source: &str) -> &str {
         "暂时不可用" => "Unavailable",
         "正在停止" => "Stopping",
         "任务统计" => "Task totals",
+        "定时消息投递地址" => "Scheduled delivery address",
+        "复制投递地址" => "Copy delivery address",
+        "丢弃任务" => "Discard task",
+        "确认丢弃" => "Confirm discard",
+        "无法核实具体操作" => "Operation unavailable for review",
+        "消息尚未确认，重试会使用同一条消息" => {
+            "Delivery unconfirmed. Retry uses the same message ID."
+        }
+        "无法保存群聊草稿" => "Could not save the group draft",
         "粘贴文件" => "Paste files",
         "剪贴板中没有文件路径" => "No file paths on the clipboard",
         "智能体" => "Agents",
