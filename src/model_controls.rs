@@ -308,6 +308,23 @@ pub(super) struct ModelControls {
 }
 
 impl ModelControls {
+    /// Refresh the default shown on draft tabs without switching live sessions.
+    pub fn profile_default_changed(&mut self, profile: &str, choice: &ModelChoice) {
+        let scope = MenuScope {
+            profile: profile.to_owned(),
+            session: None,
+        };
+        self.menus.pending.remove(&scope);
+        for state in [
+            self.menus.entries.get_mut(&scope),
+            self.catalogs.get_mut(profile),
+        ] {
+            if let Some(CatalogState::Loaded(catalog)) = state {
+                catalog.current = Some(choice.clone());
+            }
+        }
+    }
+
     pub fn new(search: Entity<InputState>) -> Self {
         Self {
             search,

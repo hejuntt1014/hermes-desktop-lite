@@ -29,6 +29,7 @@ use serde_json::{Map, Value, json};
 use crate::session::{Summary, string};
 use crate::settings::{PendingRoomPost, RoomDraft, RoomReply};
 
+use super::agent_config::{AgentConfig, ModelConfirmation};
 use super::group_files::{Download, Previews, RoomFile, RoomPost};
 use super::{Call, Desktop, rpc_error};
 
@@ -1408,6 +1409,40 @@ pub(super) struct AgentForm {
     pub clone_default: bool,
     /// Editing this agent; `None` creates one.
     pub editing: Option<String>,
+    pub appearance: Map<String, Value>,
+    pub loading_config: bool,
+    pub config: Option<AgentConfig>,
+    pub confirmation: Option<ModelConfirmation>,
+}
+
+fn appearance(
+    name: &str,
+    title: &str,
+    description: &str,
+    color: Option<u32>,
+) -> Map<String, Value> {
+    let mut fields = Map::new();
+    fields.insert(
+        "title".into(),
+        json!(if title.is_empty() { name } else { title }),
+    );
+    fields.insert(
+        "description".into(),
+        json!((!description.is_empty()).then_some(description)),
+    );
+    fields.insert("color".into(), json!(color.map(color_text)));
+    fields
+}
+
+impl AgentForm {
+    pub fn current_appearance(&self, cx: &gpui::App) -> Map<String, Value> {
+        appearance(
+            self.name.read(cx).value().trim(),
+            self.title.read(cx).value().trim(),
+            self.description.read(cx).value().trim(),
+            self.color,
+        )
+    }
 }
 
 pub(super) struct RoomForm {
@@ -1599,6 +1634,8 @@ pub(super) struct Agents {
     pub bot_chats: HashMap<String, String>,
     opening: HashSet<String>,
     pub panel: Panel,
+    describe_unsupported: bool,
+    pub configure_unsupported: bool,
     pub groups_capable: Option<bool>,
     /// The gateway can run members' turns (rooms can be read without it).
     pub groups_driver: bool,
@@ -1680,6 +1717,9 @@ pub(super) enum AgentCall {
     Avatar(String),
     SetAvatar(String),
     Configure(String),
+    EditorDescribe(gpui::EntityId),
+    EditorModels(gpui::EntityId),
+    SaveEdit(gpui::EntityId, Value),
     Create {
         name: String,
         meta: Value,
@@ -1717,6 +1757,8 @@ pub(super) enum AgentCall {
 impl Desktop {
     pub(super) fn agents_connected(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.agents.ready = false;
+        self.agents.describe_unsupported = false;
+        self.agents.configure_unsupported = false;
         self.agents.groups_capable = None;
         self.agents.methods.clear();
         self.agents.avatar_requests.clear();
@@ -1809,6 +1851,17 @@ impl Desktop {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if error.is_some_and(|error| error["code"] == -32601) {
+            match &call {
+                AgentCall::EditorDescribe(_) | AgentCall::Describe(_) | AgentCall::DefaultSoul => {
+                    self.agents.describe_unsupported = true;
+                }
+                AgentCall::SaveEdit(..) | AgentCall::Configure(_) | AgentCall::Soul => {
+                    self.agents.configure_unsupported = true;
+                }
+                _ => {}
+            }
+        }
         match call {
             AgentCall::Roster => {
                 self.agents.loading = false;
@@ -1872,6 +1925,13 @@ impl Desktop {
                     }
                 })
                 .detach();
+            }
+            AgentCall::EditorDescribe(id) => {
+                self.agent_config_snapshot(id, response, error, window, cx);
+            }
+            AgentCall::EditorModels(id) => self.agent_model_options(id, response, cx),
+            AgentCall::SaveEdit(id, patch) => {
+                self.finish_agent_edit(id, patch, response, error, cx)
             }
             AgentCall::SetAvatar(name) | AgentCall::Configure(name) => {
                 self.agents.panel.busy = false;
@@ -2693,12 +2753,27 @@ impl Desktop {
             }
             state
         });
+        let loading_config = agent.as_ref().is_some_and(|agent| {
+            !self.agents.describe_unsupported
+                && self.call(
+                    "profiles.describe",
+                    json!({"name": agent.name}),
+                    Call::Agents(AgentCall::EditorDescribe(title.entity_id())),
+                )
+        });
         self.agents.panel.agent_form = Some(AgentForm {
             name,
             title,
             description,
             color: agent.as_ref().and_then(|agent| agent.color),
             clone_default: true,
+            appearance: agent
+                .as_ref()
+                .map(|a| appearance(&a.name, &a.title, &a.description, a.color))
+                .unwrap_or_default(),
+            loading_config,
+            config: None,
+            confirmation: None,
             editing: agent.map(|agent| agent.name),
         });
         if self
@@ -2723,41 +2798,26 @@ impl Desktop {
             return;
         }
         let name = form.name.read(cx).value().trim().to_owned();
-        let title = form.title.read(cx).value().trim().to_owned();
-        let description = form.description.read(cx).value().trim().to_owned();
-        let mut fields = Map::new();
-        fields.insert(
-            "title".into(),
-            json!(if title.is_empty() {
-                name.clone()
-            } else {
-                title
-            }),
-        );
-        fields.insert(
-            "description".into(),
-            if description.is_empty() {
-                Value::Null
-            } else {
-                json!(description)
-            },
-        );
-        fields.insert(
-            "color".into(),
-            form.color
-                .map_or(Value::Null, |color| json!(color_text(color))),
-        );
+        let mut fields = form.current_appearance(cx);
         if let Some(editing) = form.editing.clone() {
             let Some(agent) = self.agents.agent(&editing) else {
                 return;
             };
-            let patch = agent.meta_patch(fields);
-            self.agents.panel.busy = self.call(
-                "profiles.configure",
-                patch,
-                Call::Agents(AgentCall::Configure(editing)),
-            );
-            self.agents.panel.agent_form = None;
+            let mut patch = if fields == form.appearance {
+                json!({"name": editing})
+            } else {
+                agent.meta_patch(fields)
+            };
+            if let Some(config) = &form.config
+                && let Err(message) = config.write(&mut patch, cx)
+            {
+                self.agents.panel.error = Some(message.into());
+            } else if patch.as_object().is_some_and(|obj| obj.len() == 1) {
+                self.agents.panel.agent_form = None;
+                self.agents.panel.error = None;
+            } else {
+                self.save_agent_edit(patch);
+            }
             cx.notify();
             return;
         }

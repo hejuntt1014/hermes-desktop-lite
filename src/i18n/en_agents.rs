@@ -44,6 +44,18 @@ pub(super) fn translate(source: &str) -> &str {
         "管理智能体和群聊" => "Manage agents and groups",
         "新建智能体" => "New agent",
         "编辑智能体" => "Edit agent",
+        "正在读取智能体设置…" => "Loading agent settings…",
+        "智能体资料" => "Agent details",
+        "提供商" => "Provider",
+        "默认模型" => "Default model",
+        "请同时填写提供商和默认模型" => "Enter both a provider and a default model",
+        "搜索技能" => "Search skills",
+        "没有匹配的技能" => "No matching skills",
+        "工具集" => "Toolsets",
+        "全选或全不选会恢复网关的默认工具集。" => {
+            "Selecting all or none restores the gateway’s default toolsets."
+        }
+        "MCP 服务器" => "MCP servers",
         "新建群聊" => "New group",
         "创建群聊" => "Create group",
         "群聊" => "Groups",

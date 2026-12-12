@@ -118,6 +118,8 @@ mod reference_menu;
 use reference_menu::{PathLookup, ReferenceMenu};
 #[path = "agents.rs"]
 mod agents;
+#[path = "agent_config.rs"]
+mod agent_config;
 #[path = "cron_inbox.rs"]
 mod cron_inbox;
 #[path = "cron_tasks.rs"]

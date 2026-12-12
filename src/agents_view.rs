@@ -9,7 +9,13 @@ use gpui::{
     Context, Div, Focusable, IntoElement, ObjectFit, SharedString, Stateful, Window, div, img,
     prelude::*, px,
 };
+use gpui_component::{
+    Disableable,
+    button::{Button, ButtonVariants},
+    menu::{DropdownMenu, PopupMenuItem},
+};
 
+use crate::app::agent_config::{AgentConfig, Checklist, ModelFields, ModelConfirmation, Section};
 use crate::app::agents::{
     Activity, Agent, COLORS, Line, MAX_MEMBERS, MIN_MEMBERS, MemberPhase, NOTES_LIMIT,
     PURPOSE_LIMIT, Pause, Room, RoomProgress, RoomSettings, RoomState, RoomTools, Selection,
@@ -708,7 +714,7 @@ impl Desktop {
                                     }
                                 })),
                             )
-                            .child(
+                            .children((!self.agents.configure_unsupported).then(|| {
                                 action_button("agent-edit", tr("编辑"), available).on_click(
                                     cx.listener(move |this, _, window, cx| {
                                         if available {
@@ -719,8 +725,8 @@ impl Desktop {
                                             )
                                         }
                                     }),
-                                ),
-                            )
+                                )
+                            }))
                             .child(
                                 action_button(
                                     "agent-avatar",
@@ -832,6 +838,9 @@ impl Desktop {
         let Some(form) = self.agents.panel.agent_form.as_ref() else {
             return div();
         };
+        if let Some(confirm) = &form.confirmation {
+            return self.agent_model_confirmation(confirm, cx);
+        }
         let busy = self.agents.panel.busy;
         let available = self.out.is_some() && !busy;
         let creating = form.editing.is_none();
@@ -892,6 +901,10 @@ impl Desktop {
                                 )
                             })),
                     ))
+                    .children(form.loading_config.then(|| quiet(tr("正在读取智能体设置…"))))
+                    .children(form.config.as_ref().map(|config| {
+                        self.agent_config_view(config, available, cx)
+                    }))
                     .children(creating.then(|| {
                         let on = form.clone_default;
                         div()
@@ -959,6 +972,261 @@ impl Desktop {
                             }
                         })),
                     ),
+            )
+    }
+
+    fn agent_model_confirmation(&self, confirm: &ModelConfirmation, cx: &mut Context<Self>) -> Div {
+        let available = self.out.is_some() && !self.agents.panel.busy;
+        div()
+            .size_full()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(tr("确认模型切换")),
+            )
+            .child(quiet(format!(
+                "{} · {}",
+                string(&confirm.request, "provider"),
+                string(&confirm.request, "model")
+            )))
+            .child(
+                div()
+                    .id("agent-model-warning")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .text_size(px(12.))
+                    .text_color(ink(SECONDARY))
+                    .child(confirm.message.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        action_button("agent-model-cancel", tr("取消"), true).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.agents.panel.agent_form = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        primary("agent-model-confirm", tr("继续"), available).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if available
+                                    && let Some(confirm) = this
+                                        .agents
+                                        .panel
+                                        .agent_form
+                                        .as_mut()
+                                        .and_then(|form| form.confirmation.take())
+                                {
+                                    this.save_agent_edit(confirm.request);
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    ),
+            )
+    }
+
+    fn agent_config_view(
+        &self,
+        config: &AgentConfig,
+        available: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .children(config.model.as_ref().map(|model| {
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(self.agent_model_field(model, true, available, cx))
+                    .child(self.agent_model_field(model, false, available, cx))
+            }))
+            .children(
+                config
+                    .lists
+                    .iter()
+                    .map(|list| self.agent_checklist(config, list, available, cx)),
+            )
+    }
+
+    fn agent_model_field(
+        &self,
+        fields: &ModelFields,
+        provider: bool,
+        available: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (label, input, id) = if provider {
+            (tr("提供商"), &fields.provider, "agent-provider")
+        } else {
+            (tr("默认模型"), &fields.model, "agent-model")
+        };
+        let providers = fields.providers.clone();
+        let value = fields.provider.read(cx).value();
+        let active = providers.iter().position(|p| p.matches(value.trim()));
+        let has_options = if provider {
+            !providers.is_empty()
+        } else {
+            active.is_some_and(|i| !providers[i].models.is_empty())
+        };
+        let provider_input = fields.provider.clone();
+        let model_input = fields.model.clone();
+        let input = super::text_field(input).disabled(!available);
+        if !has_options {
+            return field(label, input).flex_1().min_w_0();
+        }
+        let menu = Button::new(id)
+            .ghost()
+            .compact()
+            .disabled(!available)
+            .child(svg_symbol(icons::CHEVRON_DOWN, 12., MUTED))
+            .dropdown_menu_with_anchor(gpui::Anchor::TopLeft, move |mut menu, _, cx| {
+                menu = menu.scrollable(true).max_h(px(300.));
+                if provider {
+                    for (index, option) in providers.iter().enumerate() {
+                        let provider_input = provider_input.clone();
+                        let model_input = model_input.clone();
+                        let providers = providers.clone();
+                        let selected = active == Some(index);
+                        menu = menu.item(
+                            PopupMenuItem::new(option.label.clone())
+                                .checked(selected)
+                                .on_click(move |_, window, cx| {
+                                    let option = &providers[index];
+                                    provider_input.update(cx, |state, cx| {
+                                        state.replace_all(option.slug.clone(), window, cx)
+                                    });
+                                    let current = model_input.read(cx).value();
+                                    if !selected
+                                        && !option.models.iter().any(|id| id == current.trim())
+                                    {
+                                        let first =
+                                            option.models.first().cloned().unwrap_or_default();
+                                        model_input.update(cx, |state, cx| {
+                                            state.replace_all(first, window, cx)
+                                        });
+                                    }
+                                }),
+                        );
+                    }
+                } else if let Some(index) = active {
+                    let current = model_input.read(cx).value();
+                    for model in &providers[index].models {
+                        let target = model_input.clone();
+                        let model = model.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(model.clone())
+                                .checked(model == current.trim())
+                                .on_click(move |_, window, cx| {
+                                    target.update(cx, |state, cx| {
+                                        state.replace_all(model.clone(), window, cx)
+                                    });
+                                }),
+                        );
+                    }
+                }
+                menu
+            });
+        field(label, input.suffix(menu)).flex_1().min_w_0()
+    }
+
+    fn agent_checklist(
+        &self,
+        config: &AgentConfig,
+        list: &Checklist,
+        available: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let section = list.section;
+        let enabled = list.items.iter().filter(|item| item.enabled).count();
+        let total = list.items.len();
+        let skills = section == Section::Skills;
+        let query = config.filter.read(cx).value().trim().to_lowercase();
+        let rows: Vec<_> = list
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                !skills || query.is_empty() || item.name.to_lowercase().contains(&query)
+            })
+            .map(|(index, item)| {
+                div()
+                    .id(("agent-capability", index))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(28.))
+                    .px_2()
+                    .rounded(px(5.))
+                    .text_size(px(12.))
+                    .text_color(ink(INK))
+                    .when(available, |row| {
+                        row.cursor_pointer().hover(|style| style.bg(rgb(SELECTED)))
+                    })
+                    .child(check_box(item.enabled))
+                    .child(div().flex_1().min_w_0().truncate().child(item.name.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if available
+                            && !this.agents.panel.busy
+                            && let Some(item) = this
+                                .agents
+                                .panel
+                                .agent_form
+                                .as_mut()
+                                .and_then(|form| form.config.as_mut())
+                                .and_then(|config| {
+                                    config.lists.iter_mut().find(|list| list.section == section)
+                                })
+                                .and_then(|list| list.items.get_mut(index))
+                        {
+                            item.enabled = !item.enabled;
+                            cx.notify();
+                        }
+                    }))
+            })
+            .collect();
+        let empty = rows.is_empty();
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(quiet(format!("{} · {enabled}/{total}", section.label())))
+            .children(
+                (skills && total > 6)
+                    .then(|| super::text_field(&config.filter).disabled(!available)),
+            )
+            .child(
+                div()
+                    .id(section.label())
+                    .max_h(px(174.))
+                    .overflow_y_scroll()
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .rounded(px(5.))
+                    .p_1()
+                    .children(rows)
+                    .children(empty.then(|| quiet(tr("没有匹配的技能")).px_2())),
+            )
+            .children(
+                (section == Section::Toolsets
+                    && list.changed()
+                    && (enabled == total || enabled == 0))
+                    .then(|| quiet(tr("全选或全不选会恢复网关的默认工具集。"))),
             )
     }
 
@@ -2768,7 +3036,9 @@ fn swatch(
                 .child(svg_symbol(icons::NO_COLOR, 10., MUTED)),
         })
         .on_click(cx.listener(move |this, _, _, cx| {
-            if let Some(form) = this.agents.panel.agent_form.as_mut() {
+            if !this.agents.panel.busy
+                && let Some(form) = this.agents.panel.agent_form.as_mut()
+            {
                 form.color = color;
                 cx.notify();
             }
