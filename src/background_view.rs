@@ -597,6 +597,7 @@ impl Desktop {
             .flex_col()
             .gap_4()
             .child(self.theme_presets(cx))
+            .child(self.motion_preferences(cx))
             .child(
                 div()
                     .flex()

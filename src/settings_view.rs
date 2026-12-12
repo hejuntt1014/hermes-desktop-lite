@@ -457,6 +457,43 @@ impl Desktop {
         )
     }
 
+    /// Theme motion and its frame rate, shown under the themes in 外观.
+    pub(super) fn motion_preferences(&self, cx: &mut Context<Self>) -> Div {
+        let display = &self.settings.display;
+        div()
+            .flex()
+            .flex_col()
+            .child(setting_row(
+                tr("主题动效"),
+                Some(tr("动态主题的天气与互动：落雪、花瓣、星空、深海等。")),
+                Switch::new("motion-effects")
+                    .small()
+                    .checked(display.motion_effects)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.settings.display.motion_effects = *checked;
+                        this.persist(cx);
+                        cx.notify();
+                    })),
+            ))
+            .when(display.motion_effects, |rows| {
+                rows.child(setting_row(
+                    tr("动效帧率"),
+                    Some(tr("越高越流畅，也越耗电；窗口在后台时为 10 帧。")),
+                    segments(
+                        "motion-frame-rate",
+                        [
+                            (MotionFrameRate::Fps30, "30"),
+                            (MotionFrameRate::Fps60, "60"),
+                            (MotionFrameRate::Display, tr("跟随屏幕")),
+                        ],
+                        display.motion_frame_rate,
+                        |this, rate, _, _| this.settings.display.motion_frame_rate = rate,
+                        cx,
+                    ),
+                ))
+            })
+    }
+
     fn chat_preferences(&self, cx: &mut Context<Self>) -> Div {
         let display = &self.settings.display;
         div()
@@ -504,35 +541,6 @@ impl Desktop {
                         cx.notify();
                     })),
             ))
-            .child(setting_row(
-                tr("主题动效"),
-                Some(tr("动态主题的天气与互动：落雪、花瓣、星空、深海等。")),
-                Switch::new("motion-effects")
-                    .small()
-                    .checked(display.motion_effects)
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.settings.display.motion_effects = *checked;
-                        this.persist(cx);
-                        cx.notify();
-                    })),
-            ))
-            .when(display.motion_effects, |rows| {
-                rows.child(setting_row(
-                    tr("动效帧率"),
-                    Some(tr("越高越流畅，也越耗电；窗口在后台时为 10 帧。")),
-                    segments(
-                        "motion-frame-rate",
-                        [
-                            (MotionFrameRate::Fps30, "30"),
-                            (MotionFrameRate::Fps60, "60"),
-                            (MotionFrameRate::Display, tr("跟随屏幕")),
-                        ],
-                        display.motion_frame_rate,
-                        |this, rate, _, _| this.settings.display.motion_frame_rate = rate,
-                        cx,
-                    ),
-                ))
-            })
             .child(setting_row(
                 tr("对话时间线"),
                 Some(tr("显示会话右侧的轮次定位刻度。")),
