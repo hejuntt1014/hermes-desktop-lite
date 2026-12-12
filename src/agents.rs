@@ -6,8 +6,8 @@
 //! that a registry, and `profiles.list` reports it as `canonical_session`).
 //! As on the official desktop, every profile on the gateway is an agent; the
 //! default one shows as "Hermes". `ui_meta["hermes-bots"]` in `profile.yaml`
-//! only holds how an agent looks and whether it is hidden. Lite writes it when
-//! someone creates, edits or hides an agent, never just for opening a chat.
+//! holds its appearance and roster preferences. Lite never writes it just
+//! for opening a chat.
 //! (A gateway turns on agent-to-agent messaging once any profile carries it.)
 //!
 //! The mention rules and the identification note follow the official desktop's
@@ -32,6 +32,9 @@ use crate::settings::{PendingRoomPost, RoomDraft, RoomReply};
 use super::agent_config::{AgentConfig, ModelConfirmation};
 use super::group_files::{Download, Previews, RoomFile, RoomPost};
 use super::{Call, Desktop, rpc_error};
+
+#[path = "agent_roster.rs"]
+pub(super) mod roster;
 
 pub(super) const BOT_CHAT_TITLE: &str = "Bot Chat";
 const META_KEY: &str = "hermes-bots";
@@ -65,6 +68,9 @@ pub(super) struct Agent {
     pub chat_tip: Option<String>,
     pub preview: String,
     pub last_active: f64,
+    // Separate from the Bot Chat timestamp used for unread markers.
+    latest_session_at: f64,
+    latest_preview: String,
     pub previous_names: Vec<String>,
     pub working: bool,
     meta: Map<String, Value>,
@@ -140,6 +146,12 @@ impl Agent {
             chat_tip,
             preview,
             last_active,
+            latest_session_at: last_active.max(
+                row["last_session"]["last_active"]
+                    .as_f64()
+                    .unwrap_or_default(),
+            ),
+            latest_preview: string(&row["last_session"], "preview").to_owned(),
             previous_names: row["previous_names"]
                 .as_array()
                 .into_iter()
@@ -149,7 +161,9 @@ impl Agent {
                 .collect(),
             // Workers heartbeat at least once a minute while they run.
             working: worker_active > 0. && now - worker_active < 90.,
-            meta_revision: row["ui_meta_revisions"][META_KEY].as_u64(),
+            meta_revision: row["ui_meta_revisions"]
+                .as_object()
+                .map(|_| row["ui_meta_revisions"][META_KEY].as_u64().unwrap_or(0)),
             meta,
         })
     }
@@ -196,6 +210,10 @@ impl Agent {
         if !block.contains_key("title") {
             block.insert("title".into(), json!(self.title));
         }
+        self.meta_request(block)
+    }
+
+    fn meta_request(&self, block: Map<String, Value>) -> Value {
         let mut patch = json!({"name": self.name, "ui_meta": {META_KEY: block}});
         if let Some(revision) = self.meta_revision {
             patch["ui_meta_expected_revisions"] = json!({META_KEY: revision});
@@ -1625,6 +1643,7 @@ pub(super) const NOTES_LIMIT: usize = 4096;
 #[derive(Default)]
 pub(super) struct Agents {
     pub roster: Vec<Agent>,
+    pub organization: roster::Organization,
     pub ready: bool,
     pub failed: bool,
     pub loading: bool,
@@ -1676,8 +1695,7 @@ impl Agents {
         self.rooms.iter().find(|room| room.id == id)
     }
 
-    /// Agents the lists show: every profile that is not hidden, most recent
-    /// first.
+    /// Visible agents, pinned first and then by recent activity.
     pub fn listed(&self) -> Vec<&Agent> {
         self.sorted(false)
     }
@@ -1694,9 +1712,9 @@ impl Agents {
             .filter(|agent| agent.hidden == hidden)
             .collect();
         agents.sort_by(|a, b| {
-            b.last_active
-                .partial_cmp(&a.last_active)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            b.pinned()
+                .cmp(&a.pinned())
+                .then_with(|| b.roster_time().total_cmp(&a.roster_time()))
                 .then_with(|| a.title.cmp(&b.title))
         });
         agents
@@ -1714,6 +1732,7 @@ impl Agents {
 
 pub(super) enum AgentCall {
     Roster,
+    Organize,
     Avatar(String),
     SetAvatar(String),
     Configure(String),
@@ -1816,7 +1835,7 @@ impl Desktop {
     }
 
     pub(super) fn load_agents(&mut self, _cx: &mut Context<Self>) {
-        if self.agents.loading || self.out.is_none() {
+        if self.agents.loading || self.agents.organization.saving() || self.out.is_none() {
             return;
         }
         self.agents.loading = self.call(
@@ -1856,15 +1875,23 @@ impl Desktop {
                 AgentCall::EditorDescribe(_) | AgentCall::Describe(_) | AgentCall::DefaultSoul => {
                     self.agents.describe_unsupported = true;
                 }
-                AgentCall::SaveEdit(..) | AgentCall::Configure(_) | AgentCall::Soul => {
+                AgentCall::SaveEdit(..)
+                | AgentCall::Configure(_)
+                | AgentCall::Organize
+                | AgentCall::Soul => {
                     self.agents.configure_unsupported = true;
                 }
                 _ => {}
             }
         }
         match call {
+            AgentCall::Organize => self.finish_roster_write(response, error, cx),
             AgentCall::Roster => {
                 self.agents.loading = false;
+                if std::mem::take(&mut self.agents.organization.stale_poll) {
+                    self.load_agents(cx);
+                    return;
+                }
                 if error.is_some() {
                     self.agents.failed = true;
                 } else if let Some(rows) = response["profiles"].as_array() {
@@ -1876,6 +1903,7 @@ impl Desktop {
                     self.agents.ready = true;
                     self.agents.failed = false;
                     self.agents.protocol_injected = response["bot_mode_protocol"] == true;
+                    self.adopt_roster_sections(cx);
                     self.seed_agent_seen(cx);
                     self.backfill_souls();
                     for agent in &self.agents.roster {
@@ -2029,6 +2057,9 @@ impl Desktop {
                         .iter()
                         .all(|method| methods.is_empty() || methods.contains(method));
                 self.agents.groups_capable = Some(capable);
+                if !capable {
+                    self.agents.organization.kind = roster::Kind::All;
+                }
                 self.agents.methods = methods
                     .into_iter()
                     .filter(|_| capable)
@@ -2400,7 +2431,8 @@ impl Desktop {
             .agents
             .roster
             .iter()
-            .filter(|agent| agent.enlisted && !agent.is_default)
+            // Filing a plain profile must never rewrite its persona.
+            .filter(|agent| agent.enlisted && !agent.is_default && !agent.only_roster_meta())
             .map(|agent| agent.name.clone())
             .filter(|name| !self.agents.soul_checked.contains(name))
             .collect();

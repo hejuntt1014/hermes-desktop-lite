@@ -23,6 +23,14 @@ pub struct Settings {
     pub remote_auth: Option<RemoteAuth>,
     pub saved_gateways: BTreeMap<String, SavedGateway>,
     pub workspaces: BTreeMap<String, Workspace>,
+    // Like the desktop plugin, keep order and empty sections on this device.
+    // Membership and names travel with each profile's hermes-bots metadata.
+    #[serde(
+        rename = "bot-sections-v1",
+        deserialize_with = "read_bot_sections",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub bot_sections: Vec<BotSection>,
     pub display: DisplayPreferences,
     pub attachment_transport: AttachmentTransport,
     pub attachment_download: AttachmentDownload,
@@ -32,6 +40,30 @@ pub struct Settings {
     pub window: Option<SavedWindow>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub clipboard_files: BTreeSet<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotSection {
+    pub id: String,
+    pub name: String,
+}
+
+fn read_bot_sections<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<BotSection>, D::Error> {
+    let value = serde_json::Value::deserialize(de)?;
+    let mut seen = BTreeSet::new();
+    Ok(value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let id = row["id"].as_str()?.trim();
+            let name = row["name"].as_str()?.trim();
+            (!id.is_empty() && !name.is_empty() && seen.insert(id)).then(|| BotSection {
+                id: id.into(),
+                name: name.into(),
+            })
+        })
+        .collect())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

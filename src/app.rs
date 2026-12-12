@@ -327,6 +327,7 @@ pub struct Desktop {
     references: ReferenceMenu,
     clipboard_pastes: HashMap<String, usize>,
     search: Entity<InputState>,
+    roster_search: Entity<InputState>,
     address: Entity<InputState>,
     token: Entity<InputState>,
     rename: Entity<InputState>,
@@ -408,6 +409,8 @@ impl Desktop {
                 .placeholder(tr("输入消息…"))
         });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索会话")));
+        let roster_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索智能体和群聊")));
         let palette_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索会话或操作…")));
         let transcript_search =
@@ -463,6 +466,9 @@ impl Desktop {
                     cx.notify();
                 }
             }),
+            cx.subscribe_in(&roster_search, window, |_, _, _: &InputEvent, _, cx| {
+                cx.notify()
+            }),
             cx.subscribe_in(&search, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::Change) {
                     let query = this.search.read(cx).value().trim().to_owned();
@@ -492,6 +498,7 @@ impl Desktop {
             token,
             rename,
             search,
+            roster_search,
             composer,
             composer_expanded: false,
             slash_menu: SlashMenu::default(),
@@ -693,6 +700,8 @@ impl Desktop {
         self.next = None;
         self.refreshing = false;
         self.query.clear();
+        self.roster_search
+            .update(cx, |field, cx| field.set_value("", window, cx));
         self.search
             .update(cx, |field, cx| field.set_value("", window, cx));
         self.workspace_mut().restore_tabs();
@@ -871,6 +880,7 @@ impl Desktop {
         });
         for (input, placeholder) in [
             (&self.search, tr("搜索会话")),
+            (&self.roster_search, tr("搜索智能体和群聊")),
             (&self.palette.input, tr("搜索会话或操作…")),
             (&self.transcript_find.input, tr("会话内查找")),
             (&self.model_controls.search, tr("搜索模型或提供商")),

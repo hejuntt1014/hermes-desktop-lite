@@ -1,6 +1,10 @@
 //! Agents in the sidebar, and the agents panel: the roster, an agent's page,
 //! the agent editor, group chats and the new-group form.
 
+#[path = "agent_roster_view.rs"]
+mod roster_view;
+
+use crate::app::agents::roster::{self, ActivityFilter, Band, Kind, SectionEdit};
 use crate::theme::{ink, rgb, rgba};
 
 use crate::i18n::text as tr;
@@ -155,8 +159,34 @@ impl Desktop {
     }
 
     /// The sidebar's Agents tab: every agent as a chat, then the group chats.
-    pub(super) fn agents_page(&self, cx: &mut Context<Self>) -> Div {
-        let listed = self.agents.listed();
+    pub(super) fn agents_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let state = &self.agents.organization;
+        let query = roster::needle(&self.roster_search.read(cx).value());
+        let filtered =
+            !query.is_empty() || state.kind != Kind::All || state.activity != ActivityFilter::All;
+        let taken = hermes_taken(&self.agents.roster);
+        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.;
+        let matches = |agent: &&Agent| {
+            state.kind != Kind::Rooms
+                && agent.matches_search(&query, taken)
+                && agent.matches_activity(state.activity, now, || self.agent_activity(agent))
+        };
+        let listed: Vec<_> = self.agents.listed().into_iter().filter(matches).collect();
+        let hidden: Vec<_> = self.agents.hidden().into_iter().filter(matches).collect();
+        let rooms: Vec<_> = self
+            .agents
+            .rooms
+            .iter()
+            .filter(|room| {
+                self.agents.groups_capable == Some(true)
+                    && state.kind != Kind::Agents
+                    && room.matches_search(&query)
+                    && state
+                        .activity
+                        .matches(room.updated_at, now, || self.room_activity(room))
+            })
+            .collect();
+        let no_matches = filtered && listed.is_empty() && hidden.is_empty() && rooms.is_empty();
         let current = self.current_bot_chat();
         let mut list = div()
             .id("agents-page")
@@ -167,22 +197,37 @@ impl Desktop {
             .pb_2()
             .flex()
             .flex_col()
-            .child(
-                page_section(icons::ROBOT, tr("智能体")).child(
-                    icon_button("agents-manage", icons::ELLIPSIS, tr("管理智能体和群聊"))
-                        .size(px(21.))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_agents(Selection::None, window, cx)
-                        })),
-                ),
-            );
-        list = list.children(
-            listed
-                .iter()
-                .map(|agent| self.sidebar_agent_row(agent, current.as_deref(), cx)),
-        );
-        let hidden = self.agents.hidden();
-        if listed.is_empty() {
+            .children(state.error.clone().map(|message| {
+                error_note(message).flex().items_center().child(
+                    icon_button("dismiss-roster-error", icons::TAB_CLOSE, tr("关闭")).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.agents.organization.error = None;
+                            cx.notify();
+                        }),
+                    ),
+                )
+            }))
+            .children((state.kind != Kind::Rooms).then(|| {
+                page_section(icons::ROBOT, tr("智能体"))
+                    .children(self.can_organize().then(|| {
+                        icon_button("new-section", icons::FOLDER, tr("新建分组"))
+                            .size(px(21.))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.section_dialog(SectionEdit::Create(None), window, cx)
+                            }))
+                    }))
+                    .child(
+                        icon_button("agents-manage", icons::ELLIPSIS, tr("管理智能体和群聊"))
+                            .size(px(21.))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_agents(Selection::None, window, cx)
+                            })),
+                    )
+            }));
+        if no_matches {
+            list = list.child(div().px_2().py_1().child(quiet(tr("没有匹配的结果"))));
+        }
+        if listed.is_empty() && !filtered {
             let status = if hidden.is_empty() || !self.agents.ready {
                 self.agents_status()
             } else {
@@ -190,8 +235,36 @@ impl Desktop {
             };
             list = list.child(div().px_2().py_1().child(quiet(status)));
         }
+        if state.kind != Kind::Rooms {
+            for (band, rows) in roster::bands(&self.settings.bot_sections, listed, filtered) {
+                match band {
+                    Band::Section(section) => {
+                        let open = filtered || !state.collapsed.contains(&section.id);
+                        list = list.child(self.section_heading(
+                            section,
+                            rows.len(),
+                            open,
+                            filtered,
+                            cx,
+                        ));
+                        if !open {
+                            continue;
+                        }
+                    }
+                    Band::Pinned => list = list.child(list_heading(tr("已置顶"))),
+                    Band::Unassigned if !self.settings.bot_sections.is_empty() => {
+                        list = list.child(list_heading(tr("未分组")));
+                    }
+                    _ => {}
+                }
+                list = list.children(
+                    rows.into_iter()
+                        .map(|agent| self.sidebar_agent_row(agent, current.as_deref(), cx)),
+                );
+            }
+        }
         if !hidden.is_empty() {
-            let open = self.agents.show_hidden;
+            let open = filtered || self.agents.show_hidden;
             list = list.child(
                 div()
                     .id("agents-hidden-toggle")
@@ -203,30 +276,43 @@ impl Desktop {
                     .gap_1()
                     .px_2()
                     .rounded(px(5.))
-                    .cursor_pointer()
                     .text_size(px(11.))
                     .text_color(ink(MUTED))
-                    .hover(|style| style.bg(rgb(super::sidebar_view::SIDEBAR_HOVER)))
-                    .child(svg_symbol(
-                        if open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT },
-                        11.,
-                        MUTED,
-                    ))
+                    .when(!filtered, |row| {
+                        row.cursor_pointer()
+                            .hover(|style| style.bg(rgb(super::sidebar_view::SIDEBAR_HOVER)))
+                            .child(svg_symbol(
+                                if open {
+                                    icons::CHEVRON_DOWN
+                                } else {
+                                    icons::CHEVRON_RIGHT
+                                },
+                                11.,
+                                MUTED,
+                            ))
+                    })
                     .child(tr("已隐藏"))
-                    .child(div().text_color(ink(0xa3abb8)).child(hidden.len().to_string()))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.agents.show_hidden = !this.agents.show_hidden;
-                        cx.notify();
-                    })),
+                    .child(
+                        div()
+                            .text_color(ink(0xa3abb8))
+                            .child(hidden.len().to_string()),
+                    )
+                    .when(!filtered, |row| {
+                        row.on_click(cx.listener(|this, _, _, cx| {
+                            this.agents.show_hidden = !this.agents.show_hidden;
+                            cx.notify();
+                        }))
+                    }),
             );
             if open {
-                list = list.children(hidden.iter().map(|agent| {
-                    self.sidebar_agent_row(agent, current.as_deref(), cx)
-                        .opacity(0.62)
-                }));
+                list = list.children(
+                    hidden
+                        .iter()
+                        .map(|agent| self.sidebar_agent_row(agent, current.as_deref(), cx)),
+                );
             }
         }
-        if self.agents.groups_capable == Some(true) {
+        if self.agents.groups_capable == Some(true) && state.kind != Kind::Agents {
             let active_room = self.active_room();
             list = list.child(
                 page_section(icons::DISCUSSION, tr("群聊")).mt_2().child(
@@ -237,7 +323,7 @@ impl Desktop {
                         })),
                 ),
             );
-            list = list.children(self.agents.rooms.iter().map(|room| {
+            list = list.children(rooms.iter().map(|room| {
                 let id = room.id.clone();
                 let selected = active_room.as_deref() == Some(room.id.as_str());
                 let handles = room
@@ -274,7 +360,7 @@ impl Desktop {
                 }))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_room(&id, window, cx)))
             }));
-            if self.agents.rooms.is_empty() {
+            if rooms.is_empty() && !filtered {
                 list = list.child(
                     div()
                         .px_2()
@@ -289,31 +375,40 @@ impl Desktop {
             .flex()
             .flex_col()
             .child(
-                div().p_3().flex().flex_col().child(
-                    div()
-                        .id("new-agent")
-                        .px_2()
-                        .h(px(32.))
-                        .flex()
-                        .gap_2()
-                        .items_center()
-                        .cursor_pointer()
-                        .rounded(px(5.))
-                        .hover(|style| style.bg(rgb(SELECTED)))
-                        .child(svg_symbol(icons::PLUS, 16., MUTED))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(13.))
-                                .text_color(ink(SECONDARY))
-                                .child(tr("新建智能体")),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_agents(Selection::NewAgent, window, cx)
-                        })),
-                ),
+                div()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("new-agent")
+                            .px_2()
+                            .h(px(32.))
+                            .flex()
+                            .gap_2()
+                            .items_center()
+                            .cursor_pointer()
+                            .rounded(px(5.))
+                            .hover(|style| style.bg(rgb(SELECTED)))
+                            .child(svg_symbol(icons::PLUS, 16., MUTED))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .text_color(ink(SECONDARY))
+                                    .child(tr("新建智能体")),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_agents(Selection::NewAgent, window, cx)
+                            })),
+                    )
+                    .child(
+                        self.sidebar_search(&self.roster_search, window, cx)
+                            .child(self.roster_filters(cx)),
+                    ),
             )
             .child(list)
     }
@@ -323,7 +418,7 @@ impl Desktop {
         agent: &Agent,
         current: Option<&str>,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> gpui::AnyElement {
         let name = agent.name.clone();
         let selected = current == Some(agent.name.as_str());
         let detail = [&agent.preview, &agent.description]
@@ -332,20 +427,35 @@ impl Desktop {
             .find(|text| !text.is_empty())
             .map(|text| text.replace('\n', " "))
             .unwrap_or_else(|| format!("@{}", agent.name));
-        page_row(
+        let detail = if agent.pinned()
+            && let Some(section) = self
+                .settings
+                .bot_sections
+                .iter()
+                .find(|s| Some(s.id.as_str()) == agent.section_id())
+        {
+            format!("{} · {detail}", section.name)
+        } else {
+            detail
+        };
+        let row = page_row(
             SharedString::from(format!("agent-row-{}", agent.name)),
             selected,
         )
         .h(px(44.))
+        .group("sidebar-agent")
+        .when(agent.hidden, |row| row.opacity(0.62))
         .child(self.agent_avatar(agent, 28.))
         .child(row_text(agent.title.clone(), detail, selected))
+        .children(agent.pinned().then(|| svg_symbol(icons::PIN, 12., MUTED)))
         .children(self.agent_activity(agent).map(|activity| {
             activity_dot(
                 SharedString::from(format!("agent-dot-{}", agent.name)),
                 activity,
             )
         }))
-        .on_click(cx.listener(move |this, _, window, cx| this.open_bot_chat(&name, window, cx)))
+        .on_click(cx.listener(move |this, _, window, cx| this.open_bot_chat(&name, window, cx)));
+        self.agent_row_menu(row, agent, cx)
     }
 
     fn agents_status(&self) -> &'static str {
@@ -487,10 +597,29 @@ impl Desktop {
                         })
                         .px_2()
                     }))
-                    .children(agents.into_iter().map(|agent| {
-                        let selected = selection == &Selection::Agent(agent.name.clone());
-                        self.roster_row(agent, selected, cx)
-                    }))
+                    .children(
+                        roster::bands(&self.settings.bot_sections, agents, false)
+                            .into_iter()
+                            .map(|(band, rows)| {
+                                let heading = match band {
+                                    Band::Pinned => Some(tr("已置顶")),
+                                    Band::Section(section) => Some(section.name.as_str()),
+                                    Band::Unassigned => (!self.settings.bot_sections.is_empty())
+                                        .then(|| tr("未分组")),
+                                };
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .children(heading.map(|label| list_heading(label.to_owned())))
+                                    .children(rows.into_iter().map(|agent| {
+                                        let selected =
+                                            selection == &Selection::Agent(agent.name.clone());
+                                        self.roster_row(agent, selected, cx)
+                                    }))
+                            }),
+                    )
                     .children((!hidden.is_empty()).then(|| list_heading(tr("已隐藏"))))
                     .children(hidden.into_iter().map(|agent| {
                         let selected = selection == &Selection::Agent(agent.name.clone());
@@ -617,6 +746,7 @@ impl Desktop {
                             .child(agent.name.clone())
                     })),
             )
+            .children(agent.pinned().then(|| svg_symbol(icons::PIN, 12., MUTED)))
             .children(agent.working.then(|| {
                 div()
                     .size(px(6.))
@@ -2926,7 +3056,7 @@ fn error_note(text: impl Into<SharedString>) -> Div {
         .py_1()
 }
 
-fn list_heading(text: &'static str) -> Div {
+fn list_heading(text: impl Into<SharedString>) -> Div {
     div()
         .px_2()
         .pt_2()
@@ -2934,7 +3064,8 @@ fn list_heading(text: &'static str) -> Div {
         .text_size(px(10.5))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(ink(MUTED))
-        .child(text)
+        .truncate()
+        .child(text.into())
 }
 
 fn section(label: &'static str, body: impl IntoElement) -> Div {

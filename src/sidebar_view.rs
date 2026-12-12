@@ -54,9 +54,6 @@ impl Render for PinnedDrag {
 
 impl Desktop {
     pub(super) fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let search = self.search.read(cx);
-        let searching = search.focus_handle(cx).is_focused(window);
-        let has_query = search.text().len() > 0;
         let winter = self.ambient_effect().is_some();
         let agents_tab = self.sidebar_agents();
         let list = div()
@@ -109,7 +106,7 @@ impl Desktop {
                     .child(div().flex_1())
                     .when(!agents_tab, |header| header.child(self.session_list_actions(cx))),
             )
-            .when(agents_tab, |list| list.child(self.agents_page(cx)))
+            .when(agents_tab, |list| list.child(self.agents_page(window, cx)))
             .when(!agents_tab, |list| {
                 list.child(
                     div()
@@ -171,51 +168,7 @@ impl Desktop {
                                     }),
                                 ),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(6.))
-                                .items_center()
-                                .mx_2()
-                                .h(px(26.))
-                                .border_b_1()
-                                .border_color(gpui::transparent_black())
-                                .when(searching, |field| field.border_color(rgb(ACCENT)))
-                                .child(svg_symbol(
-                                    icons::SIDEBAR_SEARCH,
-                                    14.,
-                                    if searching || has_query {
-                                        MUTED
-                                    } else {
-                                        0xb0b7bf
-                                    },
-                                ))
-                                .child(
-                                    div().flex_1().min_w_0().child(
-                                        Input::new(&self.search)
-                                            .appearance(false)
-                                            .bordered(false)
-                                            .small()
-                                            .px_0(),
-                                    ),
-                                )
-                                .children(has_query.then(|| {
-                                    icon_button(
-                                        "clear-sidebar-search",
-                                        icons::TAB_CLOSE,
-                                        tr("清除搜索"),
-                                    )
-                                    .size(px(21.))
-                                    .on_click(cx.listener(
-                                        |this, _, window, cx| {
-                                            this.search.update(cx, |input, cx| {
-                                                input.replace_all("", window, cx);
-                                                input.focus(window, cx);
-                                            });
-                                        },
-                                    ))
-                                })),
-                        ),
+                        .child(self.sidebar_search(&self.search, window, cx)),
                 )
             })
             .when(!agents_tab, |list| list.child(self.sidebar_sessions(cx)))
@@ -234,6 +187,55 @@ impl Desktop {
             false,
         )
         .child(crate::ambience::anchor(crate::ambience::Surface::Sidebar))
+    }
+
+    pub(super) fn sidebar_search(
+        &self,
+        field: &gpui::Entity<gpui_component::input::InputState>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let search = field.read(cx);
+        let searching = search.focus_handle(cx).is_focused(window);
+        let has_query = search.text().len() > 0;
+        let clear = field.clone();
+        div()
+            .flex()
+            .gap(px(6.))
+            .items_center()
+            .mx_2()
+            .h(px(26.))
+            .border_b_1()
+            .border_color(gpui::transparent_black())
+            .when(searching, |field| field.border_color(rgb(ACCENT)))
+            .child(svg_symbol(
+                icons::SIDEBAR_SEARCH,
+                14.,
+                if searching || has_query {
+                    MUTED
+                } else {
+                    0xb0b7bf
+                },
+            ))
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(field)
+                        .appearance(false)
+                        .bordered(false)
+                        .small()
+                        .px_0(),
+                ),
+            )
+            .children(has_query.then(|| {
+                icon_button("clear-sidebar-search", icons::TAB_CLOSE, tr("清除搜索"))
+                    .size(px(21.))
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        clear.update(cx, |input, cx| {
+                            input.replace_all("", window, cx);
+                            input.focus(window, cx);
+                        });
+                    }))
+            }))
     }
 
     /// The profile the conversation list shows, as a quiet list row rather than a form control.
