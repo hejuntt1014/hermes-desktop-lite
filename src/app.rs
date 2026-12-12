@@ -81,6 +81,8 @@ mod provider_panel;
 mod skills_panel;
 #[path = "toolsets_panel.rs"]
 mod toolsets_panel;
+#[path = "messaging_panel.rs"]
+mod messaging_panel;
 use settings_view::SettingsView;
 #[path = "palette.rs"]
 mod palette;

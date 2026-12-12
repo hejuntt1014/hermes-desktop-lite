@@ -36,6 +36,7 @@ pub(super) enum SettingsPage {
     Skills,
     Mcp,
     Toolsets,
+    Messaging,
     Shortcuts,
     Pet,
 }
@@ -57,6 +58,7 @@ impl SettingsPage {
             Self::Skills => tr("技能"),
             Self::Mcp => "MCP",
             Self::Toolsets => tr("工具集"),
+            Self::Messaging => tr("消息平台"),
             Self::Shortcuts => tr("键盘快捷键"),
             Self::Pet => tr("桌面宠物"),
         }
@@ -74,6 +76,7 @@ impl SettingsPage {
             Self::Skills => icons::ZAP,
             Self::Mcp => icons::SETTINGS,
             Self::Toolsets => icons::LIST_DETAILS,
+            Self::Messaging => icons::MAIL,
             Self::Shortcuts => icons::TERMINAL,
             Self::Pet => icons::PET,
         }
@@ -85,6 +88,7 @@ pub(super) struct SettingsView {
     pub(super) providers: super::provider_panel::Panel,
     pub(super) skills: Option<super::skills_panel::Panel>,
     pub(super) toolsets: Option<super::toolsets_panel::Panel>,
+    pub(super) messaging: Option<super::messaging_panel::Panel>,
     pub page: SettingsPage,
     gateway_expanded: bool,
     pub connection_error: Option<gpui::SharedString>,
@@ -136,6 +140,7 @@ impl SettingsView {
             providers: Default::default(),
             skills: None,
             toolsets: None,
+            messaging: None,
             connection_error: None,
             focus: cx.focus_handle(),
             previous_focus: None,
@@ -316,6 +321,7 @@ impl Desktop {
                     Some(SettingsPage::Skills),
                     Some(SettingsPage::Mcp),
                     Some(SettingsPage::Toolsets),
+                    Some(SettingsPage::Messaging),
                     Some(SettingsPage::Shortcuts),
                 ]
                 .into_iter()
@@ -374,6 +380,7 @@ impl Desktop {
             SettingsPage::Skills => self.skills_preferences(window, cx),
             SettingsPage::Mcp => self.mcp_preferences(cx),
             SettingsPage::Toolsets => self.toolsets_preferences(cx),
+            SettingsPage::Messaging => self.messaging_preferences(cx),
             SettingsPage::Shortcuts => shortcuts(),
             SettingsPage::Pet => self.pet_preferences(window, cx),
         };
@@ -457,6 +464,11 @@ impl Desktop {
                                         })
                                         .when(page == SettingsPage::Toolsets, |area| {
                                             area.when_some(self.settings_view.toolsets.as_ref(), |area, panel| {
+                                                area.track_scroll(panel.scroll())
+                                            })
+                                        })
+                                        .when(page == SettingsPage::Messaging, |area| {
+                                            area.when_some(self.settings_view.messaging.as_ref(), |area, panel| {
                                                 area.track_scroll(panel.scroll())
                                             })
                                         })
