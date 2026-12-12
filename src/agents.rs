@@ -435,6 +435,7 @@ pub(super) fn valid_profile_name(name: &str) -> bool {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Member {
+    pub wire: Value,
     pub member_id: String,
     pub profile: String,
     pub handle: String,
@@ -446,7 +447,7 @@ pub(super) struct Room {
     pub id: String,
     pub name: String,
     pub members: Vec<Member>,
-    pub revision: u64,
+    pub revision: Option<u64>,
     pub latest_seq: u64,
     pub updated_at: f64,
 }
@@ -465,13 +466,14 @@ impl Room {
                 .into_iter()
                 .flatten()
                 .map(|member| Member {
+                    wire: member.clone(),
                     member_id: string(member, "member_id").to_owned(),
                     profile: string(member, "profile").to_owned(),
                     handle: string(member, "handle").to_owned(),
                     display_name: string(member, "display_name").to_owned(),
                 })
                 .collect(),
-            revision: row["revision"].as_u64().unwrap_or_default(),
+            revision: row["revision"].as_u64(),
             latest_seq: row["latest_seq"].as_u64().unwrap_or_default(),
             updated_at: row["updated_at"].as_f64().unwrap_or_default(),
         })
@@ -1141,7 +1143,97 @@ pub(super) fn mention_token(text: &str, cursor: usize) -> Option<(std::ops::Rang
     Some((start..cursor + tail, word.to_owned()))
 }
 
+/// Keep the roster and revision together while polling updates the live room.
+pub(super) struct MemberEditor {
+    pub room: Room,
+    pub picked: HashSet<String>,
+    pub candidates: Vec<Value>,
+    event_id: String,
+}
+
+impl MemberEditor {
+    fn new(room: &Room, agents: &Agents) -> Self {
+        let additions: Vec<_> = agents
+            .roster
+            .iter()
+            .filter(|agent| {
+                agents.seatable.contains(&agent.name)
+                    && !room.members.iter().any(|m| {
+                        m.member_id.eq_ignore_ascii_case(&agent.name)
+                            || (m.wire["target"]["kind"] != "peer" && m.profile == agent.name)
+                    })
+            })
+            .collect();
+        let mut candidates: Vec<_> = room.members.iter().map(|m| m.wire.clone()).collect();
+        candidates.extend(
+            room_members(&additions, hermes_taken(&agents.roster))
+                .into_iter()
+                .filter(|row| {
+                    !room
+                        .members
+                        .iter()
+                        .any(|m| m.handle.eq_ignore_ascii_case(string(row, "handle")))
+                }),
+        );
+        Self {
+            room: room.clone(),
+            picked: room.members.iter().map(|m| m.member_id.clone()).collect(),
+            candidates,
+            event_id: uuid::Uuid::new_v4().simple().to_string(),
+        }
+    }
+
+    pub fn toggle(&mut self, id: &str) {
+        if !self.picked.remove(id) && self.picked.len() < MAX_MEMBERS {
+            self.picked.insert(id.to_owned());
+        }
+        self.event_id = uuid::Uuid::new_v4().simple().to_string();
+    }
+
+    pub fn request(&self, agents: &Agents) -> Option<Value> {
+        let revision = self.room.revision?;
+        if !(MIN_MEMBERS..=MAX_MEMBERS).contains(&self.picked.len())
+            || (self.picked.len() == self.room.members.len()
+                && self
+                    .room
+                    .members
+                    .iter()
+                    .all(|m| self.picked.contains(&m.member_id)))
+            || self
+                .room
+                .members
+                .iter()
+                .any(|m| m.wire["target"]["kind"] == "peer" && !self.picked.contains(&m.member_id))
+        {
+            return None;
+        }
+        let members: Vec<_> = self
+            .candidates
+            .iter()
+            .filter(|row| self.picked.contains(string(row, "member_id")))
+            .collect();
+        for row in &members {
+            if !self
+                .room
+                .members
+                .iter()
+                .any(|m| m.member_id == string(row, "member_id"))
+                && !agents
+                    .seatable
+                    .iter()
+                    .any(|name| name == string(row, "profile"))
+            {
+                return None;
+            }
+        }
+        Some(
+            json!({"room_id":self.room.id, "event_id":self.event_id, "expected_revision":revision, "members":members}),
+        )
+    }
+}
+
 pub(super) struct RoomSettings {
+    pub editor: Option<MemberEditor>,
     pub routing: String,
     pub lead: String,
     pub purpose: gpui::Entity<gpui_component::input::InputState>,
@@ -1166,6 +1258,7 @@ pub(super) struct Agents {
     pub groups_capable: Option<bool>,
     /// The gateway can run members' turns (rooms can be read without it).
     pub groups_driver: bool,
+    pub methods: HashSet<String>,
     pub seatable: Vec<String>,
     pub rooms: Vec<Room>,
     pub feeds: HashMap<String, Feed>,
@@ -1249,6 +1342,7 @@ pub(super) enum AgentCall {
     Capabilities,
     Rooms,
     RoomCreate(String),
+    Members(String),
     Log(String),
     Send(String),
     RoomAction(String),
@@ -1265,6 +1359,7 @@ impl Desktop {
     pub(super) fn agents_connected(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.agents.ready = false;
         self.agents.groups_capable = None;
+        self.agents.methods.clear();
         self.agents.avatar_requests.clear();
         self.agents.default_soul = None;
         self.agents.soul_checked.clear();
@@ -1509,6 +1604,11 @@ impl Desktop {
                         .iter()
                         .all(|method| methods.is_empty() || methods.contains(method));
                 self.agents.groups_capable = Some(capable);
+                self.agents.methods = methods
+                    .into_iter()
+                    .filter(|_| capable)
+                    .map(str::to_owned)
+                    .collect();
                 self.agents.groups_driver = response["driver"] != false;
                 self.agents.seatable = response["seatable_profiles"]
                     .as_array()
@@ -1623,6 +1723,48 @@ impl Desktop {
                     }
                 }
                 self.fetch_room_log(&id);
+                cx.notify();
+            }
+            AgentCall::Members(id) => {
+                let ui = &mut self.agents.room_ui;
+                if ui.room == id {
+                    ui.busy = false;
+                    ui.error = error.map(|error| {
+                        if error["data"]["reason"] == "room_membership_busy"
+                            || error["message"] == "room_membership_busy"
+                        {
+                            tr("请等群聊空闲后再修改成员").into()
+                        } else {
+                            rpc_error(error).into()
+                        }
+                    });
+                }
+                if error.is_none() {
+                    if let Some(room) = Room::from_wire(&response["room"]).filter(|r| r.id == id) {
+                        if ui.room == id
+                            && let Some(settings) = &mut ui.settings
+                        {
+                            settings.editor = None;
+                            if !room.members.iter().any(|m| m.member_id == settings.lead) {
+                                settings.lead = room
+                                    .members
+                                    .first()
+                                    .map(|m| m.member_id.clone())
+                                    .unwrap_or_default();
+                            }
+                        }
+                        if let Some(old) = self.agents.rooms.iter_mut().find(|r| r.id == id) {
+                            *old = room;
+                        }
+                    }
+                }
+                self.fetch_room_state(&id);
+                self.fetch_room_log(&id);
+                self.call(
+                    "groups.list",
+                    json!({"limit":100}),
+                    Call::Agents(AgentCall::Rooms),
+                );
                 cx.notify();
             }
             AgentCall::RoomAction(id) => {
@@ -2671,7 +2813,13 @@ impl Desktop {
                     .map(|member| member.member_id.clone())
             })
             .unwrap_or_default();
+        self.call(
+            "groups.capabilities",
+            json!({}),
+            Call::Agents(AgentCall::Capabilities),
+        );
         self.agents.room_ui.settings = Some(RoomSettings {
+            editor: None,
             routing: state.routing.clone(),
             lead,
             purpose,
@@ -2679,6 +2827,54 @@ impl Desktop {
         });
         self.agents.room_ui.rename = None;
         self.agents.room_ui.confirm_disband = false;
+        cx.notify();
+    }
+
+    pub(super) fn edit_members(&mut self, cx: &mut Context<Self>) {
+        let Some(room) = self.agents.room(&self.agents.room_ui.room) else {
+            return;
+        };
+        let editor = MemberEditor::new(room, &self.agents);
+        if let Some(settings) = &mut self.agents.room_ui.settings {
+            settings.editor = Some(editor);
+            self.agents.room_ui.error = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn membership_busy(&self, id: &str) -> bool {
+        self.agents
+            .states
+            .get(id)
+            .is_some_and(|s| s.working || !s.pending.is_empty())
+            || self
+                .agents
+                .feeds
+                .get(id)
+                .is_some_and(|f| f.sending > 0 || !replying(&f.events).is_empty())
+    }
+
+    pub(super) fn save_members(&mut self, cx: &mut Context<Self>) {
+        let ui = &self.agents.room_ui;
+        if ui.busy
+            || self.membership_busy(&ui.room)
+            || !self.agents.methods.contains("groups.members.update")
+        {
+            return;
+        }
+        let Some(params) = ui
+            .settings
+            .as_ref()
+            .and_then(|s| s.editor.as_ref())
+            .and_then(|editor| editor.request(&self.agents))
+        else {
+            return;
+        };
+        self.agents.room_ui.busy = self.call(
+            "groups.members.update",
+            params,
+            Call::Agents(AgentCall::Members(ui.room.clone())),
+        );
         cx.notify();
     }
 
@@ -3173,6 +3369,29 @@ mod tests {
         assert_eq!(members[1]["display_name"], "Ops");
         assert_eq!(members[2]["handle"], "all2");
         assert!(members[2].get("display_name").is_none());
+    }
+
+    #[test]
+    fn membership_preserves_existing_seats_and_revision() {
+        let room = Room::from_wire(&json!({"room_id":"r","revision":4,"members":[
+            {"member_id":"remote","profile":"ops","handle":"peer","target":{"kind":"peer","install_id":"p"}},
+            {"member_id":"gone","profile":"old","handle":"old"}
+        ]})).unwrap();
+        let mut agents = Agents::default();
+        agents.roster.push(agent("ops", None));
+        agents.seatable.push("ops".into());
+        let mut editor = MemberEditor::new(&room, &agents);
+        assert!(editor.request(&agents).is_none());
+        editor.toggle("gone");
+        assert!(editor.request(&agents).is_none());
+        editor.toggle("ops");
+        let request = editor.request(&agents).unwrap();
+        assert_eq!(request["expected_revision"], 4);
+        assert_eq!(request["members"][0], room.members[0].wire);
+        assert_eq!(request["members"][1]["profile"], "ops");
+        assert_eq!(editor.request(&agents).unwrap(), request);
+        agents.seatable.clear();
+        assert!(editor.request(&agents).is_none());
     }
 
     #[test]

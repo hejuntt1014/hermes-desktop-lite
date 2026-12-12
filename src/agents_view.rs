@@ -1459,6 +1459,108 @@ impl Desktop {
         settings: &RoomSettings,
         cx: &mut Context<Self>,
     ) -> Div {
+        let ui = &self.agents.room_ui;
+        let can_edit =
+            self.agents.methods.contains("groups.members.update") && room.revision.is_some();
+        if can_edit && let Some(editor) = &settings.editor {
+            let busy = self.membership_busy(&room.id);
+            let ready =
+                !busy && !ui.busy && self.out.is_some() && editor.request(&self.agents).is_some();
+            let count = editor.picked.len();
+            let rows = editor.candidates.iter().map(|row| {
+                let id = string(row, "member_id").to_owned();
+                let picked = editor.picked.contains(&id);
+                let locked = busy
+                    || ui.busy
+                    || row["target"]["kind"] == "peer"
+                    || (!picked && count >= MAX_MEMBERS);
+                let profile = string(row, "profile");
+                let label = row["display_name"].as_str().unwrap_or(profile);
+                div()
+                    .id(SharedString::from(format!("member-edit-{id}")))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(34.))
+                    .flex_none()
+                    .px_2()
+                    .rounded(px(5.))
+                    .when(picked, |row| row.bg(rgb(SELECTED)))
+                    .when(locked, |row| row.opacity(0.55))
+                    .child(check_box(picked))
+                    .child(self.member_avatar(profile, 22.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_color(ink(INK))
+                            .child(label.to_owned()),
+                    )
+                    .child(quiet(format!("@{}", string(row, "handle"))))
+                    .when(!locked, |row| {
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(rgb(SELECTED)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(editor) = this
+                                    .agents
+                                    .room_ui
+                                    .settings
+                                    .as_mut()
+                                    .and_then(|s| s.editor.as_mut())
+                                {
+                                    editor.toggle(&id);
+                                    cx.notify();
+                                }
+                            }))
+                    })
+            });
+            return div().px(px(super::TRANSCRIPT_INSET)).pt_2().child(
+                panel()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .text_size(px(12.))
+                    .child(counted(tr("成员"), count, MAX_MEMBERS))
+                    .child(
+                        div()
+                            .id("room-members")
+                            .max_h(px(210.))
+                            .overflow_y_scroll()
+                            .children(rows),
+                    )
+                    .children(busy.then(|| quiet(tr("请等群聊空闲后再修改成员"))))
+                    .children((count < MIN_MEMBERS).then(|| quiet(tr("群聊需要 2 到 6 个成员"))))
+                    .children(ui.error.clone().map(error_note))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                action_button("members-cancel", tr("取消"), !ui.busy).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        let ui = &mut this.agents.room_ui;
+                                        if !ui.busy
+                                            && let Some(settings) = &mut ui.settings
+                                        {
+                                            settings.editor = None;
+                                            ui.error = None;
+                                            cx.notify();
+                                        }
+                                    }),
+                                ),
+                            )
+                            .child(primary("members-save", tr("保存成员"), ready).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    if ready {
+                                        this.save_members(cx);
+                                    }
+                                }),
+                            )),
+                    ),
+            );
+        }
         let modes = state.map_or_else(
             || vec!["everyone".to_owned(), "lead".to_owned()],
             |state| state.routing_modes.clone(),
@@ -1614,6 +1716,15 @@ impl Desktop {
                                     .map(|error| quiet(error).text_color(ink(DANGER))),
                             ),
                         )
+                        .child(div().children(can_edit.then(|| {
+                            action_button("edit-members", tr("管理成员"), available).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    if available {
+                                        this.edit_members(cx);
+                                    }
+                                }),
+                            )
+                        })))
                         .child(
                             action_button("room-settings-cancel", tr("取消"), true).on_click(
                                 cx.listener(|this, _, _, cx| {

@@ -3,6 +3,9 @@
 
 pub(super) fn translate(source: &str) -> &str {
     match source {
+        "管理成员" => "Manage members",
+        "保存成员" => "Save members",
+        "请等群聊空闲后再修改成员" => "Wait until the group is idle to change members",
         "智能体" => "Agents",
         "智能体和群聊" => "Agents and groups",
         "管理智能体和群聊" => "Manage agents and groups",
