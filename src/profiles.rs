@@ -154,6 +154,7 @@ impl Desktop {
             let _ = view.update_in(cx, |this, window, cx| {
                 this.profiles.entries = entries;
                 let serving_changed = this.profiles.serving != serving;
+                this.terminals.resolve_serving_profile(&serving);
                 this.profiles.serving = serving;
                 this.sync_profile_editor(window, cx);
                 this.sync_tab_sidebar(window, cx);
@@ -480,6 +481,7 @@ impl Desktop {
         }
         self.unread_sessions.forget_profile(old);
         self.model_controls.forget_profile(old);
+        self.terminals.forget_profile(old);
         self.retire_agent_name(old, new);
         self.sync_tab_sidebar(window, cx);
         self.profiles.pages.retain(|(profile, _), _| profile != old);

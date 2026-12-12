@@ -848,6 +848,7 @@ impl Render for Desktop {
                                 this.children(chat_header)
                                     .children(content)
                                     .children(composer)
+                                    .children(self.terminal_pane(window, cx))
                                     .children(
                                         self.transcript_find
                                             .open
@@ -1163,7 +1164,7 @@ impl Desktop {
                 )
             })
             .when(!connecting, |bar| {
-                let chrome_width = 37. * 5.
+                let chrome_width = 37. * if self.terminal_available() { 6. } else { 5. }
                     + 28.
                     + if client_chrome {
                         CAPTION_BUTTON_WIDTH * 3.
@@ -1196,6 +1197,15 @@ impl Desktop {
                         .on_click(
                             cx.listener(|this, _, window, cx| this.toggle_review(window, cx)),
                         ),
+                )
+            })
+            .when(!connecting && self.terminal_available(), |bar| {
+                bar.child(
+                    chrome("title-terminal", svg_symbol(icons::TERMINAL, 16., MUTED))
+                        .aria_label(tr("网关终端"))
+                        .when(self.terminal_open(), |button| button.bg(rgb(SELECTED)))
+                        .tooltip(|window, cx| Tooltip::new(tr("网关终端")).build(window, cx))
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx))),
                 )
             })
             .child(

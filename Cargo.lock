@@ -3431,6 +3431,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "hermes-client-core",
+ "hermes-terminal",
  "icu_normalizer",
  "image",
  "jsonc-parser",
@@ -3464,6 +3465,13 @@ dependencies = [
  "wry",
  "x11rb",
  "zip",
+]
+
+[[package]]
+name = "hermes-terminal"
+version = "0.1.0"
+dependencies = [
+ "unicode-width",
 ]
 
 [[package]]

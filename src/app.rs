@@ -54,6 +54,8 @@ use pane_layout::PaneResize;
 pub(crate) use pane_layout::initial_window_bounds;
 #[path = "remote_refs.rs"]
 mod remote_refs;
+#[path = "terminal/mod.rs"]
+mod terminal;
 #[path = "review.rs"]
 mod review;
 use review::Review;
@@ -359,6 +361,7 @@ pub struct Desktop {
     theme_editor: Option<theme_editor::ThemeEditor>,
     theme_designer: theme_designer::ThemeDesigner,
     files: WorkspaceFiles,
+    terminals: terminal::Terminals,
     review: Review,
     attachment_cache: attachment_cache::AttachmentCache,
     file_download: FileDownload,
@@ -528,6 +531,7 @@ impl Desktop {
             theme_editor: None,
             theme_designer: Default::default(),
             settings_view: SettingsView::new(&settings, cx),
+            terminals: Default::default(),
             files: WorkspaceFiles::new(cx.focus_handle()),
             review: Review::new(cx.focus_handle()),
             attachment_cache: Default::default(),
@@ -713,6 +717,7 @@ impl Desktop {
         self.busy_input = BusyInput::default();
         self.close_image(window, cx);
         self.close_review(window, cx);
+        self.terminals = Default::default();
         self.files.clear();
         self.attachment_cache.clear();
         self.review.clear();
@@ -1592,6 +1597,7 @@ impl Desktop {
                 version,
             } => {
                 self.out = Some(out);
+                self.probe_terminal(cx);
                 self.projects = projects::Projects::new(project_sessions_paging);
                 self.cwd_unavailable = false;
                 self.import_unavailable = false;
