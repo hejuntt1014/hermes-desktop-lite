@@ -110,6 +110,9 @@ gpui::actions!(
     ]
 );
 
+/// Seconds of inactivity after which the text caret stops blinking.
+const CARET_BLINK_SECS: u64 = 5;
+
 fn main() -> Result<()> {
     #[cfg(windows)]
     match std::env::args_os().nth(1).as_deref().and_then(std::ffi::OsStr::to_str) {
@@ -142,6 +145,15 @@ fn main() -> Result<()> {
             );
             let settings = settings::Settings::load();
             gpui_component::init(cx);
+            // Each caret blink redraws the whole window. Stop blinking (caret stays
+            // visible) a few seconds after the last keystroke, focus or move, so a
+            // focused composer does not keep the window repainting while idle.
+            gpui_component::Theme::update(cx, |theme| {
+                theme.cursor_blink = gpui_component::input::CursorBlink::blinking(
+                    std::time::Duration::from_millis(500),
+                )
+                .with_idle_timeout(std::time::Duration::from_secs(CARET_BLINK_SECS));
+            });
             i18n::apply(
                 settings
                     .as_ref()

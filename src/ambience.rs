@@ -396,15 +396,14 @@ fn keep_animating(layer: WeakEntity<Layer>, window: &mut Window, cx: &mut App) {
     if !window.is_visible() {
         return;
     }
-    if window.is_window_active() {
-        window.request_animation_frame();
-        return;
-    }
-    // A window in the background keeps its weather at a lower rate.
+    // Every weather frame repaints the whole window, so pace it with a timer
+    // instead of following the display (60–144 Hz): 30 fps reads as smooth
+    // for drifting weather, and a window in the background drops to 10 fps.
     if with(|scene| std::mem::replace(&mut scene.timer_pending, true)) {
         return;
     }
-    let timer = cx.background_executor().timer(Duration::from_millis(66));
+    let interval = if window.is_window_active() { ACTIVE_FRAME } else { BACKGROUND_FRAME };
+    let timer = cx.background_executor().timer(interval);
     cx.spawn(async move |cx| {
         timer.await;
         with(|scene| scene.timer_pending = false);
@@ -412,6 +411,10 @@ fn keep_animating(layer: WeakEntity<Layer>, window: &mut Window, cx: &mut App) {
     })
     .detach();
 }
+
+/// Weather frame pacing: about 30 fps in the active window, 10 fps behind.
+const ACTIVE_FRAME: Duration = Duration::from_millis(33);
+const BACKGROUND_FRAME: Duration = Duration::from_millis(100);
 
 impl Scene {
     fn tick(&mut self, window: &Window) {
