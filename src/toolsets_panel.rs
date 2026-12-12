@@ -6,9 +6,9 @@ use std::collections::HashSet;
 use gpui::{
     Context, Div, Entity, FontWeight, ScrollHandle, Subscription, Task, Window, div, prelude::*, px,
 };
+use super::settings_view::{panel_action, panel_link, panel_progress};
 use gpui_component::{
     Disableable, Sizable,
-    button::{Button, ButtonVariants},
     input::{InputEvent, InputState},
     switch::Switch,
 };
@@ -16,7 +16,7 @@ use gpui_component::{
 use super::{Desktop, settings_view::SettingsPage, view::text_field};
 use crate::{
     gateway::Gateway,
-    i18n::{format_text, text as tr},
+    i18n::text as tr,
     style::MUTED,
     theme::{ink, rgb},
 };
@@ -80,7 +80,7 @@ impl Desktop {
         };
         if let Some(panel) = &self.settings_view.toolsets
             && (visible || panel.writing())
-            && panel.profile == self.active_profile()
+            && (panel.writing() || panel.profile == self.settings_profile())
             && panel.gateway.uses_same_connection(gateway)
         {
             return;
@@ -100,7 +100,7 @@ impl Desktop {
         });
         self.settings_view.toolsets = Some(Panel {
             gateway: gateway.clone(),
-            profile: self.active_profile().to_owned(),
+            profile: self.settings_profile().to_owned(),
             search,
             _watch: watch,
             rows: None,
@@ -264,34 +264,25 @@ impl Desktop {
         let Some(panel) = &self.settings_view.toolsets else {
             return body.child(tr("网关未连接"));
         };
-        let profile = self.profile_label(&panel.profile);
         let mut header = div().flex().flex_wrap().gap_2().items_center();
         if panel.detail.is_some() {
             header = header.child(
-                Button::new("toolsets-back")
-                    .small()
-                    .ghost()
+                panel_link("toolsets-back", cx)
                     .label(tr("返回"))
                     .disabled(panel.writing())
                     .on_click(cx.listener(|this, _, _, cx| this.toolset_back(cx))),
             );
         }
-        header = header.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(format_text!("配置档案 · {profile}", "Profile · {profile}")),
-        );
+        header = header.child(self.settings_profile_tabs(
+            &panel.profile, panel.writing() || panel.detail.as_ref().is_some_and(|d| d.edit.is_some()), cx,
+        ));
         let refresh = panel
             .detail
             .as_ref()
             .map_or(panel.supports(Op::List), |d| d.edit.is_none() && panel.supports(Op::Config));
         if refresh {
             header = header.child(
-                Button::new("toolsets-refresh")
-                    .small()
-                    .ghost()
+                panel_link("toolsets-refresh", cx)
                     .label(tr("刷新"))
                     .disabled(panel.busy())
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -306,14 +297,10 @@ impl Desktop {
                     })),
             );
         }
-        body = body.child(header);
-        if let Some((op, _)) = &panel.job {
-            body = body.child(if *op == Op::Setup {
-                tr("正在安装…")
-            } else {
-                tr("正在处理…")
-            });
-        }
+        let progress = panel.job.as_ref().map(|(op, _)| {
+            panel_progress(if *op == Op::Setup { tr("正在安装…") } else { tr("正在处理…") })
+        });
+        body = body.child(header.min_h(px(30.)).children(progress));
         if let Some(notice) = panel.notice {
             body = body.child(notice);
         }
@@ -385,9 +372,7 @@ impl Panel {
             if toolset.addressable() && (self.supports(Op::Config) || !toolset.tools.is_empty()) {
                 let name = toolset.name.clone();
                 item = item.child(
-                    Button::new(("toolset-view", index))
-                        .small()
-                        .ghost()
+                    panel_link(("toolset-view", index), cx)
                         .label(tr("查看"))
                         .disabled(self.busy())
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -449,9 +434,7 @@ impl Panel {
             let name = provider.name.clone();
             body = body.child(
                 row(&name, &config.summary(provider)).child(
-                    Button::new(("toolset-provider", index))
-                        .small()
-                        .ghost()
+                    panel_link(("toolset-provider", index), cx)
                         .label(tr("配置"))
                         .disabled(self.busy())
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -487,8 +470,7 @@ impl Panel {
             let field = input.clone();
             return body.child(key.clone()).child(text_field(input).disabled(busy)).child(
                 div().flex().gap_2().child(
-                    Button::new("toolset-save-key")
-                        .small()
+                    panel_action("toolset-save-key", cx)
                         .label(tr("保存"))
                         .disabled(busy)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -516,8 +498,7 @@ impl Panel {
                     let name = name.clone();
                     let target = provider.name.clone();
                     controls = controls.child(
-                        Button::new(("toolset-use-web", index))
-                            .small()
+                        panel_action(("toolset-use-web", index), cx)
                             .label(if cap == "search" {
                                 tr("用于网页搜索")
                             } else {
@@ -537,8 +518,7 @@ impl Panel {
                 let name = name.clone();
                 let target = provider.name.clone();
                 controls = controls.child(
-                    Button::new("toolset-use")
-                        .small()
+                    panel_action("toolset-use", cx)
                         .label(tr("使用此提供商"))
                         .disabled(busy)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -549,9 +529,7 @@ impl Panel {
         }
         if provider.needs_login() {
             controls = controls.child(
-                Button::new("toolset-accounts")
-                    .small()
-                    .ghost()
+                panel_link("toolset-accounts", cx)
                     .label(tr("提供商账号"))
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -565,8 +543,7 @@ impl Panel {
             let key = key.to_owned();
             let name = name.clone();
             controls = controls.child(
-                Button::new("toolset-setup")
-                    .small()
+                panel_action("toolset-setup", cx)
                     .label(if provider.status.as_deref() == Some("ready") {
                         tr("重新安装依赖")
                     } else {
@@ -599,8 +576,7 @@ impl Panel {
             if index < provider.env_vars.len() && self.supports(Op::Env) {
                 let key = var.key.clone();
                 item = item.child(
-                    Button::new(("toolset-edit", index))
-                        .small()
+                    panel_action(("toolset-edit", index), cx)
                         .label(if var.is_set { tr("替换") } else { tr("添加") })
                         .disabled(busy)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -622,9 +598,7 @@ impl Panel {
         if !provider.env_vars.is_empty() || !provider.alt_env_vars.is_empty() {
             body = body.child(
                 div().flex().child(
-                    Button::new("toolset-keys")
-                        .small()
-                        .ghost()
+                    panel_link("toolset-keys", cx)
                         .label(tr("管理 API 密钥"))
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -671,9 +645,7 @@ impl Panel {
                 let target = provider.name.clone();
                 let id = model.id.clone();
                 item = item.child(
-                    Button::new(("toolset-model", index))
-                        .small()
-                        .ghost()
+                    panel_link(("toolset-model", index), cx)
                         .label(tr("选择"))
                         .disabled(busy)
                         .on_click(cx.listener(move |this, _, _, cx| {

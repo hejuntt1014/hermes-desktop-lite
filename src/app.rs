@@ -444,7 +444,7 @@ impl Desktop {
         let address = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("https://hermes.example.com")
-                .default_value(settings.suggested_address())
+                .default_value(if settings.address.starts_with("ssh://") { String::new() } else { settings.suggested_address() })
         });
         let token = cx.new(|cx| {
             InputState::new(window, cx)
@@ -482,6 +482,13 @@ impl Desktop {
             cx.subscribe_in(&address, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.remote_address_changed(window, cx);
+                }
+            }),
+            cx.subscribe_in(&gateway_panel.ssh, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.gateway_panel.clear_probe();
+                    this.settings_view.connection_error = None;
+                    cx.notify();
                 }
             }),
             cx.subscribe_in(&token, window, |this, _, event, _, cx| {

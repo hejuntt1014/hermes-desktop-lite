@@ -1,5 +1,18 @@
 pub(super) fn translate(source: &str) -> &str {
     match source {
+        "SSH 终端" => "SSH terminal",
+        "SSH 地址" => "SSH address",
+        "请选择 SSH 连接模式" => "Select SSH as the connection mode",
+        "通过 SSH 连接网关和终端" => "Connect to the gateway and shell over SSH",
+        "输入 用户@主机:端口 或 SSH 配置别名。使用系统 OpenSSH 密钥或代理，首次连接请先在终端确认主机指纹。" => "Enter user@host:port or an SSH config alias. Use an OpenSSH key or agent. Confirm the host fingerprint in a terminal before connecting for the first time.",
+        "请输入 SSH 主机别名或 用户@主机:端口" => "Enter an SSH host alias or user@host:port",
+        "请先安装 OpenSSH 客户端" => "Install the OpenSSH client first",
+        "等待 SSH 网关就绪超时" => "Timed out waiting for the gateway over SSH",
+        "请确认 SSH 主机已安装 Hermes 且网关可启动" => "Check that Hermes is installed and the gateway can start on the SSH host",
+        "SSH 主机未返回有效的 Hermes 网关信息" => "The SSH host did not return a valid Hermes gateway endpoint",
+        "SSH 网关未就绪" => "The SSH gateway is not ready",
+        "SSH 网关需要使用远端回环 HTTP 地址" => "The SSH gateway requires a remote loopback HTTP endpoint",
+        "SSH 隧道或网关票据连接失败，请检查端口转发权限" => "SSH tunnel or ticket connection failed. Check port forwarding permissions.",
         "本地终端" => "Local terminal",
         "无法启动本地终端" => "Could not start the local terminal",
         "网关终端" => "Gateway terminal",

@@ -124,11 +124,15 @@ fn read_output(mut reader: impl Read, events: mpsc::Sender<Event>) {
 
 fn open(
     cwd: &str,
+    ssh: Option<crate::ssh::Target>,
     size: Size,
     events: mpsc::Sender<Event>,
     finished: Arc<Notify>,
 ) -> anyhow::Result<Session> {
-    let (cmd, ready) = shell::command(cwd);
+    let (cmd, ready) = match ssh {
+        Some(target) => shell::ssh_command(&target, cwd),
+        None => shell::command(cwd),
+    };
     let pair = native_pty_system().openpty(dimensions(size))?;
     let reader = pair.master.try_clone_reader()?;
     let writer = pair.master.take_writer()?;
@@ -153,6 +157,7 @@ fn open(
 
 pub(super) async fn run(
     cwd: String,
+    ssh: Option<crate::ssh::Target>,
     mut input: mpsc::UnboundedReceiver<Command>,
     events: mpsc::Sender<Event>,
 ) {
@@ -162,7 +167,7 @@ pub(super) async fn run(
     let output = events.clone();
     let finished = Arc::new(Notify::new());
     let signal = finished.clone();
-    let Ok(Ok(session)) = spawn_blocking(move || open(&cwd, size, output, signal)).await else {
+    let Ok(Ok(session)) = spawn_blocking(move || open(&cwd, ssh, size, output, signal)).await else {
         let _ = events.send(Event::Stopped(Status::StartFailed)).await;
         return;
     };

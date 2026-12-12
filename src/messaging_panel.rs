@@ -10,9 +10,9 @@ use gpui::{
     ClipboardItem, Context, Div, Entity, FontWeight, ScrollHandle, Task, Window, div, img,
     prelude::*, px,
 };
+use super::settings_view::{panel_action, panel_link, panel_progress};
 use gpui_component::{
     Disableable, Sizable,
-    button::{Button, ButtonVariants},
     input::InputState,
     switch::Switch,
 };
@@ -24,7 +24,7 @@ use super::{
     view::text_field,
 };
 use crate::{
-    i18n::{format_text, text as tr},
+    i18n::text as tr,
     style::MUTED,
     theme::{ink, rgb},
 };
@@ -176,7 +176,7 @@ impl Desktop {
         };
         if let Some(panel) = &self.settings_view.messaging
             && (visible || panel.writing())
-            && panel.scope.profile == self.active_profile()
+            && (panel.writing() || panel.scope.profile == self.settings_profile())
             && panel.scope.gateway.uses_same_connection(gateway)
         {
             return;
@@ -186,7 +186,7 @@ impl Desktop {
             return;
         }
         self.settings_view.messaging = Some(Panel {
-            scope: Scope { gateway: gateway.clone(), profile: self.active_profile().to_owned() },
+            scope: Scope { gateway: gateway.clone(), profile: self.settings_profile().to_owned() },
             catalog: None,
             page: Page::List,
             missing: Default::default(),
@@ -369,13 +369,10 @@ impl Desktop {
         let Some(panel) = &self.settings_view.messaging else {
             return body.child(tr("网关未连接"));
         };
-        let profile = self.profile_label(&panel.scope.profile);
         let mut header = controls();
         if !matches!(panel.page, Page::List) {
             header = header.child(
-                Button::new("messaging-back")
-                    .small()
-                    .ghost()
+                panel_link("messaging-back", cx)
                     .label(if matches!(panel.page, Page::Setup(_)) {
                         tr("取消")
                     } else {
@@ -390,18 +387,12 @@ impl Desktop {
                     })),
             );
         }
-        header = header.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(format_text!("配置档案 · {profile}", "Profile · {profile}")),
-        );
+        header = header.child(self.settings_profile_tabs(
+            &panel.scope.profile, panel.writing() || !matches!(panel.page, Page::List), cx,
+        ));
         if matches!(panel.page, Page::List) && panel.supports(Op::List) {
             header = header.child(
-                Button::new("messaging-refresh")
-                    .small()
-                    .ghost()
+                panel_link("messaging-refresh", cx)
                     .label(tr("刷新"))
                     .disabled(panel.busy())
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -412,16 +403,14 @@ impl Desktop {
                     })),
             );
         }
-        body = body.child(header);
-        if let Some((op, _)) = &panel.job
-            && panel.busy()
-        {
-            body = body.child(match op {
+        let progress = panel.job.as_ref().filter(|_| panel.busy()).map(|(op, _)| {
+            panel_progress(match op {
                 Op::Install => tr("正在安装…"),
                 Op::Test => tr("正在测试"),
                 _ => tr("正在处理…"),
-            });
-        }
+            })
+        });
+        body = body.child(header.min_h(px(30.)).children(progress));
         if let Some(notice) = &panel.notice {
             body = body.child(notice.clone());
         }
@@ -496,9 +485,7 @@ impl Panel {
                     .all(|op| self.supports(op))
             {
                 item = item.child(
-                    Button::new(("messaging-guide", index))
-                        .small()
-                        .ghost()
+                    panel_link(("messaging-guide", index), cx)
                         .label(tr("快速设置"))
                         .disabled(self.busy())
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -511,9 +498,7 @@ impl Panel {
             if self.supports(Op::Test) {
                 let id = platform.id.clone();
                 item = item.child(
-                    Button::new(("messaging-test", index))
-                        .small()
-                        .ghost()
+                    panel_link(("messaging-test", index), cx)
                         .label(tr("测试连接"))
                         .disabled(self.busy())
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -523,9 +508,7 @@ impl Panel {
             }
             if platform.editable() && self.supports(Op::Save) {
                 item = item.child(
-                    Button::new(("messaging-edit", index))
-                        .small()
-                        .ghost()
+                    panel_link(("messaging-edit", index), cx)
                         .label(tr("编辑"))
                         .disabled(self.busy())
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -555,8 +538,7 @@ impl Panel {
             {
                 let name = plugin.name.clone();
                 item = item.child(
-                    Button::new(("messaging-install", index))
-                        .small()
+                    panel_action(("messaging-install", index), cx)
                         .label(tr("安装"))
                         .disabled(self.busy())
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -571,7 +553,7 @@ impl Panel {
 
     fn submit(&self, label: &'static str, cx: &mut Context<Desktop>) -> Div {
         controls().child(
-            Button::new("messaging-submit").small().label(label).disabled(self.busy()).on_click(
+            panel_action("messaging-submit", cx).label(label).disabled(self.busy()).on_click(
                 cx.listener(|this, _, window, cx| {
                     let Some(panel) = &mut this.settings_view.messaging else { return };
                     match panel.submission(cx) {
@@ -605,9 +587,7 @@ impl Panel {
             controls().child(div().font_weight(FontWeight::SEMIBOLD).child(platform.name.clone()));
         if let Some(url) = platform.docs_url.as_deref().and_then(api::web_link) {
             title = title.child(
-                Button::new("messaging-docs")
-                    .small()
-                    .ghost()
+                panel_link("messaging-docs", cx)
                     .label(tr("查看文档"))
                     .on_click(move |_, _, cx| cx.open_url(&url)),
             );
@@ -636,9 +616,7 @@ impl Panel {
                 }
                 body = body.child(
                     controls().child(
-                        Button::new("messaging-advanced")
-                            .small()
-                            .ghost()
+                        panel_link("messaging-advanced", cx)
                             .label(if editor.advanced {
                                 tr("收起高级设置")
                             } else {
@@ -676,18 +654,14 @@ impl Panel {
                     controls().child(div().flex_1().min_w(px(120.)).child(labels.join(" · ")));
                 if let Some(url) = field.url.as_deref().and_then(api::web_link) {
                     heading = heading.child(
-                        Button::new(("messaging-help", index))
-                            .small()
-                            .ghost()
+                        panel_link(("messaging-help", index), cx)
                             .label(tr("帮助"))
                             .on_click(move |_, _, cx| cx.open_url(&url)),
                     );
                 }
                 if field.is_set {
                     heading = heading.child(
-                        Button::new(("messaging-clear", index))
-                            .small()
-                            .ghost()
+                        panel_link(("messaging-clear", index), cx)
                             .label(if *clear { tr("撤销清除") } else { tr("清除") })
                             .disabled(self.busy())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -791,15 +765,12 @@ impl Panel {
             body = body.child(
                 controls()
                     .child(
-                        Button::new("messaging-open")
-                            .small()
+                        panel_action("messaging-open", cx)
                             .label(tr("打开 Telegram"))
                             .on_click(move |_, _, cx| cx.open_url(&open)),
                     )
                     .child(
-                        Button::new("messaging-copy")
-                            .small()
-                            .ghost()
+                        panel_link("messaging-copy", cx)
                             .label(tr("复制链接"))
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));

@@ -116,6 +116,34 @@ impl Tab {
     }
 }
 
+// Preserve ANSI hues when readable. For low contrast runs, mix toward the
+// nearer readable shade of the same hue, including explicit RGB shell prompts.
+fn legible(fg: gpui::Rgba, bg: gpui::Rgba) -> gpui::Rgba {
+    fn luminance(color: gpui::Rgba) -> f32 {
+        let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+    }
+    let background = luminance(bg) + 0.05;
+    let readable = |color| {
+        let text = luminance(color) + 0.05;
+        text.max(background) >= 4.5 * text.min(background)
+    };
+    if readable(fg) {
+        return fg;
+    }
+    let end = if background > 0.229 { 0.0 } else { 1.0 };
+    let mut shade = fg;
+    for _ in 0..8 {
+        shade.r += (end - shade.r) * 0.3;
+        shade.g += (end - shade.g) * 0.3;
+        shade.b += (end - shade.b) * 0.3;
+        if readable(shade) {
+            return shade;
+        }
+    }
+    gpui::Rgba { r: end, g: end, b: end, a: 1. }
+}
+
 fn draw_run(
     bounds: Bounds<Pixels>,
     text: String,
@@ -139,6 +167,9 @@ fn draw_run(
     }
     if !style.underline && text.trim_matches(' ').is_empty() {
         return;
+    }
+    if selected || style.inverse || style.fg.is_some() || style.bg.is_some() {
+        fg = legible(fg, bg);
     }
     let mut face = font(code_family());
     if style.bold {
@@ -185,8 +216,8 @@ impl Render for Tab {
             .min_h_0()
             .overflow_hidden()
             .relative()
-            .px_2()
-            .pb_1()
+            .px_3()
+            .py_2()
             .when(
                 !matches!(self.status, Status::Connecting | Status::Live),
                 |pane| pane.pb(px(28.)),

@@ -851,7 +851,6 @@ impl Render for Desktop {
                                 this.children(chat_header)
                                     .children(content)
                                     .children(composer)
-                                    .children(self.terminal_pane(window, cx))
                                     .children(
                                         self.transcript_find
                                             .open
@@ -861,11 +860,14 @@ impl Render for Desktop {
                             .children(pet_layer),
                     ),
             )
-            .when(!self.control_panel_open(), |page| page.child(
-                self.status_bar(cx)
-                    .relative()
-                    .children(snow_on(crate::ambience::Surface::StatusBar)),
-            ));
+            .when(!self.control_panel_open(), |page| {
+                page.when(showing_chat, |page| page.children(self.terminal_pane(window, cx)))
+                    .child(
+                        self.status_bar(cx)
+                            .relative()
+                            .children(snow_on(crate::ambience::Surface::StatusBar)),
+                    )
+            });
         let lower = [
             (!connecting)
                 .then(|| self.workspace_popup(window, cx))
@@ -1176,7 +1178,7 @@ impl Desktop {
                 )
             })
             .when(!connecting, |bar| {
-                let chrome_width = 37. * if self.terminal_available() { 6. } else { 5. }
+                let chrome_width = 37. * 5.
                     + 28.
                     + if client_chrome {
                         CAPTION_BUTTON_WIDTH * 3.
@@ -1209,20 +1211,6 @@ impl Desktop {
                         .on_click(
                             cx.listener(|this, _, window, cx| this.toggle_review(window, cx)),
                         ),
-                )
-            })
-            .when(!connecting && self.terminal_available(), |bar| {
-                let label = if self.gateway.as_ref().is_some_and(|gateway| gateway.is_local()) {
-                    tr("本地终端")
-                } else {
-                    tr("网关终端")
-                };
-                bar.child(
-                    chrome("title-terminal", svg_symbol(icons::TERMINAL, 16., MUTED))
-                        .aria_label(label)
-                        .when(self.terminal_open(), |button| button.bg(rgb(SELECTED)))
-                        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx))),
                 )
             })
             .child(
@@ -1441,6 +1429,28 @@ impl Desktop {
                     .tooltip(move |window, cx| Tooltip::new(cwd.clone()).build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.open_files(window, cx)))
             }))
+            .when(self.terminal_available(), |bar| {
+                let label = if self.gateway.as_ref().is_some_and(|gateway| gateway.ssh_target().is_some()) {
+                    tr("SSH 终端")
+                } else if self.gateway.as_ref().is_some_and(|gateway| gateway.is_local()) {
+                    tr("本地终端")
+                } else {
+                    tr("网关终端")
+                };
+                let opened = self.terminal_open();
+                bar.child(
+                    status_item(icons::TERMINAL, tr("终端"), if opened { ACCENT } else { MUTED })
+                        .id("status-terminal")
+                        .aria_label(label)
+                        .flex_none()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .when(opened, |button| button.bg(rgb(SELECTED)).text_color(ink(ACCENT)))
+                        .hover(|button| button.bg(rgb(SELECTED)))
+                        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx))),
+                )
+            })
             .child(self.attachment_transport_menu(cx))
             .child(self.attachment_download_menu(cx))
             .child(div().min_w_0().flex_1())

@@ -19,9 +19,13 @@ const WIRE_LIMIT: u64 = 64 * 1024;
 const NATIVE_PROTOCOL: &str = "hermes-gateway-v1";
 
 pub struct LocalTickets {
-    executable: PathBuf,
-    endpoint: Endpoint,
+    source: Source,
     broker: Mutex<Option<Broker>>,
+}
+
+enum Source {
+    Local { executable: PathBuf, endpoint: Endpoint },
+    Ssh { target: crate::ssh::Target, port: u16 },
 }
 
 #[derive(PartialEq, Eq)]
@@ -72,6 +76,23 @@ impl Endpoint {
 }
 
 impl LocalTickets {
+    pub fn ssh(target: crate::ssh::Target) -> Result<(Url, Self)> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        let origin = Url::parse(&format!("http://127.0.0.1:{port}/"))?;
+        Ok((origin, Self {
+            source: Source::Ssh { target, port },
+            broker: Mutex::new(None),
+        }))
+    }
+
+    pub fn ssh_target(&self) -> Option<&crate::ssh::Target> {
+        match &self.source {
+            Source::Local { .. } => None,
+            Source::Ssh { target, .. } => Some(target),
+        }
+    }
+
     pub async fn connect() -> Result<Gateway> {
         let executable =
             hermes_command().context(tr("找不到 Hermes Agent。安装后可从本地网关连接"))?;
@@ -100,8 +121,7 @@ impl LocalTickets {
         Gateway::new_local(
             endpoint.origin.clone(),
             Self {
-                executable,
-                endpoint,
+                source: Source::Local { executable, endpoint },
                 broker: Mutex::new(Some(broker)),
             },
         )
@@ -109,9 +129,12 @@ impl LocalTickets {
 
     pub async fn mint(&self, purpose: &str, profile: Option<&str>) -> Result<String> {
         let mut slot = self.broker.lock().await;
-        let mut broker = match slot.take() {
+        let mut broker = match slot.take().and_then(|mut broker| broker.child.try_wait().ok()?.is_none().then_some(broker)) {
             Some(broker) => broker,
-            None => Broker::open(&self.executable, &self.endpoint).await?,
+            None => match &self.source {
+                Source::Local { executable, endpoint } => Broker::open(executable, endpoint).await?,
+                Source::Ssh { target, port } => Broker::open_ssh(target, *port).await?,
+            },
         };
         let reply = timeout(BROKER_TIMEOUT, broker.request(purpose, profile))
             .await
@@ -145,7 +168,7 @@ impl LocalTickets {
 }
 
 struct Broker {
-    _child: Child,
+    child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     next_id: u64,
@@ -153,8 +176,20 @@ struct Broker {
 
 impl Broker {
     async fn open(executable: &PathBuf, expected: &Endpoint) -> Result<Self> {
-        let mut child = cli(executable)
-            .args(["gateway", "tickets", "--serve", "--json"])
+        let mut command = cli(executable);
+        command.args(["gateway", "tickets", "--serve", "--json"]);
+        Self::handshake(command, expected).await
+    }
+
+    async fn open_ssh(target: &crate::ssh::Target, port: u16) -> Result<Self> {
+        let reply = target.ensure().await?;
+        let endpoint = Endpoint::parse(&reply["endpoint"])?;
+        let command = target.forward(port, &endpoint.origin)?;
+        Self::handshake(command, &endpoint).await.context(tr("SSH 隧道或网关票据连接失败，请检查端口转发权限"))
+    }
+
+    async fn handshake(mut command: Command, expected: &Endpoint) -> Result<Self> {
+        let mut child = command
             .stdin(Stdio::piped())
             .spawn()
             .context(tr("无法启动本地票据通道"))?;
@@ -170,7 +205,7 @@ impl Broker {
             bail!(tr("本地网关实例已变化，请重新连接"));
         }
         Ok(Self {
-            _child: child,
+            child,
             input,
             output,
             next_id: 0,

@@ -219,7 +219,7 @@ impl Desktop {
             .cursor_pointer()
             .hover(|row| row.bg(rgb(0xebf0f8)))
             .when(selected, |row| row.bg(rgb(SELECTED)))
-            .child(profile_avatar(profile))
+            .child(profile_avatar(profile, self.profile_face(&profile.name).as_ref(), 21.))
             .child(
                 div()
                     .flex_1()
@@ -878,7 +878,23 @@ fn error_line(error: SharedString) -> Div {
         .child(error)
 }
 
-fn profile_avatar(profile: &Profile) -> Div {
+impl Desktop {
+    pub(super) fn profile_face(&self, name: &str) -> Option<super::agents_view::Face> {
+        self.agents
+            .agent(name)
+            .filter(|agent| agent.has_avatar || agent.enlisted)
+            .map(|agent| self.agent_face(agent))
+    }
+}
+
+pub(super) fn profile_avatar(
+    profile: &Profile,
+    face: Option<&super::agents_view::Face>,
+    size: f32,
+) -> Div {
+    if let Some(face) = face {
+        return super::agents_view::avatar(face, size);
+    }
     const COLORS: &[(u32, u32)] = &[
         (0xe3edfa, 0x3c6d9f),
         (0xe0f0e9, 0x367b65),
@@ -893,7 +909,7 @@ fn profile_avatar(profile: &Profile) -> Div {
         % COLORS.len();
     let (fill, foreground) = COLORS[color];
     div()
-        .size(px(21.))
+        .size(px(size))
         .flex_none()
         .rounded(px(5.))
         .bg(rgb(fill))
@@ -901,10 +917,10 @@ fn profile_avatar(profile: &Profile) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(11.))
+        .text_size(px((size * 0.55).round()))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .child(if profile.is_default {
-            svg_symbol(icons::PROFILE_CARD, 13., foreground).into_any_element()
+            svg_symbol(icons::PROFILE_CARD, (size * 0.68).round(), foreground).into_any_element()
         } else {
             profile
                 .label

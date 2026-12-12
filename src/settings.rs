@@ -135,6 +135,7 @@ impl AttachmentTransport {
 #[serde(rename_all = "snake_case")]
 pub enum GatewayMode {
     Local,
+    Ssh,
     #[default]
     Remote,
 }
@@ -850,7 +851,7 @@ impl Settings {
     pub fn workspace_key(&self) -> &str {
         match self.gateway_mode {
             GatewayMode::Local => "local",
-            GatewayMode::Remote => &self.address,
+            GatewayMode::Remote | GatewayMode::Ssh => &self.address,
         }
     }
 

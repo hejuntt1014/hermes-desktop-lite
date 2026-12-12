@@ -188,7 +188,7 @@ impl Desktop {
             .justify_center()
             .map(|bar| {
                 if pane == Pane::Terminal {
-                    bar.w_full().h(px(DIVIDER)).flex_col().cursor_row_resize()
+                    bar.w_full().h(px(DIVIDER)).flex_col().items_center().cursor_row_resize()
                 } else {
                     bar.h_full().w(px(DIVIDER)).cursor_col_resize()
                 }
@@ -197,7 +197,7 @@ impl Desktop {
                 div()
                     .map(|line| {
                         if pane == Pane::Terminal {
-                            line.w_full().h(px(1.))
+                            line.w(px(42.)).h(px(2.)).rounded(px(1.))
                         } else {
                             line.h_full().w(px(1.))
                         }

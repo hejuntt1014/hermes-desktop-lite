@@ -6,8 +6,9 @@ use std::{collections::HashSet, time::Instant};
 use gpui::{
     Anchor, ClipboardItem, Context, Div, Entity, FontWeight, Subscription, Task, Window, div, prelude::*, px,
 };
+use super::settings_view::{panel_action, panel_link, panel_progress};
 use gpui_component::{
-    Disableable, Sizable,
+    Disableable,
     button::{Button, ButtonVariants},
     input::{InputEvent, InputState},
     menu::{DropdownMenu, PopupMenuItem},
@@ -215,11 +216,11 @@ impl Desktop {
         if panel
             .scope
             .as_ref()
-            .is_some_and(|s| s.profile == self.active_profile() && s.gateway.uses_same_connection(gateway))
+            .is_some_and(|s| s.profile == self.settings_profile() && s.gateway.uses_same_connection(gateway))
         {
             return;
         }
-        let scope = Scope { gateway: gateway.clone(), profile: self.active_profile().to_owned() };
+        let scope = Scope { gateway: gateway.clone(), profile: self.settings_profile().to_owned() };
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索提供商或环境变量")));
         let watch = cx.subscribe(&search, |_, _, event, cx| {
             if matches!(event, InputEvent::Change) {
@@ -228,6 +229,7 @@ impl Desktop {
         });
         self.settings_view.providers = Panel {
             scope: Some(scope),
+            section: panel.section,
             search: Some(search),
             _search_watch: Some(watch),
             ..Default::default()
@@ -404,23 +406,17 @@ impl Desktop {
             return body.child(tr("网关未连接"));
         };
         let busy = panel.job.is_some();
-        let profile = self.profile_label(&scope.profile);
         body = body.child(
             div()
                 .flex()
                 .gap_2()
                 .items_center()
-                .child(
-                    div()
-                        .flex_1()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format_text!("配置档案 · {profile}", "Profile · {profile}")),
-                )
+                .child(self.settings_profile_tabs(&scope.profile, busy || panel.editor.is_some(), cx))
+                .min_h(px(30.))
+                .when(busy, |header| header.child(panel_progress(tr("正在处理…"))))
                 .when(panel.editor.is_none(), |header| {
                     header.child(
-                        Button::new("providers-refresh")
-                            .small()
-                            .ghost()
+                        panel_link("providers-refresh", cx)
                             .label(tr("刷新"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -431,11 +427,8 @@ impl Desktop {
                     )
                 }),
         );
-        if busy {
-            body = body.child(tr("正在处理…"));
-        }
-        if let Some(notice) = panel.notice {
-            body = body.child(notice);
+        if panel.editor.is_some() || panel.data.is_none() {
+            body = body.children(panel.notice);
         }
         if let Some(editor) = &panel.editor {
             return body.child(panel.form(editor, cx));
@@ -449,7 +442,7 @@ impl Desktop {
             .map(|s| (s, s.label()))
             .collect::<Vec<_>>();
         if sections.is_empty() {
-            return body.child(tr("当前网关不支持此操作"));
+            return body.children(panel.notice).child(tr("当前网关不支持此操作"));
         }
         body = body.child(div().flex().child(segments(
             "provider-section",
@@ -461,6 +454,7 @@ impl Desktop {
             },
             cx,
         )));
+        body = body.children(panel.notice);
         if panel.section.failure(data).is_some() {
             return body.child(tr("未收到网关响应，请刷新"));
         }
@@ -494,8 +488,7 @@ impl Panel {
                 && self.supports(Action::Poll)
             {
                 item = item.child(
-                    Button::new(("provider-login", index))
-                        .small()
+                    panel_action(("provider-login", index), cx)
                         .disabled(busy)
                         .label(if logged_in { tr("重新登录") } else { tr("登录") })
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -542,8 +535,7 @@ impl Panel {
                 .child(div().flex_1().min_w_0().child(text_field(search).cleanable(true)))
                 .when(self.supports(Action::SaveKey), |line| {
                     line.child(
-                        Button::new("provider-add-key")
-                            .small()
+                        panel_action("provider-add-key", cx)
                             .label(tr("添加变量"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -579,8 +571,7 @@ impl Panel {
             let mut item = row(key.clone(), detail);
             if self.supports(Action::SaveKey) || self.supports(Action::CheckKey) {
                 item = item.child(
-                    Button::new(("provider-edit-key", index))
-                        .small()
+                    panel_action(("provider-edit-key", index), cx)
                         .disabled(busy)
                         .label(if !self.supports(Action::SaveKey) {
                             tr("验证")
@@ -607,8 +598,7 @@ impl Panel {
         if self.supports(Action::SaveEndpoint) {
             body = body.child(
                 div().flex().child(
-                    Button::new("provider-add-endpoint")
-                        .small()
+                    panel_action("provider-add-endpoint", cx)
                         .label(tr("添加 OpenAI 兼容接口"))
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -634,9 +624,7 @@ impl Panel {
             if self.supports(Action::CheckEndpoint) && api::base_url(&endpoint.base_url).is_some() {
                 let endpoint = endpoint.clone();
                 item = item.child(
-                    Button::new(("provider-check", index))
-                        .small()
-                        .ghost()
+                    panel_link(("provider-check", index), cx)
                         .label(tr("验证"))
                         .disabled(busy)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -647,8 +635,7 @@ impl Panel {
             if !endpoint.is_current && self.supports(Action::Activate) {
                 let id = endpoint.id.clone();
                 item = item.child(
-                    Button::new(("provider-activate", index))
-                        .small()
+                    panel_action(("provider-activate", index), cx)
                         .label(tr("设为默认"))
                         .disabled(busy)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -677,9 +664,7 @@ impl Panel {
         cx: &mut Context<Desktop>,
     ) -> Button {
         let (id, label) = (id.to_owned(), label.to_owned());
-        Button::new(("provider-remove", index))
-            .small()
-            .ghost()
+        panel_link(("provider-remove", index), cx)
             .label(tr("移除"))
             .disabled(self.job.is_some())
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -697,7 +682,7 @@ impl Panel {
             _ => ("provider-save", tr("保存")),
         };
         let rejected = action == Action::SaveKey && self.probe.as_ref().is_some_and(|p| !p.ok && p.reachable);
-        Button::new(id).small().label(label).disabled(self.job.is_some() || rejected).on_click(cx.listener(
+        panel_action(id, cx).label(label).disabled(self.job.is_some() || rejected).on_click(cx.listener(
             move |this, _, window, cx| match this.settings_view.providers.body(action, cx) {
                 Ok(body) => this.provider_action(action, String::new(), Some(body), window, cx),
                 Err(message) => {
@@ -723,12 +708,11 @@ impl Panel {
                             .flex()
                             .gap_2()
                             .child(
-                                Button::new("provider-open")
-                                    .small()
+                                panel_action("provider-open", cx)
                                     .label(tr("在浏览器中登录"))
                                     .on_click(move |_, _, cx| cx.open_url(&url)),
                             )
-                            .child(copy_button("provider-url", tr("复制链接"), login.url.to_string())),
+                            .child(copy_button(cx, "provider-url", tr("复制链接"), login.url.to_string())),
                     );
                 if let Some(code) = &login.code {
                     form = form.child(
@@ -741,7 +725,7 @@ impl Panel {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(format_text!("设备代码 · {code}", "Device code · {code}")),
                             )
-                            .child(copy_button("provider-code", tr("复制代码"), code.clone())),
+                            .child(copy_button(cx, "provider-code", tr("复制代码"), code.clone())),
                     );
                 }
                 if login.pkce && self.supports(Action::Submit) {
@@ -789,9 +773,7 @@ impl Panel {
                         let field = model.clone();
                         let choices = probe.models.clone();
                         found = found.child(
-                            Button::new("endpoint-choose-model")
-                                .small()
-                                .ghost()
+                            panel_link("endpoint-choose-model", cx)
                                 .disabled(busy)
                                 .label(tr("选择模型"))
                                 .child(svg_symbol(icons::CHEVRON_DOWN, 12., MUTED))
@@ -842,8 +824,7 @@ impl Panel {
                     _ => format_text!("确认移除接口 {label}？", "Remove endpoint {label}?"),
                 });
                 buttons = buttons.child(
-                    Button::new("provider-confirm")
-                        .small()
+                    panel_action("provider-confirm", cx)
                         .danger()
                         .disabled(busy)
                         .label(tr("确认移除"))
@@ -855,7 +836,7 @@ impl Panel {
             }
         }
         form.child(buttons.child(
-            Button::new("provider-cancel").small().ghost().label(tr("取消")).disabled(busy).on_click(
+            panel_link("provider-cancel", cx).label(tr("取消")).disabled(busy).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.settings_view.providers.reset_editor();
                     cx.notify();
@@ -865,10 +846,8 @@ impl Panel {
     }
 }
 
-fn copy_button(id: &'static str, label: &'static str, value: String) -> Button {
-    Button::new(id)
-        .small()
-        .ghost()
+fn copy_button(cx: &gpui::App, id: &'static str, label: &'static str, value: String) -> Button {
+    panel_link(id, cx)
         .label(label)
         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(value.clone())))
 }

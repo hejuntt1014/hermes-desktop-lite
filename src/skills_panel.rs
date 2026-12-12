@@ -4,6 +4,7 @@ mod api;
 use std::collections::HashSet;
 
 use gpui::{Context, Div, Entity, FontWeight, ScrollHandle, Subscription, Task, Window, div, prelude::*, px};
+use super::settings_view::{panel_action, panel_link, panel_progress};
 use gpui_component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
@@ -75,7 +76,7 @@ impl Desktop {
         };
         if let Some(panel) = &self.settings_view.skills
             && (visible || panel.writing())
-            && panel.profile == self.active_profile()
+            && (panel.writing() || panel.profile == self.settings_profile())
             && panel.gateway.uses_same_connection(gateway)
         {
             return;
@@ -110,10 +111,11 @@ impl Desktop {
                 _ => {}
             }
         });
+        let tab = self.settings_view.skills.as_ref().map_or(Action::Installed, |panel| panel.tab);
         self.settings_view.skills = Some(Panel {
             gateway: gateway.clone(),
-            profile: self.active_profile().to_owned(),
-            tab: Action::Installed,
+            profile: self.settings_profile().to_owned(),
+            tab,
             missing: Default::default(),
             input,
             _watch: watch,
@@ -250,25 +252,25 @@ impl Desktop {
         let Some(panel) = &self.settings_view.skills else {
             return body.child(tr("网关未连接"));
         };
-        let profile = self.profile_label(&panel.profile);
         let busy = panel.job.is_some();
         let browsing = panel.document.is_none() && panel.confirm.is_none();
+        let progress = panel.job.as_ref().map(|(action, _)| match action {
+            Action::Updates => tr("正在检查技能更新…"),
+            Action::Search => tr("正在搜索技能…"),
+            _ => tr("正在处理…"),
+        });
         body = body.child(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format_text!("配置档案 · {profile}", "Profile · {profile}")),
-                )
+                .child(self.settings_profile_tabs(&panel.profile, panel.writing(), cx))
+                .min_h(px(30.))
+                .flex_none()
+                .children(progress.map(panel_progress))
                 .when(browsing && panel.supports(panel.tab) && panel.tab != Action::Search, |header| {
                     header.child(
-                        Button::new("skills-refresh")
-                            .small()
-                            .ghost()
+                        panel_link("skills-refresh", cx)
                             .disabled(busy)
                             .label(tr("刷新"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -280,15 +282,8 @@ impl Desktop {
                     )
                 }),
         );
-        if let Some((action, _)) = panel.job.as_ref() {
-            body = body.child(match action {
-                Action::Updates => tr("正在检查技能更新…"),
-                Action::Search => tr("正在搜索技能…"),
-                _ => tr("正在处理…"),
-            });
-        }
-        if let Some(notice) = panel.notice {
-            body = body.child(notice);
+        if !browsing || !panel.supports(panel.tab) {
+            body = body.children(panel.notice);
         }
         if let Some((action, key)) = &panel.confirm {
             return body.child(panel.confirmation(*action, key, cx));
@@ -316,6 +311,7 @@ impl Desktop {
                         return;
                     }
                     panel.tab = tab;
+                    panel.list_scroll.set_offset(Default::default());
                     panel.notice = None;
                     panel.input.update(cx, |input, cx| input.set_value("", window, cx));
                     this.refresh_skills(cx);
@@ -338,8 +334,7 @@ impl Desktop {
                 )
                 .when(remote, |line| {
                     line.child(
-                        Button::new("skills-search")
-                            .small()
+                        panel_action("skills-search", cx).h(px(34.)).min_w(px(68.))
                             .label(tr("搜索"))
                             .disabled(busy || query.is_empty())
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -351,6 +346,7 @@ impl Desktop {
                     )
                 }),
         );
+        body = body.children(panel.notice);
         if panel.tab == Action::Installed {
             body = panel.update_controls(body, cx);
         }
@@ -387,9 +383,7 @@ impl Panel {
         let mut controls = div().flex().items_center().gap_2();
         if self.supports(Action::Updates) {
             controls = controls.child(
-                Button::new("skills-check")
-                    .small()
-                    .ghost()
+                panel_link("skills-check", cx)
                     .label(tr("检查更新"))
                     .disabled(self.job.is_some())
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -467,7 +461,7 @@ impl Panel {
         if !key.is_empty() && self.supports(read) {
             let key = key.clone();
             controls = controls.child(
-                Button::new(("skill-read", index)).small().ghost().label(label).disabled(busy).on_click(
+                panel_link(("skill-read", index), cx).label(label).disabled(busy).on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.skill_request(read, key.clone(), cx);
                     }),
@@ -517,8 +511,7 @@ impl Panel {
             Action::Uninstall => tr("卸载"),
             _ => tr("全部更新"),
         };
-        Button::new((action.path(), index))
-            .small()
+        panel_action((action.path(), index), cx)
             .label(label)
             .disabled(self.job.is_some())
             .when(action == Action::Uninstall, |button| button.ghost())
@@ -554,8 +547,7 @@ impl Panel {
                 .items_center()
                 .gap_2()
                 .child(
-                    Button::new("skill-confirm")
-                        .small()
+                    panel_action("skill-confirm", cx)
                         .label(label)
                         .disabled(self.job.is_some())
                         .when(action == Action::Uninstall, |button| button.danger())
@@ -564,9 +556,7 @@ impl Panel {
                         })),
                 )
                 .child(
-                    Button::new("skill-cancel")
-                        .small()
-                        .ghost()
+                    panel_link("skill-cancel", cx)
                         .label(tr("取消"))
                         .disabled(self.job.is_some())
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -591,7 +581,7 @@ impl Panel {
             .flex()
             .items_center()
             .gap_2()
-            .child(Button::new("skill-back").small().ghost().label(tr("返回")).on_click(cx.listener(
+            .child(panel_link("skill-back", cx).label(tr("返回")).on_click(cx.listener(
                 |this, _, _, cx| {
                     if let Some(panel) = &mut this.settings_view.skills {
                         panel.document = None;

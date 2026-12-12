@@ -99,6 +99,12 @@ Both clients used the same profile and restored the same conversation containing
 
 ## Desktop
 
+### SSH gateway and terminal
+
+In Settings → Gateway connection → SSH, enter `user@host:port` or an OpenSSH alias. The username and port are optional. Verify the host fingerprint in a system terminal first. Configure a key or SSH agent so `ssh -o BatchMode=yes alias` works without prompts. Set custom keys, jump hosts and ports in `~/.ssh/config`.
+
+The Linux or macOS host must allow SSH local forwarding and support `hermes gateway ensure` and `hermes gateway tickets`. Test and save the connection, then open the terminal to the left of Search in the title bar. Each tab runs its own SSH session under the remote account.
+
 - **Conversations**: tabs, pinning and archiving, branches and date groups, full-text search and profile switching; long conversations load in pages and remember where you were reading
 - **Chat**: streamed replies, reasoning, tool-call summaries, task lists, clarification and approval cards, plus edit, retry, branch and export
 - **Workspace**: browse remote files, reference files and folders, review Git changes, and drag, drop or paste to attach files

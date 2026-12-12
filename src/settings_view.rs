@@ -9,6 +9,7 @@ use gpui::{
 };
 use gpui_component::{
     Sizable,
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     slider::{Slider, SliderEvent, SliderState},
     switch::Switch,
 };
@@ -91,6 +92,8 @@ pub(super) struct SettingsView {
     pub(super) messaging: Option<super::messaging_panel::Panel>,
     pub page: SettingsPage,
     gateway_expanded: bool,
+    profile: Option<String>,
+    profile_scroll: gpui::ScrollHandle,
     pub connection_error: Option<gpui::SharedString>,
     focus: FocusHandle,
     previous_focus: Option<FocusHandle>,
@@ -136,6 +139,8 @@ impl SettingsView {
         Self {
             page: SettingsPage::General,
             gateway_expanded: false,
+            profile: None,
+            profile_scroll: Default::default(),
             mcp: Default::default(),
             providers: Default::default(),
             skills: None,
@@ -155,6 +160,63 @@ impl SettingsView {
 }
 
 impl Desktop {
+    pub(super) fn settings_profile(&self) -> &str {
+        self.settings_view.profile.as_deref()
+            .filter(|name| self.profiles.entries.iter().any(|p| p.name == *name))
+            .unwrap_or_else(|| self.active_profile())
+    }
+
+    fn select_settings_profile(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.profiles.entries.iter().position(|p| p.name == name) else { return };
+        if self.settings_profile() == name {
+            return;
+        }
+        self.settings_view.profile = Some(name.to_owned());
+        self.settings_view.profile_scroll.scroll_to_item(index);
+        self.settings_view.focus.focus(window, cx);
+        self.refresh_auto_archive(cx);
+        cx.notify();
+    }
+
+    pub(super) fn settings_profile_tabs(&self, profile_name: &str, locked: bool, cx: &mut Context<Self>) -> Div {
+        let row = div().flex_1().min_w_0().flex().items_center().gap_2().text_size(px(12.));
+        if self.profiles.entries.len() < 2 {
+            let profile = self.profile_label(profile_name);
+            return row.font_weight(FontWeight::SEMIBOLD)
+                .child(crate::i18n::format_text!("配置档案 · {profile}", "Profile · {profile}"));
+        }
+        let scroll = self.settings_view.profile_scroll.clone();
+        row.child(div().flex_none().text_color(ink(crate::style::MUTED)).child(tr("配置档案")))
+            .child(div().id("settings-profiles").flex_1().min_w_0().flex().items_center().gap_1()
+                .overflow_x_scroll().track_scroll(&scroll)
+                .on_scroll(cx.listener(move |_, event: &gpui::ScrollEvent, _, cx| {
+                    let delta = event.delta.pixel_delta(px(32.));
+                    if delta.x == px(0.) && delta.y != px(0.) && scroll.max_offset().x > px(0.) {
+                        let mut offset = scroll.offset();
+                        offset.x = (offset.x + delta.y).clamp(-scroll.max_offset().x, px(0.));
+                        scroll.set_offset(offset);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .children(self.profiles.entries.iter().enumerate().map(|(index, entry)| {
+                    let name = entry.name.clone();
+                    let selected = name == profile_name;
+                    div().id(("settings-profile", index)).flex_none().flex().items_center()
+                        .h(px(28.)).px_2().rounded(px(7.)).max_w(px(160.))
+                        .text_color(ink(crate::style::MUTED))
+                        .when(selected, |item| item.bg(rgb(0xe2e9f7))
+                            .text_color(ink(0x24457a)))
+                        .when(!selected && !locked, |item| {
+                            item.cursor_pointer().hover(|s| s.bg(rgb(0xe9edf5)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.select_settings_profile(&name, window, cx)
+                                }))
+                        })
+                        .child(div().truncate().child(entry.label.clone()))
+                })))
+    }
+
     pub(super) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open {
             self.close_settings(window, cx);
@@ -181,6 +243,8 @@ impl Desktop {
             self.release_turn_rail(window, cx);
             self.settings_view.previous_focus = window.focused(cx);
             self.settings_view.connection_error = None;
+            self.settings_view.profile = None;
+            self.settings_view.profile_scroll = Default::default();
             self.settings_open = true;
         }
         if page == SettingsPage::Appearance {
@@ -192,6 +256,9 @@ impl Desktop {
             self.pet_gallery_opened(cx);
         }
         self.settings_view.page = page;
+        if let Some(index) = self.profiles.entries.iter().position(|p| p.name == self.settings_profile()) {
+            self.settings_view.profile_scroll.scroll_to_item(index);
+        }
         self.refresh_auto_archive(cx);
         if page.in_gateway() {
             self.settings_view.gateway_expanded = true;
@@ -206,6 +273,7 @@ impl Desktop {
         }
         self.cancel_theme_edit(cx);
         self.settings_open = false;
+        self.settings_view.profile = None;
         self.settings_view
             .previous_focus
             .take()
@@ -883,6 +951,31 @@ pub(super) fn setting_row(
         .child(div().flex_none().child(control))
 }
 
+pub(super) fn panel_action(id: impl Into<gpui::ElementId>, cx: &gpui::App) -> Button {
+    let tint = crate::theme::primary();
+    let colors = ButtonCustomVariant::new(cx)
+        .color(tint.alpha(0.16).into())
+        .foreground(ink(0x24457a).into())
+        .hover(tint.alpha(0.22).into())
+        .active(tint.alpha(0.30).into());
+    Button::new(id).custom(colors).small().flex_none()
+        .h(px(30.)).px(px(12.)).rounded(px(8.))
+}
+
+pub(super) fn panel_link(id: impl Into<gpui::ElementId>, cx: &gpui::App) -> Button {
+    let tint = crate::theme::primary();
+    let colors = ButtonCustomVariant::new(cx)
+        .foreground(ink(0x485971).into())
+        .hover(tint.alpha(0.10).into())
+        .active(tint.alpha(0.18).into());
+    Button::new(id).custom(colors).small().flex_none()
+        .h(px(30.)).px(px(8.)).rounded(px(7.))
+}
+
+pub(super) fn panel_progress(label: &'static str) -> Div {
+    div().text_size(px(11.)).text_color(ink(0x64748b)).truncate().child(label)
+}
+
 pub(super) fn segments<T>(
     id: &'static str,
     options: impl IntoIterator<Item = (T, &'static str)>,
@@ -896,9 +989,9 @@ where
     div()
         .flex()
         .items_center()
-        .gap(px(1.))
-        .rounded(px(4.))
-        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(8.))
+        .p(px(3.))
         .bg(rgb(0xe9edf5))
         .children(
             options
@@ -911,7 +1004,7 @@ where
                         .h(px(24.))
                         .min_w(px(34.))
                         .px_2()
-                        .rounded(px(3.))
+                        .rounded(px(6.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -921,7 +1014,7 @@ where
                         .when(value == selected, |part| {
                             part.bg(rgb(0xffffff)).text_color(ink(0x24457a))
                         })
-                        .hover(|part| part.bg(rgb(0xf7f9fc)))
+                        .when(value != selected, |part| part.hover(|part| part.bg(rgb(0xf7f9fc))))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             change(this, value, window, cx);
                             this.persist(cx);

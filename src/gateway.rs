@@ -168,6 +168,7 @@ impl std::error::Error for ConnectionRefused {}
 #[derive(Clone)]
 pub struct Gateway {
     pub url: Url,
+    transport: Url,
     token: String,
     pub auth: RemoteAuth,
     pub(crate) http: reqwest::Client,
@@ -243,6 +244,19 @@ impl Gateway {
         Self::with_target(Self::normalize_address(address)?, auth, token, None)
     }
 
+    pub fn new_ssh(address: &str) -> Result<Self> {
+        let target = crate::ssh::Target::parse(address)?;
+        let url = target.url.clone();
+        let (transport, tickets) = LocalTickets::ssh(target)?;
+        let mut gateway = Self::with_target(url, RemoteAuth::Token, String::new(), Some(Arc::new(tickets)))?;
+        gateway.transport = transport;
+        Ok(gateway)
+    }
+
+    pub fn ssh_target(&self) -> Option<&crate::ssh::Target> {
+        self.local.as_ref()?.ssh_target()
+    }
+
     pub fn new_local(url: Url, tickets: LocalTickets) -> Result<Self> {
         Self::with_target(
             url,
@@ -258,12 +272,12 @@ impl Gateway {
         token: String,
         local: Option<Arc<LocalTickets>>,
     ) -> Result<Self> {
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(TIMEOUT)
-            .build()?;
+            .timeout(TIMEOUT);
+        let http = if local.is_some() { builder.no_proxy() } else { builder }.build()?;
         let mut cache_origin = Sha256::new();
-        if local.is_some() {
+        if local.is_some() && url.scheme() != "ssh" {
             cache_origin.update(b"local");
         } else {
             cache_origin.update(match auth {
@@ -275,6 +289,7 @@ impl Gateway {
             cache_origin.update(token.as_bytes());
         }
         Ok(Self {
+            transport: url.clone(),
             url,
             token,
             auth,
@@ -295,14 +310,14 @@ impl Gateway {
     }
 
     pub fn is_local(&self) -> bool {
-        self.local.is_some()
+        self.local.is_some() && self.ssh_target().is_none()
     }
 
     pub(crate) fn endpoint(&self, path: &str) -> Url {
-        self.url
+        self.transport
             .join(&format!(
                 "{}/{}",
-                self.url.path().trim_end_matches('/'),
+                self.transport.path().trim_end_matches('/'),
                 path.trim_start_matches('/')
             ))
             .expect("validated gateway URL")
@@ -381,11 +396,11 @@ impl Gateway {
         session: &str,
         profile: &str,
     ) -> Result<reqwest::Response> {
-        let client = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(TIMEOUT)
-            .read_timeout(TIMEOUT)
-            .build()?;
+            .read_timeout(TIMEOUT);
+        let client = if self.local.is_some() { builder.no_proxy() } else { builder }.build()?;
         let mut query = vec![("path", path)];
         if !session.is_empty() {
             query.push(("session_id", session));
@@ -1177,13 +1192,13 @@ impl Gateway {
         sign_in: Option<&mpsc::UnboundedSender<Update>>,
     ) -> Result<(Socket, Value, Option<String>)> {
         let mut ws = self.endpoint("api/ws");
-        ws.set_scheme(if self.url.scheme() == "https" {
+        ws.set_scheme(if self.transport.scheme() == "https" {
             "wss"
         } else {
             "ws"
         })
         .expect("HTTP and WS URL schemes are compatible");
-        let status: Value = if self.is_local() {
+        let status: Value = if self.local.is_some() {
             self.api(reqwest::Method::GET, "api/status", &[], None)
                 .await?
         } else {

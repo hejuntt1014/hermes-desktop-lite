@@ -6,9 +6,10 @@ use std::{collections::HashSet, time::Duration};
 use gpui::{
     ClipboardItem, Context, Div, Entity, FontWeight, ScrollHandle, Task, Window, div, prelude::*, px,
 };
+use super::settings_view::{panel_action, panel_link, panel_progress};
 use gpui_component::{
     Disableable, Sizable,
-    button::{Button, ButtonVariants},
+    button::{Button},
     input::InputState,
     switch::Switch,
 };
@@ -175,7 +176,7 @@ impl Desktop {
         let gateway = self.gateway.as_ref().filter(|_| visible && self.out.is_some());
         if match (&panel.scope, gateway) {
             (Some(scope), Some(gateway)) => {
-                scope.profile == self.active_profile() && scope.gateway.uses_same_connection(gateway)
+                scope.profile == self.settings_profile() && scope.gateway.uses_same_connection(gateway)
             }
             (None, None) => true,
             _ => false,
@@ -183,7 +184,7 @@ impl Desktop {
             return;
         }
         let scope = gateway
-            .map(|gateway| Scope { gateway: gateway.clone(), profile: self.active_profile().to_owned() });
+            .map(|gateway| Scope { gateway: gateway.clone(), profile: self.settings_profile().to_owned() });
         let request = panel.request.wrapping_add(1);
         self.settings_view.mcp = Panel { request, scope, ..Default::default() };
         if visible && self.out.is_some() {
@@ -425,18 +426,13 @@ impl Desktop {
             return body.child(tr("网关未连接"));
         };
         let busy = panel.busy();
-        let profile = self.profile_label(&scope.profile);
-        let mut header = div().flex().items_center().gap_2().child(
-            div()
-                .flex_1()
-                .truncate()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(format_text!("MCP · {profile}", "MCP · {profile}")),
-        );
+        let locked = busy || panel.confirm_reload || !matches!(panel.page, Page::List | Page::Tools(..));
+        let mut header = div().flex().items_center().gap_2()
+            .child(self.settings_profile_tabs(&scope.profile, locked, cx));
         if matches!(panel.page, Page::List) {
             if panel.entries.is_some() && panel.supports(Op::Add) {
                 header = header.child(
-                    Button::new("mcp-add").small().label(tr("添加 MCP 服务")).disabled(busy).on_click(
+                    panel_action("mcp-add", cx).label(tr("添加 MCP 服务")).disabled(busy).on_click(
                         cx.listener(|this, _, window, cx| {
                             this.settings_view.mcp.show(Page::Edit(Editor::new("", None, window, cx)));
                             cx.notify();
@@ -446,7 +442,7 @@ impl Desktop {
             }
             if !panel.unavailable || panel.supports(Op::List) {
                 header = header.child(
-                    Button::new("mcp-refresh").small().ghost().label(tr("刷新")).disabled(busy).on_click(
+                    panel_link("mcp-refresh", cx).label(tr("刷新")).disabled(busy).on_click(
                         cx.listener(|this, _, window, cx| {
                             this.settings_view.mcp.notice = None;
                             this.refresh_mcp(window, cx);
@@ -458,9 +454,7 @@ impl Desktop {
         } else {
             let login = matches!(panel.page, Page::Login(_));
             header = header.child(
-                Button::new("mcp-back")
-                    .small()
-                    .ghost()
+                panel_link("mcp-back", cx)
                     .label(if matches!(panel.page, Page::Tools(..)) { tr("返回") } else { tr("取消") })
                     .disabled(busy && !login)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -471,19 +465,16 @@ impl Desktop {
                     })),
             );
         }
-        body = body.child(header);
-        if let Some(notice) = &panel.notice {
-            body = body.child(notice.clone());
-        }
-        if let Some(action) = panel.rpc {
-            body = body.child(match action {
-                Action::Status => tr("正在读取连接状态…"),
-                Action::Reload => tr("正在重新连接…"),
-            });
-        } else if let Some((op, _)) = &panel.job {
-            if *op != Op::Poll {
-                body = body.child(if *op == Op::Test { tr("正在测试") } else { tr("正在处理…") });
-            }
+        let progress = match (panel.rpc, &panel.job) {
+            (Some(Action::Status), _) => Some(tr("正在读取连接状态…")),
+            (Some(Action::Reload), _) => Some(tr("正在重新连接…")),
+            (None, Some((Op::Test, _))) => Some(tr("正在测试")),
+            (None, Some((Op::Poll, _)) | None) => None,
+            _ => Some(tr("正在处理…")),
+        };
+        body = body.child(header.min_h(px(30.)).children(progress.map(panel_progress)));
+        if !matches!(panel.page, Page::Edit(_)) {
+            body = body.children(panel.notice.clone());
         }
         match &panel.page {
             Page::List => panel.list(body, cx),
@@ -502,12 +493,11 @@ impl Desktop {
                             .flex()
                             .gap_2()
                             .child(
-                                Button::new("mcp-open")
-                                    .small()
+                                panel_action("mcp-open", cx)
                                     .label(tr("在浏览器中登录"))
                                     .on_click(move |_, _, cx| cx.open_url(&link)),
                             )
-                            .child(Button::new("mcp-copy").small().ghost().label(tr("复制链接")).on_click(
+                            .child(panel_link("mcp-copy", cx).label(tr("复制链接")).on_click(
                                 move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
                                 },
@@ -536,7 +526,7 @@ impl Panel {
             Op::Auth => "mcp-auth",
             _ => "mcp-test",
         };
-        Button::new((id, index)).small().ghost().label(label).disabled(self.busy()).on_click(cx.listener(
+        panel_link((id, index), cx).label(label).disabled(self.busy()).on_click(cx.listener(
             move |this, _, window, cx| {
                 this.mcp_rest(op, name.clone(), None, window, cx);
             },
@@ -575,9 +565,7 @@ impl Panel {
                 if server.editable() && server.addressable() && self.supports(Op::Remove) {
                     let name = name.clone();
                     row = row.child(
-                        Button::new(("mcp-delete", index))
-                            .small()
-                            .ghost()
+                        panel_link(("mcp-delete", index), cx)
                             .label(tr("移除"))
                             .disabled(busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -623,8 +611,7 @@ impl Panel {
                     .flex()
                     .gap_2()
                     .child(
-                        Button::new("mcp-reconnect")
-                            .small()
+                        panel_action("mcp-reconnect", cx)
                             .label(if self.confirm_reload {
                                 tr("确认重连此配置档案的 MCP 服务")
                             } else {
@@ -638,7 +625,7 @@ impl Panel {
                             })),
                     )
                     .when(self.confirm_reload, |row| {
-                        row.child(Button::new("mcp-cancel").small().ghost().label(tr("取消")).on_click(
+                        row.child(panel_link("mcp-cancel", cx).label(tr("取消")).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.settings_view.mcp.confirm_reload = false;
                                 cx.notify();
@@ -733,6 +720,7 @@ impl Panel {
                 cx,
             )));
         }
+        form = form.children(self.notice.clone());
         if editor.http {
             form = form.child(field(tr("服务地址"), &editor.url, busy));
             if editor.original.as_ref().is_some_and(|v| !v["headers"].is_null() || v["auth"] == "oauth") {
@@ -776,7 +764,7 @@ impl Panel {
                 .child(div().text_color(ink(MUTED)).child(tr("命令将在网关上运行，请只添加可信的服务。")));
         }
         form.child(div().flex().child(
-            Button::new("mcp-save").small().disabled(busy).label(tr("保存")).on_click(cx.listener(
+            panel_action("mcp-save", cx).disabled(busy).label(tr("保存")).on_click(cx.listener(
                 |this, _, window, cx| {
                     let panel = &mut this.settings_view.mcp;
                     let Page::Edit(editor) = &panel.page else { return };

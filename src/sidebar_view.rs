@@ -242,18 +242,12 @@ impl Desktop {
     fn profile_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let current = self.active_profile().to_owned();
         let label = self.profile_label(&current);
-        let face = |name: &str| {
-            self.agents
-                .agent(name)
-                .filter(|agent| agent.enlisted)
-                .map(|agent| self.agent_face(agent))
-        };
-        let current_face = face(&current);
+        let current_profile = self.profiles.entries.iter().find(|profile| profile.name == current);
         let profiles: Vec<_> = self
             .profiles
             .entries
             .iter()
-            .map(|profile| (profile.clone(), face(&profile.name)))
+            .map(|profile| (profile.clone(), self.profile_face(&profile.name)))
             .collect();
         let connected = self.out.is_some();
         let desktop = cx.entity().downgrade();
@@ -275,22 +269,12 @@ impl Desktop {
                     .flex()
                     .gap_2()
                     .items_center()
-                    .child(
-                        div()
-                            .w(px(16.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(match &current_face {
-                                Some(face) => super::agents_view::avatar(face, 16.),
-                                None => div().size(px(7.)).rounded_full().bg(rgb(if connected {
-                                    PROFILE_LIVE
-                                } else {
-                                    MUTED
-                                })),
-                            }),
-                    )
+                    .child(match current_profile {
+                        Some(profile) => super::profile_editor_view::profile_avatar(
+                            profile, self.profile_face(&current).as_ref(), 17.,
+                        ),
+                        None => svg_symbol(icons::PROFILE_CARD, 16., MUTED),
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -314,6 +298,7 @@ impl Desktop {
                     } else {
                         format!("{} · {name}", profile.label).into()
                     };
+                    let profile = profile.clone();
                     let face = face.clone();
                     menu = menu.item(
                         PopupMenuItem::element(move |_, _| {
@@ -322,18 +307,9 @@ impl Desktop {
                                 .items_center()
                                 .gap_2()
                                 .min_w_0()
-                                .child(
-                                    div()
-                                        .w(px(16.))
-                                        .flex_none()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .children(
-                                            face.as_ref()
-                                                .map(|face| super::agents_view::avatar(face, 16.)),
-                                        ),
-                                )
+                                .child(super::profile_editor_view::profile_avatar(
+                                    &profile, face.as_ref(), 17.,
+                                ))
                                 .child(div().flex_1().min_w_0().truncate().child(title.clone()))
                                 .children(selected.then(|| {
                                     div()

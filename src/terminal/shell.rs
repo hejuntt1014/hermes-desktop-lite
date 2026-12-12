@@ -143,6 +143,20 @@ fn safe_cwd(cwd: &str, home: Option<PathBuf>, is_dir: impl Fn(&Path) -> bool) ->
     }
 }
 
+pub(super) fn ssh_command(target: &crate::ssh::Target, cwd: &str) -> (CommandBuilder, super::Event) {
+    let mut cmd = target.terminal(cwd);
+    terminal_env(&mut cmd, env::vars_os());
+    if let Some(home) = dirs::home_dir() {
+        cmd.cwd(home);
+    }
+    let ready = super::Event::Ready {
+        shell: target.url.to_string(),
+        cwd: cwd.to_owned(),
+        trimmed: false,
+    };
+    (cmd, ready)
+}
+
 pub(super) fn command(cwd: &str) -> (CommandBuilder, super::Event) {
     let shell = resolve_shell(
         cfg!(windows),

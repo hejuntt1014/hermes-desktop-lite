@@ -68,7 +68,7 @@ impl Desktop {
         let Some(gateway) = self.gateway.clone().filter(|_| self.out.is_some()) else {
             return;
         };
-        let profile = self.active_profile().to_owned();
+        let profile = self.settings_profile().to_owned();
         if self.auto_archive.profile != profile {
             self.auto_archive = AutoArchive {
                 profile: profile.clone(),
@@ -108,6 +108,9 @@ impl Desktop {
                     Ok(policy) => state.policy = policy,
                     Err(error) if change.is_none() || missing_rest_method(&error) => {
                         state.unavailable = missing_rest_method(&error);
+                        if !state.unavailable {
+                            state.error = Some(tr("未收到网关响应，请刷新").to_owned());
+                        }
                         state.policy = None;
                     }
                     Err(error) => state.error = Some(error.to_string()),
@@ -120,13 +123,23 @@ impl Desktop {
 
     pub(super) fn auto_archive_row(&self, cx: &mut Context<Self>) -> Option<Div> {
         let state = &self.auto_archive;
-        let policy = state.policy?;
-        if self.out.is_none() || self.active_profile() != state.profile {
+        if self.out.is_none() || self.settings_profile() != state.profile {
             return None;
         }
         let busy = state.job.is_some();
+        let header = div().flex().items_center().pt_3()
+            .child(self.settings_profile_tabs(&state.profile, busy, cx));
+        let Some(policy) = state.policy else {
+            if busy {
+                return Some(header.child(super::settings_view::panel_progress(tr("正在处理…"))));
+            }
+            return state.error.as_ref().map(|error| {
+                header.child(div().text_size(px(12.)).text_color(ink(0xb42318)).child(error.clone()))
+            });
+        };
         let desktop = cx.weak_entity();
         let profile = state.profile.clone();
+        let toggle_profile = profile.clone();
         let periods = Button::new("auto-archive-days")
             .ghost()
             .compact()
@@ -150,7 +163,7 @@ impl Desktop {
                             .checked(days == policy.days)
                             .on_click(move |_, _, cx| {
                                 let _ = desktop.update(cx, |this, cx| {
-                                    if this.active_profile() == profile
+                                    if this.settings_profile() == profile
                                         && this.auto_archive.policy == Some(policy)
                                     {
                                         this.change_auto_archive(
@@ -169,6 +182,9 @@ impl Desktop {
             .disabled(busy)
             .checked(policy.enabled)
             .on_click(cx.listener(move |this, enabled: &bool, _, cx| {
+                if this.settings_profile() != toggle_profile || this.auto_archive.policy != Some(policy) {
+                    return;
+                }
                 this.change_auto_archive(
                     Some(Policy {
                         enabled: *enabled,
@@ -179,6 +195,7 @@ impl Desktop {
             }));
         Some(
             div()
+                .child(header)
                 .child(setting_row(
                     tr("自动归档会话"),
                     Some(tr(

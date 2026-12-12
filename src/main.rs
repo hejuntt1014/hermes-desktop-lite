@@ -20,6 +20,7 @@ mod device_screenshot;
 mod i18n;
 mod icons;
 mod local_gateway;
+mod ssh;
 mod media;
 mod pet;
 mod pet_egg;

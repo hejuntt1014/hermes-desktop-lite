@@ -35,6 +35,7 @@ pub(super) struct GatewayPanel {
     mode: GatewayMode,
     auth: RemoteAuth,
     name: Entity<InputState>,
+    pub(super) ssh: Entity<InputState>,
     job: Option<Task<()>>,
     probing: bool,
     feedback: Option<SharedString>,
@@ -61,7 +62,14 @@ impl GatewayPanel {
             .unwrap_or_default();
         Self {
             mode: settings.gateway_mode,
-            auth: settings.suggested_auth(),
+            ssh: cx.new(|cx| InputState::new(window, cx)
+                .placeholder("user@host:22")
+                .default_value(settings.address.strip_prefix("ssh://").unwrap_or_default().to_owned())),
+            auth: if settings.gateway_mode == GatewayMode::Ssh {
+                RemoteAuth::Password
+            } else {
+                settings.suggested_auth()
+            },
             name: cx.new(|cx| InputState::new(window, cx).default_value(name)),
             job: None,
             probing: false,
@@ -97,7 +105,7 @@ impl Desktop {
     pub(super) fn restore_gateway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.settings.gateway_mode {
             GatewayMode::Local => self.connect_local(true, window, cx),
-            GatewayMode::Remote if !self.settings.address.is_empty() => {
+            GatewayMode::Remote | GatewayMode::Ssh if !self.settings.address.is_empty() => {
                 let address = self.settings.address.clone();
                 match self.remote_target(&address, self.gateway_panel.auth, "", false) {
                     Ok(gateway) => {
@@ -109,7 +117,7 @@ impl Desktop {
                     Err(error) => self.show_connection_error(error.to_string(), cx),
                 }
             }
-            GatewayMode::Remote => {}
+            GatewayMode::Remote | GatewayMode::Ssh => {}
         }
     }
 
@@ -130,6 +138,9 @@ impl Desktop {
         typed: &str,
         store: bool,
     ) -> Result<Gateway> {
+        if address.starts_with("ssh://") {
+            return Gateway::new_ssh(address);
+        }
         if address.trim().is_empty() {
             bail!(tr("请输入远程网关地址"));
         }
@@ -158,15 +169,24 @@ impl Desktop {
             .unwrap_or(target))
     }
 
+    fn form_target(&self, save: bool, cx: &Context<Self>) -> Result<Gateway> {
+        if self.gateway_panel.mode == GatewayMode::Ssh {
+            return Gateway::new_ssh(&self.gateway_panel.ssh.read(cx).value());
+        }
+        let address = self.address.read(cx).value();
+        if address.trim().starts_with("ssh://") {
+            bail!(tr("请选择 SSH 连接模式"));
+        }
+        self.remote_target(&address, self.gateway_panel.auth, &self.token.read(cx).value(), save)
+    }
+
     fn test_gateway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.gateway_panel.job.is_some() {
             return;
         }
         self.settings_view.connection_error = None;
         self.gateway_panel.feedback = None;
-        let address = self.address.read(cx).value();
-        let typed = self.token.read(cx).value();
-        let gateway = match self.remote_target(&address, self.gateway_panel.auth, &typed, false) {
+        let gateway = match self.form_target(false, cx) {
             Ok(gateway) => gateway,
             Err(error) => {
                 self.show_connection_error(error.to_string(), cx);
@@ -213,9 +233,7 @@ impl Desktop {
             self.connect_local(false, window, cx);
             return;
         }
-        let address = self.address.read(cx).value();
-        let typed = self.token.read(cx).value();
-        let target = match self.remote_target(&address, self.gateway_panel.auth, &typed, true) {
+        let target = match self.form_target(true, cx) {
             Ok(target) => target,
             Err(error) => {
                 self.show_connection_error(error.to_string(), cx);
@@ -237,7 +255,11 @@ impl Desktop {
 
     fn activate_remote(&mut self, target: Gateway, window: &mut Window, cx: &mut Context<Self>) {
         self.remember_reading();
-        self.settings.gateway_mode = GatewayMode::Remote;
+        self.settings.gateway_mode = if target.ssh_target().is_some() {
+            GatewayMode::Ssh
+        } else {
+            GatewayMode::Remote
+        };
         self.settings.remote_auth = Some(target.auth);
         self.settings.address = target.url.to_string();
         self.persist(cx);
@@ -247,12 +269,14 @@ impl Desktop {
     fn edit_remote(&mut self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
         let saved = self.settings.saved_gateways.get(address);
         let name = saved.map(|s| s.name.as_str()).unwrap_or_default();
-        self.gateway_panel.mode = GatewayMode::Remote;
-        self.gateway_panel.auth = saved.map(|s| s.auth).unwrap_or(RemoteAuth::Password);
+        let ssh = address.strip_prefix("ssh://");
+        self.gateway_panel.mode = if ssh.is_some() { GatewayMode::Ssh } else { GatewayMode::Remote };
+        self.gateway_panel.auth = saved.filter(|_| ssh.is_none()).map(|s| s.auth).unwrap_or(RemoteAuth::Password);
         self.gateway_panel.clear_probe();
         self.settings_view.connection_error = None;
-        self.address.update(cx, |field, cx| {
-            field.set_value(address.to_owned(), window, cx)
+        let input = if ssh.is_some() { &self.gateway_panel.ssh } else { &self.address };
+        input.update(cx, |field, cx| {
+            field.set_value(ssh.unwrap_or(address).to_owned(), window, cx)
         });
         self.gateway_panel
             .name
@@ -269,7 +293,7 @@ impl Desktop {
             return;
         }
         self.edit_remote(address, window, cx);
-        if self.settings.gateway_mode == GatewayMode::Remote
+        if self.settings.gateway_mode != GatewayMode::Local
             && address == self.settings.address
             && self.out.is_some()
         {
@@ -475,6 +499,7 @@ impl Desktop {
                         icons::WORLD,
                         tr("连接已部署的 Hermes 网关"),
                     ),
+                    (GatewayMode::Ssh, "SSH", icons::TERMINAL, tr("通过 SSH 连接网关和终端")),
                 ]
                 .into_iter()
                 .enumerate()
@@ -509,8 +534,13 @@ impl Desktop {
                                 }),
                         )
                         .child(div().text_size(px(11.)).text_color(ink(MUTED)).child(text))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             if !busy {
+                                if this.gateway_panel.mode != choice {
+                                    this.gateway_panel.name.update(cx, |field, cx| {
+                                        field.set_value("", window, cx)
+                                    });
+                                }
                                 this.gateway_panel.mode = choice;
                                 this.gateway_panel.clear_probe();
                                 this.settings_view.connection_error = None;
@@ -520,6 +550,13 @@ impl Desktop {
                 }),
             ),
         );
+        if mode == GatewayMode::Ssh {
+            form = form
+                .child(self.saved_gateway_list(busy, cx))
+                .child(field(tr("网关名称（可选）"), super::view::text_field(&self.gateway_panel.name)))
+                .child(field(tr("SSH 地址"), super::view::text_field(&self.gateway_panel.ssh)))
+                .child(note(tr("输入 用户@主机:端口 或 SSH 配置别名。使用系统 OpenSSH 密钥或代理，首次连接请先在终端确认主机指纹。")));
+        }
         if mode == GatewayMode::Remote {
             let signed_in = auth == RemoteAuth::Password
                 && self.out.is_some()
@@ -597,7 +634,7 @@ impl Desktop {
                 .flex()
                 .items_center()
                 .gap_2()
-                .when(mode == GatewayMode::Remote, |row| {
+                .when(mode != GatewayMode::Local, |row| {
                     row.child(
                         control(
                             "gateway-test",
@@ -644,7 +681,12 @@ impl Desktop {
     }
 
     fn saved_gateway_list(&self, busy: bool, cx: &mut Context<Self>) -> Div {
-        let selected = Gateway::normalize_address(&self.address.read(cx).value()).ok();
+        let ssh_mode = self.gateway_panel.mode == GatewayMode::Ssh;
+        let selected = if ssh_mode {
+            crate::ssh::Target::address(&self.gateway_panel.ssh.read(cx).value()).ok()
+        } else {
+            Gateway::normalize_address(&self.address.read(cx).value()).ok()
+        };
         let list = div().flex().flex_col().gap_1();
         if self.settings.saved_gateways.is_empty() {
             return list;
@@ -658,7 +700,9 @@ impl Desktop {
                 .child(
                     control("new-remote-gateway", tr("添加网关")).when(!busy, |button| {
                         button.on_click(
-                            cx.listener(|this, _, window, cx| this.edit_remote("", window, cx)),
+                            cx.listener(move |this, _, window, cx| {
+                                this.edit_remote(if ssh_mode { "ssh://" } else { "" }, window, cx)
+                            }),
                         )
                     }),
                 ),
@@ -670,7 +714,7 @@ impl Desktop {
                 .overflow_y_scroll()
                 .children(self.settings.saved_gateways.iter().enumerate().map(
                     |(index, (address, saved))| {
-                        let current = self.settings.gateway_mode == GatewayMode::Remote
+                        let current = self.settings.gateway_mode != GatewayMode::Local
                             && self.settings.address == *address;
                         let edit = address.clone();
                         let remove = address.clone();
@@ -715,10 +759,8 @@ impl Desktop {
                                                 this.settings.address.clear();
                                                 this.settings.remote_auth = None;
                                             }
-                                            if this.address.read(cx).value().as_ref()
-                                                == remove.as_str()
-                                            {
-                                                this.edit_remote("", window, cx);
+                                            if selected {
+                                                this.edit_remote(if ssh_mode { "ssh://" } else { "" }, window, cx);
                                             }
                                             this.persist(cx);
                                             cx.notify();
@@ -748,6 +790,8 @@ impl Desktop {
         };
         let icon = if mode == GatewayMode::Local {
             icons::DESKTOP
+        } else if mode == GatewayMode::Ssh {
+            icons::TERMINAL
         } else {
             icons::WORLD
         };
@@ -788,12 +832,12 @@ impl Desktop {
                             .overflow_y_scroll()
                             .children(saved.iter().enumerate().map(|(index, (address, saved))| {
                                 let owner = owner.clone();
-                                let selected = mode == GatewayMode::Remote && address == &active;
+                                let selected = mode != GatewayMode::Local && address == &active;
                                 let label = saved_remote_label(address, saved);
                                 let address = address.clone();
                                 gateway_menu_row(
                                     ("switch-remote-gateway", index),
-                                    icons::WORLD,
+                                    if address.starts_with("ssh://") { icons::TERMINAL } else { icons::WORLD },
                                     label,
                                     selected,
                                 )
@@ -1059,7 +1103,7 @@ impl Desktop {
     pub(super) fn reconnect_gateway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.settings.gateway_mode {
             GatewayMode::Local => self.connect_local(false, window, cx),
-            GatewayMode::Remote => {
+            GatewayMode::Remote | GatewayMode::Ssh => {
                 if let Some(gateway) = self.gateway.clone() {
                     self.banner = None;
                     self.restart_active_connection(gateway, window, cx);

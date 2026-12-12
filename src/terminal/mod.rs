@@ -15,7 +15,7 @@ use super::{
 use crate::{
     i18n::text as tr,
     icons,
-    style::{INK, MUTED},
+    style::{ACCENT, INK, MUTED},
     theme::{ink, rgb},
 };
 use gpui::{
@@ -115,7 +115,7 @@ impl Desktop {
         };
         // Native local tickets cannot mint browser socket tickets.
         self.terminals.probe = None;
-        self.terminals.supported = gateway.is_local();
+        self.terminals.supported = gateway.is_local() || gateway.ssh_target().is_some();
         if self.terminals.supported {
             return;
         }
@@ -186,8 +186,8 @@ impl Desktop {
         tabs.next += 1;
         let (send, input) = mpsc::unbounded_channel();
         let (events, mut recv) = mpsc::channel(64);
-        let local = if gateway.is_local() {
-            Some(self.runtime.spawn(local::run(cwd, input, events)))
+        let local = if gateway.is_local() || gateway.ssh_target().is_some() {
+            Some(self.runtime.spawn(local::run(cwd, gateway.ssh_target().cloned(), input, events)))
         } else {
             let host = socket::Host { gateway, profile, cwd };
             self.runtime.spawn(host.run(input, events));
@@ -333,19 +333,19 @@ impl Desktop {
                     .pr_1()
                     .h(px(25.))
                     .flex_none()
-                    .rounded(px(5.))
+                    .rounded(px(7.))
                     .cursor_pointer()
                     .text_size(px(12.))
                     .text_color(ink(INK))
                     .hover(|s| s.bg(rgb(SELECTED)))
-                    .when(index == tabs.active, |s| s.bg(rgb(SELECTED)))
+                    .when(index == tabs.active, |s| s.bg(rgb(SELECTED)).text_color(ink(ACCENT)))
                     .when(!title.is_empty(), |s| {
                         s.tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_terminal(index, false, window, cx)
                     }))
-                    .child(svg_symbol(icons::TERMINAL, 13., MUTED))
+                    .child(svg_symbol(icons::TERMINAL, 13., if index == tabs.active { ACCENT } else { MUTED }))
                     .child(label)
                     .child(
                         icon_button("close-terminal", icons::TAB_CLOSE, tr("关闭终端")).on_click(
@@ -363,43 +363,50 @@ impl Desktop {
                 .flex()
                 .flex_col()
                 .h(px(self.terminal_height(window)))
-                .bg(rgb(SURFACE))
+                .px_3()
+                .pb_2()
                 .child(self.pane_divider(Pane::Terminal, cx))
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_1()
-                        .px_2()
-                        .h(px(32.))
-                        .child(strip)
-                        .child(
-                            icon_button("terminal-add", icons::ADD, tr("新建终端")).on_click(
-                                cx.listener(|this, _, window, cx| this.add_terminal(window, cx)),
+                .child(div()
+                    .flex_1().min_h_0().flex().flex_col().overflow_hidden()
+                    .rounded(px(12.)).border_1().border_color(rgb(0xd5e3f3))
+                    .bg(self.workspace_tint(SURFACE, 0.86))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .h(px(36.))
+                            .bg(self.workspace_tint(0xf4f5f7, 0.58))
+                            .border_b_1().border_color(rgb(0xe6eaf2))
+                            .child(strip)
+                            .child(
+                                icon_button("terminal-add", icons::ADD, tr("新建终端")).on_click(
+                                    cx.listener(|this, _, window, cx| this.add_terminal(window, cx)),
+                                ),
+                            )
+                            .child(
+                                icon_button("terminal-copy", icons::COPY, tr("复制选区或当前屏幕"))
+                                    .on_click(move |_, _, cx| copy.update(cx, |tab, cx| tab.copy(cx))),
+                            )
+                            .child(
+                                icon_button("terminal-paste", icons::CLIPBOARD, tr("粘贴到终端"))
+                                    .on_click(move |_, window, cx| {
+                                        paste.update(cx, |tab, cx| {
+                                            tab.focus.focus(window, cx);
+                                            tab.paste_clipboard(cx);
+                                        })
+                                    }),
+                            )
+                            .child(
+                                icon_button("terminal-hide", icons::CHEVRON_DOWN, tr("隐藏终端"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_terminal(window, cx)
+                                    })),
                             ),
-                        )
-                        .child(
-                            icon_button("terminal-copy", icons::COPY, tr("复制选区或当前屏幕"))
-                                .on_click(move |_, _, cx| copy.update(cx, |tab, cx| tab.copy(cx))),
-                        )
-                        .child(
-                            icon_button("terminal-paste", icons::CLIPBOARD, tr("粘贴到终端"))
-                                .on_click(move |_, window, cx| {
-                                    paste.update(cx, |tab, cx| {
-                                        tab.focus.focus(window, cx);
-                                        tab.paste_clipboard(cx);
-                                    })
-                                }),
-                        )
-                        .child(
-                            icon_button("terminal-hide", icons::CHEVRON_DOWN, tr("隐藏终端"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_terminal(window, cx)
-                                })),
-                        ),
-                )
-                .child(active),
+                    )
+                    .child(active)),
         )
     }
 }
@@ -413,7 +420,11 @@ impl Tab {
                 trimmed,
             } => {
                 self.status = Status::Live;
-                self.title = format!("{shell} · {cwd}");
+                self.title = if cwd.is_empty() {
+                    shell
+                } else {
+                    format!("{shell} · {cwd}")
+                };
                 let (cols, rows) = self.grid.size();
                 self.grid = Terminal::new(cols, rows);
                 self.selection = None;
