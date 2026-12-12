@@ -61,6 +61,8 @@ use review::Review;
 mod workspace_files;
 #[path = "workspace_scope.rs"]
 mod workspace_scope;
+#[path = "cwd_picker.rs"]
+mod cwd_picker;
 use workspace_files::{FileDownload, WorkspaceFiles};
 #[path = "background_view.rs"]
 mod background_view;
@@ -217,6 +219,7 @@ mod pet_game_sync;
 mod pet_sharpen;
 
 enum Call {
+    ChangeCwd(workspace_scope::WorkspaceScope),
     Projects(projects::Request),
     Mcp(u64, mcp_panel::Action),
     Create {
@@ -315,6 +318,8 @@ pub struct Desktop {
     next: Option<usize>,
     profiles: Profiles,
     projects: projects::Projects,
+    cwd_picker: Option<cwd_picker::Picker>,
+    cwd_unavailable: bool,
     profile_editor: profile_editor::ProfileEditor,
     archived_only: bool,
     /// Reminder bubble beside the archived toggle after it stays on a while.
@@ -559,6 +564,8 @@ impl Desktop {
             next: None,
             profiles: Profiles::default(),
             projects: Default::default(),
+            cwd_picker: None,
+            cwd_unavailable: false,
             profile_editor: profile_editor::ProfileEditor::default(),
             archived_only: false,
             archived_hint: false,
@@ -668,6 +675,7 @@ impl Desktop {
         self.list_job = None;
         self.pending.clear();
         self.session_dialog = None;
+        self.cwd_picker = None;
         self.session_import = None;
         self.session_deletion = Default::default();
         self.auto_archive = Default::default();
@@ -1053,6 +1061,8 @@ impl Desktop {
         let profile = self.tab_profile(&tab).to_owned();
         self.profiles.last_tabs.insert(profile, id.to_owned());
         if !unchanged {
+            // A pending change still targets its original session.
+            self.cwd_picker = None;
             self.remember_reading();
             self.close_transcript_find(window, cx);
             self.close_image(window, cx);
@@ -1564,6 +1574,7 @@ impl Desktop {
             } => {
                 self.out = Some(out);
                 self.projects = projects::Projects::new(project_sessions_paging);
+                self.cwd_unavailable = false;
                 self.import_unavailable = false;
                 self.reactions_unavailable = false;
                 self.device_connected(device_bridge);
@@ -1625,6 +1636,7 @@ impl Desktop {
                 self.model_controls.picker = None;
                 self.status = if retry { "正在重连" } else { "未连接" };
                 self.out = None;
+                self.cwd_picker = None;
                 self.projects = Default::default();
                 self.sidebar_list.invalidate();
                 self.stop_idle_cron_poll();
@@ -1725,6 +1737,7 @@ impl Desktop {
 
     fn lost(&mut self, call: Call, timeout: bool, cx: &mut Context<Self>) {
         match call {
+            Call::ChangeCwd(_) => self.cwd_failed(tr("未收到网关确认").to_owned()),
             Call::Projects(request) => self.project_lost(request, timeout),
             Call::Mcp(request, _) => self.mcp_lost(request),
             Call::Create { .. } => {
@@ -1953,6 +1966,8 @@ impl Desktop {
                 return;
             }
             let was_running = session.running;
+            let previous_cwd = matches!(kind, "session.info" | "session.updated")
+                .then(|| session.cwd.clone());
             let old_seq = session.seq;
             let prior_rows = session.live.len();
             let starting_pet_question = kind == "message.start" && {
@@ -1994,6 +2009,11 @@ impl Desktop {
             let refresh = session.refresh && !session.submitting;
             if refresh {
                 session.refresh = false;
+            }
+            if previous_cwd.is_some_and(|cwd| cwd != session.cwd)
+                && self.selected.as_ref() == Some(&key)
+            {
+                self.cwd_changed(cx);
             }
             if starting_pet_question { self.pet_question_started(&key); }
             self.save_transcript_updates(&key, cx);
@@ -2082,6 +2102,7 @@ impl Desktop {
         let response = &frame["result"];
         let error = frame.get("error").filter(|value| !value.is_null());
         match call {
+            Call::ChangeCwd(scope) => self.cwd_response(scope, response, error, window, cx),
             Call::Projects(request) => self.project_response(request, response, error, window, cx),
             Call::Mcp(request, action) => self.mcp_reply(request, action, response, error, cx),
             Call::Create {
@@ -2686,6 +2707,11 @@ impl Desktop {
             projects::apply_launch(&mut params, project, self.canonical, self.projects.membership)
                 .filter(|_| !self.projects.patch_unavailable)
         });
+        // An explicit folder overrides the project's default, leaving membership intact.
+        if let Some(cwd) = launch.cwd {
+            params["cwd"] = json!(cwd);
+            params["cwd_explicit"] = json!(true);
+        }
         self.call("session.create", params, Call::Create {
             draft, request, profile, draft_upload, assign_project,
         });

@@ -450,6 +450,7 @@ pub(super) fn defaults_from_config(config: &Value) -> LaunchOptions {
         .map(speed_word)
         .map(str::to_owned);
     LaunchOptions {
+        cwd: None,
         model,
         effort,
         speed,
@@ -958,7 +959,9 @@ impl Desktop {
                 }
                 Picker::Effort => options.effort = None,
             }
-            if options.model.is_none() && options.effort.is_none() && options.speed.is_none() {
+            if options.model.is_none() && options.effort.is_none() && options.speed.is_none()
+                && options.cwd.is_none()
+            {
                 self.workspace_mut().draft_launch.remove(&key);
             }
             self.persist(cx);

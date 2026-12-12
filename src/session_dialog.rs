@@ -46,6 +46,9 @@ impl Desktop {
     }
 
     pub(super) fn close_session_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cwd_picker.is_some() {
+            return self.close_cwd_picker(window, cx);
+        }
         if self.projects.dialog.is_some() {
             return self.close_project_dialog(window, cx);
         }
@@ -177,7 +180,9 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let (title, width, body) = if let Some(dialog) = &self.projects.dialog {
+        let (title, width, body) = if let Some(picker) = &self.cwd_picker {
+            (tr("更改工作目录"), 520., self.cwd_picker_body(picker, window, cx))
+        } else if let Some(dialog) = &self.projects.dialog {
             let (title, body) = self.project_dialog_body(dialog, cx);
             (title, 460., body)
         } else if let Some(dialog) = &self.session_import {

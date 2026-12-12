@@ -52,10 +52,10 @@ const PREVIEW_BYTES: usize = 192 * 1024;
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct FileEntry {
-    name: String,
-    path: String,
-    is_directory: bool,
+pub(super) struct FileEntry {
+    pub(super) name: String,
+    pub(super) path: String,
+    pub(super) is_directory: bool,
 }
 
 enum FetchedPreview {
@@ -1656,7 +1656,7 @@ async fn file_api(
     scope.get(gateway, endpoint, params, session).await
 }
 
-async fn load_entries(gateway: &Gateway, scope: &Scope, path: &str) -> Result<Vec<FileEntry>> {
+pub(super) async fn load_entries(gateway: &Gateway, scope: &Scope, path: &str) -> Result<Vec<FileEntry>> {
     let mut value = file_api(gateway, scope, "api/fs/list", Some(path), false).await?;
     if !string(&value, "error").is_empty() {
         bail!(tr("网关无法读取此目录"));

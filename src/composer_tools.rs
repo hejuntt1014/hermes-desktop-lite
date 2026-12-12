@@ -21,6 +21,7 @@ impl Desktop {
         let online = self.out.is_some();
         let room = self.active_room().is_some();
         let can_reference = online && self.active_workspace_scope().is_some();
+        let pick_cwd = self.can_pick_cwd();
         Button::new("composer-tools")
             .ghost()
             .compact()
@@ -60,6 +61,17 @@ impl Desktop {
                         |this, _, cx| this.paste_room_files(cx),
                     ));
                 }
+                let menu = if pick_cwd {
+                    menu.separator().item(menu_item(
+                        &desktop,
+                        tr("更改工作目录…"),
+                        icons::FOLDER_OPENED,
+                        true,
+                        |this, window, cx| this.open_cwd_picker(window, cx),
+                    ))
+                } else {
+                    menu
+                };
                 menu.separator()
                     .label(tr("工作区引用"))
                     .item(menu_item(

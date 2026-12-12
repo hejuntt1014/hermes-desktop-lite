@@ -20,7 +20,19 @@ pub(super) struct WorkspaceScope {
 
 impl Desktop {
     pub(super) fn active_workspace_scope(&self) -> Option<WorkspaceScope> {
-        self.workspace_scope_for(self.selected.as_deref().unwrap_or_default())
+        let mut scope = self.workspace_scope_for(self.selected.as_deref().unwrap_or_default())?;
+        if self.selected.is_none() {
+            let draft = self.key();
+            if let Some(path) = self
+                .workspace()
+                .and_then(|ws| ws.draft_launch.get(&draft))
+                .and_then(|launch| launch.cwd.as_deref())
+                .or_else(|| self.draft_project(&draft)?.primary_path.as_deref())
+            {
+                scope.cwd = path.to_owned().into();
+            }
+        }
+        Some(scope)
     }
 
     pub(super) fn workspace_scope_for(&self, session: &str) -> Option<WorkspaceScope> {

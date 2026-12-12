@@ -817,6 +817,8 @@ impl Prepared {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LaunchOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     pub model: Option<ModelChoice>,
     pub effort: Option<String>,
     pub speed: Option<String>,

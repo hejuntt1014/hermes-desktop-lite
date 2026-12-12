@@ -631,6 +631,7 @@ impl Render for Desktop {
             } else if self.session_dialog.is_some()
                 || self.session_import.is_some()
                 || self.projects.dialog.is_some()
+                || self.cwd_picker.is_some()
             {
                 "HermesLite HermesSessionDialog"
             } else if self.profile_editor.open {
@@ -2252,7 +2253,14 @@ impl Desktop {
             .unwrap_or_default();
         let workspace = session
             .filter(|session| !session.branch.is_empty() || !session.cwd.is_empty())
-            .map(|session| (session.branch.clone(), session.cwd.clone()));
+            .map(|session| (session.branch.clone(), session.cwd.clone()))
+            .or_else(|| {
+                if self.selected.is_some() {
+                    return None;
+                }
+                let cwd = self.active_workspace_scope()?.cwd;
+                (!cwd.is_empty()).then(|| (SharedString::default(), cwd))
+            });
         let has_controls = !self.work_monitor.controls_unavailable
             && session.is_some_and(|s| s.attached && s.controls.snapshot.present());
         let status_grip = session_id

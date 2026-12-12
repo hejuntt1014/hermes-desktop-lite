@@ -595,6 +595,7 @@ impl Desktop {
         let path_tip = cwd.clone();
         let copy_path = cwd.clone();
         let menu_path = cwd.clone();
+        let pick_cwd = self.can_pick_cwd();
         let desktop = cx.entity().downgrade();
         div()
             .h(px(27.))
@@ -656,9 +657,23 @@ impl Desktop {
                         .text_size(px(11.))
                         .opacity(0.64)
                         .group_hover("composer-workspace", |style| style.opacity(1.))
+                        .when(pick_cwd, |path| {
+                            path.cursor_pointer().on_click(cx.listener(|this, _, window, cx| {
+                                this.open_cwd_picker(window, cx)
+                            }))
+                        })
                         .tooltip(move |window, cx| Tooltip::new(path_tip.clone()).build(window, cx))
                         .child(cwd),
                 )
+                .when(pick_cwd, |row| {
+                    row.child(
+                        icon_button("change-composer-cwd", icons::CHEVRON_DOWN, tr("更改工作目录"))
+                            .size(px(19.))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_cwd_picker(window, cx)
+                            })),
+                    )
+                })
                 .child(
                     icon_button("copy-composer-workspace", icons::COPY, tr("复制工作区路径"))
                         .size(px(19.))
