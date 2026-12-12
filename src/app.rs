@@ -24,6 +24,8 @@ use crate::{
 
 #[path = "activity.rs"]
 mod activity;
+#[path = "session_control.rs"]
+pub(crate) mod session_control;
 #[path = "clarify.rs"]
 mod clarify;
 #[path = "conversation_files.rs"]
@@ -228,6 +230,7 @@ enum Call {
     WorkStatus(activity::WorkRequest),
     WorkAction(activity::Target, activity::Action),
     WorkRoster(String),
+    SessionControl(session_control::Request),
     ModelOptions(model_controls::MenuScope, model_controls::MenuRequest),
     ModelTiers(String, crate::settings::ModelChoice),
     ApprovalMode(String, bool),
@@ -1574,6 +1577,7 @@ impl Desktop {
                 self.refreshing = false;
                 for session in self.sessions.values_mut() {
                     session.activity = Default::default();
+                    session.controls = Default::default();
                     session.upload = None;
                     session.uploading_draft_file = None;
                     session.waiting_for_draft_upload = false;
@@ -1689,6 +1693,7 @@ impl Desktop {
             Call::WorkStatus(request) => self.finish_work(request, &Value::Null, None),
             Call::WorkAction(target, action) => self.finish_work_action(target, action, &Value::Null, None, None, cx),
             Call::WorkRoster(profile) => self.finish_work_roster(&profile, &Value::Null, None),
+            Call::SessionControl(request) => self.finish_control(request, &Value::Null, None, None, cx),
             Call::ModelOptions(scope, request) => self.cancel_model_options(&scope, request),
             Call::ApprovalMode(profile, write) => self.lose_approval_mode(&profile, write),
             Call::GatewayInference => self.finish_gateway_inference(None),
@@ -2026,6 +2031,7 @@ impl Desktop {
             Call::WorkStatus(request) => self.finish_work(request, response, error),
             Call::WorkAction(target, action) => self.finish_work_action(target, action, response, error, Some(window), cx),
             Call::WorkRoster(profile) => self.finish_work_roster(&profile, response, error),
+            Call::SessionControl(request) => self.finish_control(request, response, error, Some(window), cx),
             Call::ReasoningDisplay(scope) => {
                 if let Some(error) = error {
                     self.banner = Some(rpc_error(error).into());
@@ -2380,6 +2386,7 @@ impl Desktop {
         if refresh {
             self.attach(key, true);
         } else if self.selected.as_deref() == Some(key) {
+            self.refresh_controls(true);
             for kind in WorkKind::ALL {
                 self.refresh_work(key, kind, true);
             }

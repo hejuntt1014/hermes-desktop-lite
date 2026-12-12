@@ -55,6 +55,8 @@ pub(super) use sidebar_list::SidebarList;
 mod chat_markdown;
 #[path = "composer_status.rs"]
 mod composer_status;
+#[path = "composer_controls.rs"]
+mod composer_controls;
 #[path = "composer_tools.rs"]
 mod composer_tools;
 #[path = "tab_view.rs"]
@@ -2242,9 +2244,15 @@ impl Desktop {
         let workspace = session
             .filter(|session| !session.branch.is_empty() || !session.cwd.is_empty())
             .map(|session| (session.branch.clone(), session.cwd.clone()));
+        let has_controls = !self.work_monitor.controls_unavailable
+            && session.is_some_and(|s| s.attached && s.controls.snapshot.present());
         let status_grip = session_id
-            .filter(|_| workspace.is_some() || has_queue)
+            .filter(|_| workspace.is_some() || has_queue || has_controls)
             .map(|id| self.composer_status_grip(id.to_owned(), collapsed, has_queue, cx));
+        let controls = session_id
+            .zip(session)
+            .filter(|_| has_controls && !collapsed)
+            .map(|(key, session)| self.composer_controls(key, session, cx));
         let tasks = session_id
             .zip(session)
             .and_then(|(key, session)| self.composer_todos(key, session, cx));
@@ -2372,6 +2380,7 @@ impl Desktop {
             );
         }
         stack = stack
+            .children(controls)
             .children(tasks)
             .children(work)
             .children(queue)

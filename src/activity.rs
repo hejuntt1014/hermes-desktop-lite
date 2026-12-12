@@ -108,6 +108,8 @@ pub(super) struct WorkRequest {
 #[derive(Default)]
 pub(super) struct WorkMonitor {
     unavailable: HashSet<Action>,
+    pub(super) controls_unavailable: bool,
+    pub(super) controls_read_only: bool,
     timer: Option<Task<()>>,
     rosters: HashMap<String, Roster>,
     tail_read: Option<Task<()>>,
@@ -245,6 +247,7 @@ impl Desktop {
         if self.out.is_none() {
             return;
         }
+        self.refresh_controls(false);
         let keys: Vec<_> = self
             .sessions
             .iter()

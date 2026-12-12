@@ -493,6 +493,7 @@ pub struct Session {
     pub turn_error: Option<String>,
     pub todos: crate::session_todos::SessionTodos,
     pub activity: crate::session_activity::Activity,
+    pub controls: crate::app::session_control::Controls,
     pub command_receipts: Vec<crate::command_receipt::CommandReceipt>,
     pub side_tasks: HashSet<String>,
     pub side_results: Vec<crate::command_receipt::CommandReceipt>,
@@ -616,6 +617,7 @@ impl Session {
         let same_runtime = self.runtime == string(response, "session_id");
         if !same_runtime {
             self.activity = Default::default();
+            self.controls = Default::default();
             self.cache_warm_until = None;
         }
         self.runtime = string(response, "session_id").to_owned();
@@ -677,7 +679,10 @@ impl Session {
         } else {
             let inflight = &response["inflight"];
             let user = string(inflight, "user");
-            if !user.is_empty() && self.rows.last().and_then(Row::prompt_text) != Some(user) {
+            if !user.is_empty()
+                && inflight["display_kind"] != "hidden"
+                && self.rows.last().and_then(Row::prompt_text) != Some(user)
+            {
                 self.live.push(Row::wire_prompt(user, inflight));
             }
             self.project_inflight(inflight);
@@ -1001,7 +1006,7 @@ impl Session {
             let id = string(item, "admission_id").to_owned();
             let body = string(item, "text").to_owned().into();
             match string(item, "status") {
-                "queued" => {
+                "queued" if item["display_kind"] != "hidden" => {
                     let can_replace = item["controls"].as_array().is_some_and(|controls| {
                         controls.iter().any(|control| control == "replace")
                     });
@@ -1020,7 +1025,12 @@ impl Session {
                 }
                 "unknown" => {
                     if let Some(generation) = item["execution_generation"].as_u64() {
-                        self.unknown.insert(id, (generation, body));
+                        let label = if item["display_kind"] == "hidden" {
+                            tr("隐藏的请求").into()
+                        } else {
+                            body
+                        };
+                        self.unknown.insert(id, (generation, label));
                     }
                 }
                 _ => {}
@@ -1100,6 +1110,14 @@ impl Session {
         let seq = event["seq"].as_u64().unwrap_or(0);
         let kind = string(event, "type");
         let payload = &event["payload"];
+        if kind == "session.control.update"
+            && (event["session_id"].as_str().is_some_and(|id| id != self.runtime)
+                || event["profile"].as_str().is_some_and(|p| {
+                    !p.is_empty() && !self.profile.is_empty() && p != self.profile
+                }))
+        {
+            return;
+        }
         // Side agents outlive the turn that launched them. Their results are absent
         // from snapshots, even when a parked event falls below the snapshot cursor.
         if matches!(kind, "btw.complete" | "background.complete") {
@@ -1120,6 +1138,10 @@ impl Session {
             return;
         }
         self.seq = self.seq.max(seq);
+        if kind == "session.control.update" {
+            self.controls.update(payload);
+            return;
+        }
         if matches!(kind, "message.start" | "message.delta" | "message.complete" | "tool.start" | "tool.complete") {
             self.last_turn_activity = Some(std::time::Instant::now());
         }
@@ -1181,6 +1203,7 @@ impl Session {
                     && !self.live.last().is_some_and(|last| last.prompt_text().is_some()))
                     .then_some((seq, self.live.len()));
                 if !user.is_empty()
+                    && payload["display_kind"] != "hidden"
                     && !self.live.last().or_else(|| self.rows.last()).is_some_and(|last| {
                         last.prompt_text() == Some(user) ||
                             matches!(last, Row::User(last) if last.display().as_ref() == user)
