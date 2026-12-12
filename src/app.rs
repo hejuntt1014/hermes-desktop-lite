@@ -226,6 +226,7 @@ enum Call {
     ReasoningDisplay(slash_menu::Scope),
     CronInbox(cron_inbox::InboxRequest),
     WorkStatus(activity::WorkRequest),
+    WorkAction(activity::Target, activity::Action),
     WorkRoster(String),
     ModelOptions(model_controls::MenuScope, model_controls::MenuRequest),
     ModelTiers(String, crate::settings::ModelChoice),
@@ -1680,6 +1681,7 @@ impl Desktop {
             Call::CronInbox(request) => self.lost_inbox_request(request, timeout),
             Call::Agents(call) => self.agents_lost(call, cx),
             Call::WorkStatus(request) => self.finish_work(request, &Value::Null, None),
+            Call::WorkAction(target, action) => self.finish_work_action(target, action, &Value::Null, None, None, cx),
             Call::WorkRoster(profile) => self.finish_work_roster(&profile, &Value::Null, None),
             Call::ModelOptions(scope, request) => self.cancel_model_options(&scope, request),
             Call::ApprovalMode(profile, write) => self.lose_approval_mode(&profile, write),
@@ -2016,6 +2018,7 @@ impl Desktop {
             Call::SetVoiceEngine(profile, engine) => self.voice_engine_saved(&profile, engine, error, cx),
             Call::CronInbox(request) => self.finish_inbox_request(request, response, error, cx),
             Call::WorkStatus(request) => self.finish_work(request, response, error),
+            Call::WorkAction(target, action) => self.finish_work_action(target, action, response, error, Some(window), cx),
             Call::WorkRoster(profile) => self.finish_work_roster(&profile, response, error),
             Call::ReasoningDisplay(scope) => {
                 if let Some(error) = error {

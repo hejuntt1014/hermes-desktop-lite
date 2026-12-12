@@ -10,14 +10,17 @@ use gpui_component::{
 };
 
 use crate::{
+    app::activity::{Action, Target},
     icons,
     session::Session,
-    session_activity::Kind as WorkKind,
+    session_activity::{AgentPanel, Kind as WorkKind},
     session_todos::{TodoStatus, ordered_todos},
     style::{ACCENT, MUTED},
 };
 
-use super::{Desktop, LINE, SECONDARY, icon_button, svg_symbol, tab_view::menu_item};
+use super::{
+    Desktop, LINE, SECONDARY, icon_button, primary, svg_symbol, tab_view::menu_item, text_field,
+};
 
 impl Desktop {
     pub(super) fn composer_work(
@@ -60,6 +63,11 @@ impl Desktop {
                                     .child(process.title.clone()),
                             )
                             .child(work_status(tr("运行中"), 0x4d719f))
+                            .children(self.work_stop(
+                                Target::new(key, session, &process.id),
+                                Action::Kill,
+                                cx,
+                            ))
                             .child(svg_symbol(
                                 if open {
                                     icons::CHEVRON_DOWN
@@ -113,7 +121,16 @@ impl Desktop {
                     .iter()
                     .filter(|_| work.agents_open)
                     .map(|agent| {
-                        div()
+                        let target = Target::new(key, session, &agent.id);
+                        let running = agent.controllable && !agent.stop_requested;
+                        let steer = running
+                            && agent.accepting_steer
+                            && self.supports_work_action(Action::Steer);
+                        let expandable = steer
+                            || (agent.controllable && self.supports_work_action(Action::Tail));
+                        let open = expandable && work.expanded_agent.as_ref() == Some(&agent.id);
+                        let row = div()
+                            .id(SharedString::from(format!("work-agent-{}", agent.id)))
                             .min_h(px(25.))
                             .pl(px(8. + 12. * agent.depth.min(4) as f32))
                             .pr(px(8.))
@@ -148,11 +165,41 @@ impl Desktop {
                             .child(work_status(
                                 if agent.queued {
                                     tr("排队中")
+                                } else if agent.stop_requested {
+                                    tr("已请求停止")
                                 } else {
                                     tr("运行中")
                                 },
                                 0x78629f,
                             ))
+                            .when(running, |row| {
+                                row.children(self.work_stop(target.clone(), Action::Interrupt, cx))
+                            })
+                            .when(expandable, |row| {
+                                let target = target.clone();
+                                row.rounded(px(4.))
+                                    .cursor_pointer()
+                                    .hover(|row| row.bg(rgb(0xeff2f8)))
+                                    .child(svg_symbol(
+                                        if open {
+                                            icons::CHEVRON_DOWN
+                                        } else {
+                                            icons::CHEVRON_RIGHT
+                                        },
+                                        11.,
+                                        MUTED,
+                                    ))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.toggle_agent(&target, window, cx);
+                                    }))
+                            });
+                        div().child(row).when(open, |row| {
+                            row.children(
+                                work.panels
+                                    .get(&agent.id)
+                                    .map(|panel| self.agent_panel(target, panel, steer, cx)),
+                            )
+                        })
                     })
                     .collect::<Vec<_>>(),
                 cx,
@@ -164,6 +211,105 @@ impl Desktop {
             .gap(px(5.))
             .children(processes)
             .children(agents)
+    }
+
+    fn work_stop(&self, target: Target, action: Action, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.supports_work_action(action) {
+            return None;
+        }
+        if self.work_pending(&target, action) {
+            return Some(work_status(tr("请稍候"), MUTED));
+        }
+        let label = if action == Action::Kill {
+            tr("停止后台进程")
+        } else {
+            tr("停止子代理")
+        };
+        Some(div().child(
+            icon_button("stop-work", icons::STOP, label).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.work_action(&target, action, cx);
+                },
+            )),
+        ))
+    }
+
+    fn agent_panel(
+        &self,
+        target: Target,
+        panel: &AgentPanel,
+        steer: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let tail = panel.transcript.as_ref();
+        let mut detail = div()
+            .mx(px(8.))
+            .mb(px(4.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .text_color(ink(MUTED));
+        if self.supports_work_action(Action::Tail) {
+            let text = match tail {
+                None => tr("正在加载实时记录…").into(),
+                Some(tail) if !tail.available => tr("实时记录暂不可用").into(),
+                Some(tail) if tail.text.is_empty() => tr("暂无输出").into(),
+                Some(tail) => tail.text.clone(),
+            };
+            detail = detail
+                .child(work_status(
+                    if tail.is_some_and(|t| t.truncated) {
+                        tr("实时记录 · 仅显示最近内容")
+                    } else {
+                        tr("实时记录")
+                    },
+                    MUTED,
+                ))
+                .child(
+                    div()
+                        .id("agent-transcript")
+                        .max_h(px(105.))
+                        .overflow_y_scroll()
+                        .track_scroll(&panel.scroll)
+                        .p(px(6.))
+                        .rounded(px(4.))
+                        .bg(rgb(0xeff3f8))
+                        .font_family(crate::theme::code_family())
+                        .line_height(px(15.))
+                        .child(text),
+                );
+        }
+        if steer {
+            let busy = self.work_pending(&target, Action::Steer);
+            let enabled = !busy && !panel.input.read(cx).value().trim().is_empty();
+            detail = detail.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            text_field(&panel.input)
+                                .h(px(28.))
+                                .text_size(px(12.))
+                                .disabled(busy),
+                        ),
+                    )
+                    .child(
+                        primary("steer-agent", tr("发送"), enabled).when(enabled, |button| {
+                            button.on_click(cx.listener(move |this, _, _, cx| {
+                                this.work_action(&target, Action::Steer, cx);
+                            }))
+                        }),
+                    ),
+            );
+        }
+        detail.children(
+            panel
+                .steer_queued
+                .then(|| work_status(tr("指令已加入队列"), MUTED)),
+        )
     }
 
     fn work_group(
@@ -180,6 +326,11 @@ impl Desktop {
             WorkKind::Agents => (tr("子代理"), icons::ROBOT, 0x78629f, "agents"),
         };
         let key = session_key.to_owned();
+        let expanded = kind == WorkKind::Agents
+            && self
+                .sessions
+                .get(session_key)
+                .is_some_and(|session| session.activity.expanded_agent.is_some());
         div()
             .flex_none()
             .w_full()
@@ -222,6 +373,9 @@ impl Desktop {
                                 WorkKind::Agents => &mut session.activity.agents_open,
                             };
                             *open = !*open;
+                            if kind == WorkKind::Agents && *open {
+                                this.poll_agent_tail(cx);
+                            }
                             if this.following {
                                 this.sync_list();
                             }
@@ -232,7 +386,7 @@ impl Desktop {
             .children(open.then(|| {
                 div()
                     .id(SharedString::from(format!("work-{id}-{session_key}")))
-                    .max_h(px(126.))
+                    .max_h(px(if expanded { 230. } else { 126. }))
                     .overflow_y_scroll()
                     .px(px(18.))
                     .pb(px(4.))
