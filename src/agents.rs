@@ -568,7 +568,54 @@ impl RoomTools {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RoomReply {
+    pub thread: String,
+    pub author: String,
+    pub quote: String,
+}
+
+/// A member identifies the discussion explicitly. A further user post in the
+/// same thread has no parent id, so show the thread opener as context.
+pub(super) fn room_quotes(events: &[RoomEvent]) -> HashMap<u64, &RoomEvent> {
+    let mut discussions = HashMap::new();
+    let mut roots = HashMap::new();
+    let mut quotes = HashMap::new();
+    for event in events {
+        if event.kind == "message.user" {
+            if !event.thread.is_empty() {
+                if let Some(root) = roots.get(event.thread.as_str()) {
+                    quotes.insert(event.seq, *root);
+                }
+                roots.entry(event.thread.as_str()).or_insert(event);
+            }
+            if !event.event_id.is_empty() {
+                discussions.insert(event.event_id.as_str(), event);
+            }
+        } else if event.kind == "message.member"
+            && let Some(parent) = discussions.get(event.discussion.as_str())
+        {
+            quotes.insert(event.seq, *parent);
+        }
+    }
+    quotes
+}
+
 impl RoomEvent {
+    pub fn reply(&self) -> Option<RoomReply> {
+        let (author, text) = match self.line.as_ref()? {
+            Line::User(text) => (tr("你").to_owned(), text),
+            Line::Member { member, text } => (member.clone(), text),
+            _ => return None,
+        };
+        let quote = text.trim().lines().next()?.chars().take(160).collect();
+        (!self.thread.is_empty()).then(|| RoomReply {
+            thread: self.thread.clone(),
+            author,
+            quote,
+        })
+    }
+
     pub fn from_wire(event: &Value, room: Option<&Room>) -> Option<Self> {
         let seq = event["seq"].as_u64()?;
         let kind = string(event, "kind").to_owned();
@@ -1040,6 +1087,7 @@ pub(super) fn room_members(picked: &[&Agent], hermes_taken: bool) -> Vec<Value> 
 
 #[derive(Default)]
 pub(super) struct Feed {
+    pub reply: Option<RoomReply>,
     pub events: Vec<RoomEvent>,
     pub cursor: u64,
     pub loading: bool,
@@ -2523,6 +2571,36 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(super) fn reply_in_room(&mut self, seq: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let id = &self.agents.room_ui.room;
+        let Some(feed) = self.agents.feeds.get_mut(id) else {
+            return;
+        };
+        let Some(event) = feed.events.iter().find(|e| e.seq == seq) else {
+            return;
+        };
+        feed.reply = event.reply();
+        let author = (event.kind == "message.member").then(|| event.member.clone());
+        let member = self.agents.room(id).and_then(|r| {
+            r.members
+                .iter()
+                .find(|m| Some(&m.member_id) == author.as_ref())
+        });
+        if let Some(input) = &self.agents.room_ui.composer {
+            input.update(cx, |field, cx| {
+                if let Some(member) = member {
+                    let tag = format!("@{}", member.handle);
+                    let draft = field.value();
+                    if draft.split_whitespace().next() != Some(tag.as_str()) {
+                        field.set_value(format!("{tag} {draft}"), window, cx);
+                    }
+                }
+                field.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
     pub(super) fn send_room_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.active_room() else {
             return;
@@ -2542,13 +2620,21 @@ impl Desktop {
             return;
         }
         let event = uuid::Uuid::new_v4().simple().to_string();
+        let thread = self
+            .agents
+            .feeds
+            .get(&id)
+            .and_then(|f| f.reply.as_ref())
+            .map_or(&event, |r| &r.thread);
         let sent = self.call(
             "groups.send",
-            json!({"room_id": id, "event_id": event, "payload": {"text": text, "thread_id": event}}),
+            json!({"room_id": id, "event_id": event, "payload": {"text": text, "thread_id": thread}}),
             Call::Agents(AgentCall::Send(id.clone())),
         );
         if sent {
-            self.agents.feeds.entry(id).or_default().sending += 1;
+            let feed = self.agents.feeds.entry(id).or_default();
+            feed.sending += 1;
+            feed.reply = None;
             composer.update(cx, |field, cx| field.set_value("", window, cx));
         }
         cx.notify();
@@ -3438,6 +3524,27 @@ mod tests {
             wire["event_id"] = wire["payload"]["thread_id"].clone();
         }
         RoomEvent::from_wire(&wire, None).unwrap()
+    }
+
+    #[test]
+    fn replies_use_thread_and_only_quote_known_discussions() {
+        let events = [
+            event(1, "message.user", json!({"thread_id":"t","text":"first"})),
+            event(
+                2,
+                "message.member",
+                json!({"thread_id":"t","discussion_event_id":"t","text":"one\ntwo"}),
+            ),
+            event(3, "message.user", json!({"thread_id":"t","text":"more"})),
+            event(4, "message.user", json!({"thread_id":"new","text":"other"})),
+        ];
+        let reply = events[1].reply().unwrap();
+        assert_eq!(reply.thread, "t");
+        assert_eq!(reply.quote, "one");
+        let quotes = room_quotes(&events);
+        assert_eq!(quotes[&2].seq, 1);
+        assert_eq!(quotes[&3].seq, 1);
+        assert!(!quotes.contains_key(&4));
     }
 
     #[test]

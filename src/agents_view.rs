@@ -1248,6 +1248,7 @@ impl Desktop {
                         })),
                 );
         let message_size = px(f32::from(self.settings.display.message_size.clamp(12, 20)));
+        let quotes = crate::app::agents::room_quotes(events);
         let pauses = paused_discussions(events, state.map_or(5, |state| state.max_continues));
         let mut log = div()
             .id("room-log")
@@ -1282,6 +1283,35 @@ impl Desktop {
                 let line = event.line.as_ref()?;
                 let row = div().w_full().px(px(super::TRANSCRIPT_INSET));
                 let id = SharedString::from(format!("room-{}-{}", room.id, event.seq));
+                let seq = event.seq;
+                let reply = event.reply().map(|_| {
+                    div()
+                        .flex()
+                        .justify_end()
+                        .invisible()
+                        .group_hover("room-message", |s| s.visible())
+                        .child(
+                            control(SharedString::from(format!("reply-{seq}")), tr("回复"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.reply_in_room(seq, window, cx)
+                                })),
+                        )
+                });
+                let context = quotes
+                    .get(&seq)
+                    .and_then(|message| message.reply())
+                    .map(|parent| {
+                        quiet(crate::i18n::format_text!(
+                            "讨论起点：{}",
+                            "Discussion: {}",
+                            parent.quote
+                        ))
+                        .border_l_2()
+                        .border_color(rgb(LINE))
+                        .pl_2()
+                        .truncate()
+                    });
+                let row = row.group("room-message");
                 Some(match line {
                     Line::User(text) => row.py_1().child(
                         div()
@@ -1292,13 +1322,15 @@ impl Desktop {
                             .border_1()
                             .border_color(rgb(USER_MESSAGE_BORDER))
                             .line_height((message_size * 1.3).max(px(19.)))
+                            .children(context)
                             .child(super::markdown(
                                 id,
                                 text.clone().into(),
                                 true,
                                 message_size,
                                 window,
-                            )),
+                            ))
+                            .children(reply),
                     ),
                     Line::Member { member, text } => row.py_1().child(
                         div()
@@ -1327,6 +1359,7 @@ impl Desktop {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
+                                    .children(context)
                                     .children(
                                         tools
                                             .get(event.event_id.as_str())
@@ -1338,7 +1371,8 @@ impl Desktop {
                                         false,
                                         message_size,
                                         window,
-                                    )),
+                                    ))
+                                    .children(reply),
                             ),
                     ),
                     Line::Status(text) => row.child(
@@ -1910,6 +1944,31 @@ impl Desktop {
         else {
             return div();
         };
+        if let Some(reply) = feed.and_then(|f| f.reply.as_ref()) {
+            stack =
+                stack.child(
+                    notice_card(ACCENT)
+                        .child(div().flex_1().min_w_0().truncate().child(
+                            crate::i18n::format_text!(
+                                "回复 {}：{}",
+                                "Replying to {}: {}",
+                                reply.author,
+                                reply.quote
+                            ),
+                        ))
+                        .child(
+                            icon_button("cancel-room-reply", icons::TAB_CLOSE, tr("取消回复"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(feed) =
+                                        this.agents.feeds.get_mut(&this.agents.room_ui.room)
+                                    {
+                                        feed.reply = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                );
+        }
         let focused = composer.read(cx).focus_handle(cx).is_focused(window);
         let has_text = !composer.read(cx).value().trim().is_empty();
         let can_send = has_text && self.out.is_some();
