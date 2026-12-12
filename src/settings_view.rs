@@ -15,7 +15,7 @@ use gpui_component::{
 
 use crate::{
     i18n::Language,
-    settings::{AttachmentTransport, DisplayPreferences, ReasoningVisibility},
+    settings::{AttachmentTransport, DisplayPreferences, MotionFrameRate, ReasoningVisibility},
 };
 
 use super::{
@@ -516,6 +516,23 @@ impl Desktop {
                         cx.notify();
                     })),
             ))
+            .when(display.motion_effects, |rows| {
+                rows.child(setting_row(
+                    tr("动效帧率"),
+                    Some(tr("越高越流畅，也越耗电；窗口在后台时为 10 帧。")),
+                    segments(
+                        "motion-frame-rate",
+                        [
+                            (MotionFrameRate::Fps30, "30"),
+                            (MotionFrameRate::Fps60, "60"),
+                            (MotionFrameRate::Display, tr("跟随屏幕")),
+                        ],
+                        display.motion_frame_rate,
+                        |this, rate, _, _| this.settings.display.motion_frame_rate = rate,
+                        cx,
+                    ),
+                ))
+            })
             .child(setting_row(
                 tr("对话时间线"),
                 Some(tr("显示会话右侧的轮次定位刻度。")),

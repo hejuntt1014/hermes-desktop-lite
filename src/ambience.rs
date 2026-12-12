@@ -18,14 +18,19 @@
 
 pub(crate) mod brush;
 
-use std::{cell::RefCell, collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     App, Bounds, Context, Hsla, IntoElement, Pixels, Render, RenderImage, Styled, WeakEntity,
     Window, canvas,
 };
 
-use crate::theme::Effect;
+use crate::{settings::MotionFrameRate, theme::Effect};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Surface {
@@ -208,6 +213,10 @@ struct Scene {
     weather: Option<Weather>,
     ticked: Option<u64>,
     timer_pending: bool,
+    frame_rate: MotionFrameRate,
+    /// When the frame now waiting on the timer is due; keeps the pace steady
+    /// however long each frame takes to draw.
+    next_frame: Option<Instant>,
 }
 
 thread_local! {
@@ -233,6 +242,11 @@ pub fn set_effect(effect: Option<Effect>, window: &mut Window) {
         scene.ticked = None;
         scene.anchors.clear();
     });
+}
+
+/// The frame rate chosen in settings, applied from the next frame on.
+pub fn set_frame_rate(rate: MotionFrameRate) {
+    with(|scene| scene.frame_rate = rate);
 }
 
 pub fn effect() -> Option<Effect> {
@@ -396,14 +410,35 @@ fn keep_animating(layer: WeakEntity<Layer>, window: &mut Window, cx: &mut App) {
     if !window.is_visible() {
         return;
     }
-    // Every weather frame repaints the whole window, so pace it with a timer
-    // instead of following the display (60–144 Hz): 30 fps reads as smooth
-    // for drifting weather, and a window in the background drops to 10 fps.
+    // Every weather frame repaints the whole window, so the active window
+    // follows the rate chosen in settings and a window behind others drops
+    // to 10 fps.
+    let active = window.is_window_active();
+    let rate = with(|scene| scene.frame_rate);
+    if active && rate == MotionFrameRate::Display {
+        with(|scene| scene.next_frame = None);
+        window.request_animation_frame();
+        return;
+    }
     if with(|scene| std::mem::replace(&mut scene.timer_pending, true)) {
         return;
     }
-    let interval = if window.is_window_active() { ACTIVE_FRAME } else { BACKGROUND_FRAME };
-    let timer = cx.background_executor().timer(interval);
+    let interval = match (active, rate) {
+        (false, _) => BACKGROUND_FRAME,
+        (true, MotionFrameRate::Fps30) => Duration::from_micros(33_333),
+        (true, _) => Duration::from_micros(16_667),
+    };
+    let now = Instant::now();
+    let due = with(|scene| {
+        let due = scene
+            .next_frame
+            .map(|last| last + interval)
+            .filter(|due| *due > now)
+            .unwrap_or(now + interval);
+        scene.next_frame = Some(due);
+        due
+    });
+    let timer = cx.background_executor().timer(due - now);
     cx.spawn(async move |cx| {
         timer.await;
         with(|scene| scene.timer_pending = false);
@@ -412,8 +447,7 @@ fn keep_animating(layer: WeakEntity<Layer>, window: &mut Window, cx: &mut App) {
     .detach();
 }
 
-/// Weather frame pacing: about 30 fps in the active window, 10 fps behind.
-const ACTIVE_FRAME: Duration = Duration::from_millis(33);
+/// Weather frame pacing for a window in the background.
 const BACKGROUND_FRAME: Duration = Duration::from_millis(100);
 
 impl Scene {

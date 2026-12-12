@@ -36,6 +36,7 @@ impl Render for Stage {
         let desktop = self.desktop.read(cx);
         let effect = desktop.ambient_effect();
         crate::ambience::set_effect(effect, window);
+        crate::ambience::set_frame_rate(desktop.motion_frame_rate());
         let Some(effect) = effect else {
             return div().size_full().child(self.desktop.clone());
         };

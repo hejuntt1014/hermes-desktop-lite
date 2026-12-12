@@ -137,6 +137,8 @@ pub struct DisplayPreferences {
     pub conversation_backdrop: bool,
     /// Animated theme effects (the winter theme's snow and frost).
     pub motion_effects: bool,
+    /// How often the animated theme repaints while the window is active.
+    pub motion_frame_rate: MotionFrameRate,
     pub turn_rail: bool,
     pub reasoning: ReasoningVisibility,
     pub sidebar_open: bool,
@@ -262,6 +264,7 @@ impl Default for DisplayPreferences {
             message_size: 13,
             conversation_backdrop: true,
             motion_effects: true,
+            motion_frame_rate: MotionFrameRate::default(),
             turn_rail: true,
             reasoning: ReasoningVisibility::Gateway,
             sidebar_open: true,
@@ -418,6 +421,18 @@ impl BackgroundPreferences {
     }
 
     pub const MAX_WINDOW_TRANSPARENCY: u8 = 60;
+}
+
+/// Frame rate of animated themes in the active window. Each frame repaints
+/// the whole window, so a higher rate costs more CPU and battery.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionFrameRate {
+    Fps30,
+    #[default]
+    Fps60,
+    /// Every display refresh (up to 120–144 Hz on fast screens).
+    Display,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

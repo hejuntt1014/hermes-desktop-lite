@@ -425,6 +425,10 @@ impl Desktop {
         effect.filter(|_| self.settings.display.motion_effects)
     }
 
+    pub(super) fn motion_frame_rate(&self) -> crate::settings::MotionFrameRate {
+        self.settings.display.motion_frame_rate
+    }
+
     pub(super) fn workspace_tint(&self, solid: u32, tint: f32) -> Rgba {
         let color = rgb(solid);
         if self.has_workspace_background() {
