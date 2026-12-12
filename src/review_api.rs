@@ -1,7 +1,7 @@
 use std::{collections::HashSet, time::Duration};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use reqwest::{Method, StatusCode, header::ALLOW};
+use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
@@ -102,36 +102,9 @@ impl Repo {
         }
     }
 
-    fn profile(&self) -> Vec<(&'static str, String)> {
-        if self.scope.profile.is_empty() {
-            vec![]
-        } else {
-            vec![("profile", self.scope.profile.clone())]
-        }
-    }
-
-    // FastAPI responds to a plain OPTIONS request with 405 and Allow for
-    // the matching route. The dashboard's catch-all only advertises GET.
-    async fn advertised(&self, route: &str) -> Result<bool> {
-        let response = self
-            .gateway
-            .api_request_builder(Method::OPTIONS, route, &self.profile(), None)
-            .await?
-            .send()
-            .await?;
-        Ok(
-            (response.status() == StatusCode::METHOD_NOT_ALLOWED || response.status().is_success())
-                && response
-                    .headers()
-                    .get_all(ALLOW)
-                    .iter()
-                    .any(|header| header.to_str().is_ok_and(|value| allows_post(value))),
-        )
-    }
-
     pub async fn routes(&self) -> Routes {
         let checks = [STAGE, UNSTAGE, REVERT, COMMIT, PUSH, CREATE].map(|route| async move {
-            self.advertised(route)
+            self.scope.advertises_post(&self.gateway, route)
                 .await
                 .unwrap_or(false)
                 .then_some(route)
@@ -157,7 +130,7 @@ impl Repo {
     async fn post(&self, route: &str, body: Value) -> Result<Value> {
         let response = self
             .gateway
-            .api_request_builder(Method::POST, route, &self.profile(), Some(body))
+            .api_request_builder(Method::POST, route, &self.scope.profile_query(), Some(body))
             .await?
             .timeout(Duration::from_secs(120))
             .send()
@@ -250,12 +223,6 @@ impl Repo {
     }
 }
 
-fn allows_post(value: &str) -> bool {
-    value
-        .split(',')
-        .any(|method| method.trim().eq_ignore_ascii_case("POST"))
-}
-
 fn pr_url(value: &Value) -> Option<String> {
     let url = Url::parse(value["url"].as_str()?.trim()).ok()?;
     (url.scheme() == "https"
@@ -311,14 +278,6 @@ fn from_list(list: &Value, branch: &str) -> Option<PullRequest> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_allow_explicit_post_routes() {
-        assert!(!allows_post("GET, HEAD"));
-        assert!(!allows_post("X-POST"));
-        assert!(allows_post("POST"));
-        assert!(allows_post("OPTIONS, POST"));
-    }
 
     #[test]
     fn file_operations_distinguish_one_path_from_all_changes() {

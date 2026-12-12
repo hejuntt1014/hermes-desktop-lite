@@ -695,7 +695,10 @@ impl Render for Desktop {
             .on_action(
                 cx.listener(|this, _: &ToggleFiles, window, cx| this.toggle_files(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &CloseFiles, window, cx| this.close_files(window, cx)))
+            .on_action(cx.listener(|this, _: &CloseFiles, window, cx| this.escape_files(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::SaveWorkspaceFile, window, cx| {
+                this.save_file_edit(window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &ToggleSettings, window, cx| {
                     this.toggle_settings(window, cx)
@@ -1264,6 +1267,9 @@ impl Desktop {
                             WindowControlArea::Min => window.minimize_window(),
                             WindowControlArea::Max => toggle_maximized(window),
                             WindowControlArea::Close => {
+                                if this.protect_file_edits(cx) {
+                                    return;
+                                }
                                 this.finish_pane_resize(cx);
                                 this.record_window(window);
                                 this.remember_reading();

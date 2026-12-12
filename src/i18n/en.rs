@@ -1,5 +1,19 @@
 pub(super) fn translate(source: &str) -> &str {
     match source {
+        "编辑文件" => "Edit file",
+        "已存在同名文件或文件夹" => "A file or folder with this name already exists.",
+        "确认重命名" => "Confirm rename",
+        "正在重命名…" => "Renaming…",
+        "重命名失败" => "Rename failed",
+        "请输入有效的名称，不能包含路径" => "Enter a valid name without a path.",
+        "保存文件失败" => "Could not save the file",
+        "要保存文件更改吗？" => "Save changes to this file?",
+        "继续编辑" => "Keep editing",
+        "放弃更改" => "Discard changes",
+        "工作区已切换，请先复制草稿" => "The workspace changed. Copy your draft first.",
+        "远端文件已更改。请复制草稿，再重新载入文件。" => {
+            "The remote file changed. Copy your draft before reloading the file."
+        }
         "暂存" => "Stage",
         "取消暂存" => "Unstage",
         "还原…" => "Revert…",

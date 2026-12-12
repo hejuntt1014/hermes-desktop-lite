@@ -646,14 +646,17 @@ impl Desktop {
             }));
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            let _ = weak.update(cx, |this, cx| {
+            weak.update(cx, |this, cx| {
+                if this.protect_file_edits(cx) {
+                    return false;
+                }
                 // The desktop pet window must not keep the app alive.
                 this.pet_close_overlay(cx);
                 this.record_window(window);
                 this.remember_reading();
                 this.persist(cx);
-            });
-            true
+                true
+            }).unwrap_or(true)
         });
         this.restore_background(window, cx);
         this.restore_gateway(window, cx);
@@ -670,6 +673,9 @@ impl Desktop {
     }
 
     fn connect(&mut self, gateway: Gateway, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.close_files(window, cx) {
+            return;
+        }
         self.connection = None;
         self.out = None;
         self.list_job = None;
@@ -706,7 +712,6 @@ impl Desktop {
         self.approval_status = ApprovalStatus::default();
         self.busy_input = BusyInput::default();
         self.close_image(window, cx);
-        self.close_files(window, cx);
         self.close_review(window, cx);
         self.files.clear();
         self.attachment_cache.clear();
@@ -1038,10 +1043,12 @@ impl Desktop {
     }
 
     fn select_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.close_files(window, cx) {
+            return;
+        }
         self.voice.stop_on_tab_change(id);
         self.close_queue_editor(window, cx);
         self.close_rewrite(window, cx);
-        self.close_files(window, cx);
         self.close_review(window, cx);
         let Some((index, tab)) = self.workspace().and_then(|workspace| {
             workspace
@@ -1140,6 +1147,9 @@ impl Desktop {
     }
 
     fn open_draft_tab(&mut self, mut tab: ChatTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.protect_file_edits(cx) {
+            return;
+        }
         if self.settings_open || self.gateway.is_none() {
             return;
         }
@@ -1160,6 +1170,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.protect_file_edits(cx) {
+            return;
+        }
         let workspace = self.workspace_mut();
         let existing = workspace
             .tabs
@@ -1195,6 +1208,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.protect_file_edits(cx) {
+            return;
+        }
         let profile = self.active_profile().to_owned();
         let workspace = self.workspace_mut();
         let Some(index) = workspace.tabs.iter().position(|tab| tab.id == id) else {
@@ -1271,6 +1287,9 @@ impl Desktop {
     }
 
     fn reopen_chat_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.protect_file_edits(cx) {
+            return;
+        }
         if self.settings_open || self.gateway.is_none() {
             return;
         }

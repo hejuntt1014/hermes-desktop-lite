@@ -159,7 +159,9 @@ impl Desktop {
         {
             return;
         }
-        self.close_files(window, cx);
+        if !self.close_files(window, cx) {
+            return;
+        }
         self.close_palette(window, cx);
         self.close_transcript_find(window, cx);
         self.release_turn_rail(window, cx);

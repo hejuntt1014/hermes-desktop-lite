@@ -90,6 +90,7 @@ gpui::actions!(
         CloseSettings,
         ToggleFiles,
         CloseFiles,
+        SaveWorkspaceFile,
         ToggleReview,
         CloseReview,
         CloseCron,
@@ -200,6 +201,16 @@ fn main() -> Result<()> {
                 KeyBinding::new("alt-t", FocusTurnRail, Some("HermesLite")),
                 KeyBinding::new("ctrl-shift-e", ToggleFiles, Some("HermesLite")),
                 KeyBinding::new("escape", CloseFiles, Some("HermesFilesOpen")),
+                KeyBinding::new("escape", CloseFiles, Some("HermesFilesOpen > Input")),
+                KeyBinding::new(
+                    if cfg!(target_os = "macos") {
+                        "cmd-s"
+                    } else {
+                        "ctrl-s"
+                    },
+                    SaveWorkspaceFile,
+                    Some("HermesFilesOpen"),
+                ),
                 KeyBinding::new("escape", CloseReview, Some("HermesReviewOpen")),
                 KeyBinding::new("escape", CloseCron, Some("HermesCronOpen")),
                 KeyBinding::new("escape", CloseCron, Some("HermesCronOpen > Input")),

@@ -197,6 +197,25 @@ fn local_ticket_purpose(method: &reqwest::Method, path: &str) -> &'static str {
     NATIVE_HTTP
 }
 
+pub(crate) const WRITE_TEXT: &str = "api/fs/write-text";
+
+fn write_text_body(path: &str, content: &str, session: &str) -> Value {
+    let mut body = json!({"path": path, "content": content});
+    if !session.is_empty() {
+        body["session_id"] = json!(session);
+    }
+    body
+}
+
+#[test]
+fn workspace_writes_keep_session_ownership_and_exact_text() {
+    assert_eq!(write_text_body("/x", "", ""), json!({"path": "/x", "content": ""}));
+    assert_eq!(
+        write_text_body("/workspace/x", "  文件\r\n", "chat"),
+        json!({"path": "/workspace/x", "content": "  文件\r\n", "session_id": "chat"})
+    );
+}
+
 impl Gateway {
     pub fn normalize_address(address: &str) -> Result<Url> {
         let address = address.trim();
@@ -647,17 +666,44 @@ impl Gateway {
     /// Create or replace a small text file on the gateway host (its folder
     /// must exist).
     pub(crate) async fn write_text(&self, path: &str, content: &str, profile: &str) -> Result<()> {
-        let mut query = Vec::new();
-        if !profile.is_empty() {
-            query.push(("profile", profile.to_owned()));
-        }
-        let response = self
-            .api_request(reqwest::Method::POST, "api/fs/write-text", &query, Some(json!({"path": path, "content": content})))
-            .await?;
+        let response = self.write_text_request(path, content, profile, "").await?;
         if !response.status().is_success() {
             bail!("HTTP {}", response.status().as_u16());
         }
         Ok(())
+    }
+
+    pub(crate) async fn write_session_text(
+        &self,
+        path: &str,
+        content: &str,
+        profile: &str,
+        session: &str,
+    ) -> Result<()> {
+        let response = self.write_text_request(path, content, profile, session).await?;
+        let reply = Self::api_response(response).await?;
+        anyhow::ensure!(reply["ok"] == true, tr("未收到网关确认"));
+        Ok(())
+    }
+
+    async fn write_text_request(
+        &self,
+        path: &str,
+        content: &str,
+        profile: &str,
+        session: &str,
+    ) -> Result<reqwest::Response> {
+        let mut query = Vec::new();
+        if !profile.is_empty() {
+            query.push(("profile", profile.to_owned()));
+        }
+        self.api_request(
+            reqwest::Method::POST,
+            WRITE_TEXT,
+            &query,
+            Some(write_text_body(path, content, session)),
+        )
+        .await
     }
 
     /// Create or replace a file on the gateway host, making its folders.

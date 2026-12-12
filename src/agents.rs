@@ -2785,7 +2785,9 @@ impl Desktop {
             return;
         }
         self.close_cron(window, cx);
-        self.close_files(window, cx);
+        if !self.close_files(window, cx) {
+            return;
+        }
         self.close_review(window, cx);
         self.close_palette(window, cx);
         self.close_profile_editor(window, cx);

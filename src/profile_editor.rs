@@ -94,7 +94,9 @@ impl Desktop {
             return;
         }
         self.close_cron(window, cx);
-        self.close_files(window, cx);
+        if !self.close_files(window, cx) {
+            return;
+        }
         self.close_review(window, cx);
         self.close_palette(window, cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索配置档案")));

@@ -2,6 +2,7 @@ use crate::i18n::text as tr;
 
 use anyhow::{Result, bail};
 use gpui::SharedString;
+use reqwest::{Method, StatusCode, header::ALLOW};
 use serde_json::Value;
 
 use crate::{gateway::Gateway, session::string};
@@ -77,6 +78,32 @@ impl WorkspaceScope {
         Ok(path.to_owned())
     }
 
+    pub(super) fn profile_query(&self) -> Vec<(&'static str, String)> {
+        if self.profile.is_empty() {
+            vec![]
+        } else {
+            vec![("profile", self.profile.clone())]
+        }
+    }
+
+    // FastAPI responds to a plain OPTIONS request with 405 and Allow for
+    // the matching route. The dashboard's catch-all only advertises GET.
+    pub(super) async fn advertises_post(&self, gateway: &Gateway, route: &str) -> Result<bool> {
+        let response = gateway
+            .api_request_builder(Method::OPTIONS, route, &self.profile_query(), None)
+            .await?
+            .send()
+            .await?;
+        Ok(
+            (response.status() == StatusCode::METHOD_NOT_ALLOWED || response.status().is_success())
+                && response
+                    .headers()
+                    .get_all(ALLOW)
+                    .iter()
+                    .any(|header| header.to_str().is_ok_and(|value| allows_post(value))),
+        )
+    }
+
     pub(super) async fn get(
         &self,
         gateway: &Gateway,
@@ -104,5 +131,24 @@ pub(super) struct WorkspaceRequest {
 impl Drop for WorkspaceRequest {
     fn drop(&mut self) {
         self.abort.abort();
+    }
+}
+
+fn allows_post(value: &str) -> bool {
+    value
+        .split(',')
+        .any(|method| method.trim().eq_ignore_ascii_case("POST"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_allow_explicit_post_routes() {
+        assert!(!allows_post("GET, HEAD"));
+        assert!(!allows_post("X-POST"));
+        assert!(allows_post("POST"));
+        assert!(allows_post("OPTIONS, POST"));
     }
 }
