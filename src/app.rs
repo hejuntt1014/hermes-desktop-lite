@@ -1956,6 +1956,11 @@ impl Desktop {
                 .get(sid)
                 .cloned()
                 .unwrap_or_else(|| sid.to_owned());
+            // Only live socket events can open Screen. Snapshot and reconnect
+            // replay go through the session reducer without this side effect.
+            if kind == "tool.start" {
+                self.agents.screen_tool_start(event, self.sessions.get(&key), received);
+            }
             let Some(session) = self.sessions.get_mut(&key) else {
                 #[cfg(windows)]
                 if matches!(kind, "message.complete" | "session.reclaimed") {

@@ -5,6 +5,7 @@ pub(super) fn translate(source: &str) -> &str {
     match source {
         "屏幕" => "Screen",
         "查看屏幕" => "View screen",
+        "自动打开屏幕" => "Auto-open Screen",
         "仅观看" => "View only",
         "接管屏幕" => "Take control",
         "你正在控制" => "You’re in control",

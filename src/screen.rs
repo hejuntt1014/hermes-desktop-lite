@@ -9,7 +9,7 @@ mod surface;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::Engine as _;
@@ -22,10 +22,15 @@ use uuid::Uuid;
 
 use super::{
     Call, Desktop,
-    agents::{Member, Selection},
+    agents::{Agent, Agents, Member, Selection},
     rpc_error,
 };
-use crate::{i18n::text as tr, session::string};
+use crate::{
+    i18n::text as tr,
+    session::{Session, string},
+};
+
+const AUTO_OPEN_COOLDOWN: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Op {
@@ -287,6 +292,10 @@ pub(super) struct Sudo {
 #[derive(Default)]
 pub(super) struct Screens {
     entries: HashMap<String, Screen>,
+    // A tool can start before its desktop is running. Track one candidate
+    // for Lite's single viewer, independently of the visible previews.
+    auto_open: Option<(String, Instant)>,
+    last_open_or_close: HashMap<String, Instant>,
     // An initial status RPC may be overtaken by a lease event before we
     // know the key. Keep it only until those first snapshots arrive.
     early_leases: HashMap<String, Lease>,
@@ -297,6 +306,10 @@ pub(super) struct Screens {
 impl Screens {
     pub fn forget(&mut self, profile: &str) {
         self.entries.remove(profile);
+        self.last_open_or_close.remove(profile);
+        if self.awaiting_screen(profile) {
+            self.auto_open = None;
+        }
         if self.sudo.as_ref().is_some_and(|p| p.profile == profile) {
             self.sudo = None;
         }
@@ -312,6 +325,36 @@ impl Screens {
         !self.missing.contains(&op)
     }
 
+    pub fn supports_auto_open(&self, profile: &str) -> bool {
+        self.supports(Op::Status)
+            && self.supports(Op::Observe)
+            && self
+                .entries
+                .get(profile)
+                .and_then(|s| s.status.as_ref())
+                .is_none_or(|s| s.supported)
+    }
+
+    fn awaiting_screen(&self, profile: &str) -> bool {
+        self.auto_open
+            .as_ref()
+            .is_some_and(|(name, _)| name == profile)
+    }
+
+    pub fn dismiss(&mut self, profile: &str, now: Instant) {
+        let closed = self
+            .entries
+            .get_mut(profile)
+            .and_then(|s| s.viewer.take())
+            .is_some();
+        if self.awaiting_screen(profile) {
+            self.auto_open = None;
+        } else if !closed {
+            return;
+        }
+        self.last_open_or_close.insert(profile.to_owned(), now);
+    }
+
     pub fn can_request(&self, screen: &Screen, op: Op) -> bool {
         if !self.supports(op) {
             return false;
@@ -319,7 +362,10 @@ impl Screens {
         if op == Op::Thumbnail {
             return screen.viewer.is_none()
                 && screen.thumbnail.is_none()
-                && screen.status.as_ref().is_some_and(Status::previewable);
+                && screen
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.previewable() && !self.awaiting_screen(&s.profile));
         }
         if op == Op::Observe {
             return matches!(screen.viewer, None | Some(Viewer::Failed(_)))
@@ -360,6 +406,83 @@ impl Screens {
     }
 }
 
+impl Agents {
+    fn can_auto_open(&self, profile: &str) -> bool {
+        self.ready
+            && !self.failed
+            && !self.configure_unsupported
+            && !self.panel.busy
+            && (!self.panel.open
+                || (self.panel.agent_form.is_none()
+                    && matches!(&self.panel.selection, Selection::Agent(name) if name == profile)))
+            && self.agent(profile).is_some_and(Agent::screen_auto_open)
+            && self.screens.supports_auto_open(profile)
+            && self.screens.get(profile).is_none_or(|s| s.viewer.is_none())
+    }
+
+    pub(super) fn screen_tool_start(
+        &mut self,
+        event: &Value,
+        session: Option<&Session>,
+        now: Instant,
+    ) {
+        let tool = string(&event["payload"], "name");
+        if !(tool.starts_with("computer_use") || tool.starts_with("browser_"))
+            || self.screens.auto_open.is_some()
+        {
+            return;
+        }
+        let mut profile = string(event, "profile").trim();
+        if let Some(session) = session {
+            let seq = event["seq"].as_u64().unwrap_or_default();
+            let epoch = string(event, "replay_epoch");
+            if session.loading
+                || (seq > 0 && seq <= session.seq)
+                || (!epoch.is_empty() && !session.epoch.is_empty() && epoch != session.epoch)
+                || (!profile.is_empty()
+                    && !session.profile.is_empty()
+                    && profile != session.profile)
+            {
+                return;
+            }
+            // Legacy sockets omit the profile. Only the routed session can
+            // supply it, even when another chat is selected.
+            if profile.is_empty() {
+                profile = &session.profile;
+            }
+        }
+        if self.can_auto_open(profile)
+            && self
+                .screens
+                .last_open_or_close
+                .get(profile)
+                .is_none_or(|last| now.duration_since(*last) >= AUTO_OPEN_COOLDOWN)
+        {
+            self.screens.auto_open = Some((profile.to_owned(), now));
+        }
+    }
+
+    fn take_ready_screen(&mut self, now: Instant) -> Option<String> {
+        let (profile, since) = self.screens.auto_open.take()?;
+        if now.duration_since(since) >= AUTO_OPEN_COOLDOWN || !self.can_auto_open(&profile) {
+            return None;
+        }
+        let screen = self.screens.get(&profile);
+        if screen.is_some_and(|s| s.status.as_ref().is_some_and(Status::previewable)) {
+            self.screens.last_open_or_close.insert(profile.clone(), now);
+            return Some(profile);
+        }
+        // While the desktop starts, keep polling for at most one cooldown.
+        // Never start it ourselves or follow a human into their session.
+        if screen.is_none_or(|s| {
+            s.error.is_none() && s.status.as_ref().is_none_or(|s| !s.human() && s.installed)
+        }) {
+            self.screens.auto_open = Some((profile, since));
+        }
+        None
+    }
+}
+
 impl Member {
     pub fn local_screen(&self) -> bool {
         let target = &self.wire["target"];
@@ -373,6 +496,32 @@ impl Desktop {
     // Called when rendering, so changing tabs, closing the panel, or editing
     // room membership also stops polling and releases the old GPU images.
     pub(super) fn sync_screens(&mut self, room: Option<&str>, cx: &mut Context<Self>) {
+        if self.agents.screens.auto_open.is_some() {
+            // Unlike a manual open, never close an editor or move keyboard focus.
+            if self.out.is_none()
+                || self.settings_open
+                || self.palette.open
+                || self.files.open
+                || self.review.open
+                || self.profile_editor.open
+                || self.cron.open
+                || self.media.is_open()
+                || self.session_dialog.is_some()
+                || self.session_import.is_some()
+                || self.projects.dialog.is_some()
+                || self.cwd_picker.is_some()
+                || self.queue_editor.is_some()
+                || self.rewrite_editor.is_some()
+                || self.agents.screens.sudo.is_some()
+                || self.control_panel_open()
+            {
+                self.agents.screens.auto_open = None;
+            } else if let Some(profile) = self.agents.take_ready_screen(Instant::now()) {
+                self.agents.panel.open = true;
+                self.select_agent(&profile, cx);
+                self.screen_call(&profile, Op::Observe);
+            }
+        }
         let agents = &mut self.agents;
         if self.out.is_none() || !agents.ready || !agents.screens.supports(Op::Status) {
             for screen in agents.screens.entries.values_mut() {
@@ -396,6 +545,11 @@ impl Desktop {
                     wanted.push(member.profile.clone());
                 }
             }
+        }
+        if let Some((profile, _)) = &agents.screens.auto_open
+            && !wanted.contains(profile)
+        {
+            wanted.push(profile.clone());
         }
         agents.screens.entries.retain(|profile, screen| {
             // The same profile may remain visible in the group overview.
@@ -447,7 +601,7 @@ impl Desktop {
             .map(|(name, _)| name.clone())
             .collect();
         for profile in profiles {
-            if refresh_status {
+            if refresh_status || self.agents.screens.awaiting_screen(&profile) {
                 self.screen_call(&profile, Op::Status);
             }
             self.screen_call(&profile, Op::Thumbnail);
@@ -716,9 +870,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(screen) = self.agents.screens.entries.get_mut(profile) {
-            screen.viewer = None;
-        }
+        self.agents.screens.dismiss(profile, Instant::now());
         self.screen_call(profile, Op::Thumbnail);
         self.workspace_focus.focus(window, cx);
         cx.notify();
@@ -890,6 +1042,117 @@ mod tests {
         screen.visible = true;
         assert!(screen.apply_status("ops", &snapshot));
         screens
+    }
+
+    fn roster() -> Agents {
+        let mut agents = Agents::default();
+        agents.ready = true;
+        agents.roster = [
+            json!({"name":"ops", "ui_meta":{"hermes-bots":{"screenAutoOpen":true}}}),
+            json!({"name":"other"}),
+        ]
+        .iter()
+        .filter_map(|row| Agent::from_wire(row, 0.))
+        .collect();
+        agents
+    }
+
+    fn tool(profile: &str, name: &str) -> Value {
+        json!({"type":"tool.start", "profile":profile, "session_id":"s1", "seq":5,
+            "payload":{"tool_id":"t", "name":name}})
+    }
+
+    #[test]
+    fn only_fresh_screen_tools_from_the_opted_in_owner_can_open() {
+        let mut agents = roster();
+        let now = Instant::now();
+        for event in [
+            tool("ops", "terminal"),
+            tool("ops", "browser"),
+            tool("other", "computer_use"),
+            tool("unknown", "computer_use"),
+            tool("", "browser_navigate"),
+        ] {
+            agents.screen_tool_start(&event, None, now);
+            assert!(agents.screens.auto_open.is_none());
+        }
+        let mut session = Session::default();
+        session.profile = "other".into();
+        agents.screen_tool_start(&tool("ops", "computer_use"), Some(&session), now);
+        assert!(agents.screens.auto_open.is_none());
+        session.profile = "ops".into();
+        session.seq = 5;
+        let legacy = tool("", "browser_navigate");
+        agents.screen_tool_start(&legacy, Some(&session), now);
+        assert!(agents.screens.auto_open.is_none());
+        session.seq = 4;
+        agents.screen_tool_start(&legacy, Some(&session), now);
+        assert!(agents.screens.awaiting_screen("ops"));
+    }
+
+    #[test]
+    fn auto_open_waits_for_a_running_screen_and_respects_a_manual_close() {
+        let mut agents = roster();
+        agents.screens = watching(status(true, false));
+        let now = Instant::now();
+        let event = tool("ops", "computer_use");
+        agents.screen_tool_start(&event, None, now);
+        assert!(agents.take_ready_screen(now).is_none());
+        assert!(agents.screens.awaiting_screen("ops"));
+        agents.screens.event("display.status", &status(true, true));
+        assert_eq!(agents.take_ready_screen(now).as_deref(), Some("ops"));
+        agents.screens.entries.get_mut("ops").unwrap().viewer =
+            Some(Viewer::Connecting(Uuid::new_v4(), 0));
+        let later = now + AUTO_OPEN_COOLDOWN;
+        agents.screen_tool_start(&event, None, later);
+        assert!(agents.screens.auto_open.is_none());
+        agents.screens.dismiss("ops", later);
+        agents.screen_tool_start(&event, None, later + Duration::from_secs(1));
+        assert!(agents.screens.auto_open.is_none());
+        let next = later + AUTO_OPEN_COOLDOWN;
+        agents.screen_tool_start(&event, None, next);
+        assert_eq!(agents.take_ready_screen(next).as_deref(), Some("ops"));
+    }
+
+    #[test]
+    fn auto_open_rechecks_the_lease_and_preference_after_status_arrives() {
+        let mut agents = roster();
+        let now = Instant::now();
+        let event = tool("ops", "computer_use");
+        agents.screens = watching(status(true, true));
+        agents.screen_tool_start(&event, None, now);
+        agents.screens.event(
+            "display.lease",
+            &json!({"profile_key":"/homes/ops","lease":{"holder":"human","epoch":3}}),
+        );
+        assert!(agents.take_ready_screen(now).is_none());
+        assert!(agents.screens.auto_open.is_none());
+
+        agents.screens = watching(status(true, true));
+        agents.screen_tool_start(&event, None, now);
+        agents.roster[0] = Agent::from_wire(&json!({"name":"ops"}), 0.).unwrap();
+        assert!(agents.take_ready_screen(now).is_none());
+        assert!(agents.screens.auto_open.is_none());
+    }
+
+    #[test]
+    fn pending_auto_open_expires_and_never_replaces_another_agent() {
+        let mut agents = roster();
+        let now = Instant::now();
+        let event = tool("ops", "browser_click");
+        agents.screen_tool_start(&event, None, now);
+        assert!(agents.take_ready_screen(now + AUTO_OPEN_COOLDOWN).is_none());
+        assert!(agents.screens.auto_open.is_none());
+        agents.screens = watching(status(true, true));
+        agents.screen_tool_start(&event, None, now);
+        agents.panel.open = true;
+        agents.panel.selection = Selection::Agent("other".into());
+        assert!(agents.take_ready_screen(now).is_none());
+        assert!(agents.screens.auto_open.is_none());
+        agents.panel.open = false;
+        agents.screens.missing.insert(Op::Observe);
+        agents.screen_tool_start(&event, None, now);
+        assert!(agents.screens.auto_open.is_none());
     }
 
     #[test]

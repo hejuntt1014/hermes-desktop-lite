@@ -407,9 +407,20 @@ fn agent_menu(
             icons::PIN,
             true,
             move |this, _, cx| this.toggle_agent_pin(&pin, cx),
-        ))
-        .separator()
-        .label(tr("移到分组"));
+        ));
+    if state.agents.screens.supports_auto_open(name) {
+        let profile = name.to_owned();
+        let target = desktop.clone();
+        menu = menu.item(
+            PopupMenuItem::new(tr("自动打开屏幕"))
+                .checked(agent.screen_auto_open())
+                .on_click(move |_, _, cx| {
+                    let _ =
+                        target.update(cx, |this, cx| this.toggle_screen_auto_open(&profile, cx));
+                }),
+        );
+    }
+    menu = menu.separator().label(tr("移到分组"));
     let sections = &state.settings.bot_sections;
     let current = agent.section_id();
     for section in sections.iter().map(Some).chain(std::iter::once(None)) {

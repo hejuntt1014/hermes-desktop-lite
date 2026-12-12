@@ -77,6 +77,10 @@ impl Agent {
             .unwrap_or(false)
     }
 
+    pub fn screen_auto_open(&self) -> bool {
+        self.meta.get("screenAutoOpen") == Some(&Value::Bool(true))
+    }
+
     fn meta_text(&self, key: &str) -> Option<&str> {
         self.meta
             .get(key)?
@@ -90,9 +94,12 @@ impl Agent {
     }
 
     pub(super) fn only_roster_meta(&self) -> bool {
-        self.meta
-            .keys()
-            .all(|key| matches!(key.as_str(), "pinned" | "sectionId" | "sectionName"))
+        self.meta.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "pinned" | "sectionId" | "sectionName" | "screenAutoOpen"
+            )
+        })
     }
 
     pub fn matches_search(&self, query: &str, taken: bool) -> bool {
@@ -142,6 +149,12 @@ impl Agent {
     fn pin_request(&self) -> Value {
         let mut block = self.meta.clone();
         block.insert("pinned".into(), json!(!self.pinned()));
+        self.meta_request(block)
+    }
+
+    fn screen_auto_open_request(&self) -> Value {
+        let mut block = self.meta.clone();
+        block.insert("screenAutoOpen".into(), json!(!self.screen_auto_open()));
         self.meta_request(block)
     }
 
@@ -289,6 +302,15 @@ impl Desktop {
             && let Some(agent) = self.agents.agent(name)
         {
             self.write_roster(VecDeque::from([agent.pin_request()]), cx);
+        }
+    }
+
+    pub fn toggle_screen_auto_open(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.can_organize()
+            && self.agents.screens.supports_auto_open(name)
+            && let Some(agent) = self.agents.agent(name)
+        {
+            self.write_roster(VecDeque::from([agent.screen_auto_open_request()]), cx);
         }
     }
 
@@ -483,6 +505,21 @@ mod tests {
         );
         let old: Settings = serde_json::from_value(json!({})).unwrap();
         assert!(old.bot_sections.is_empty());
+    }
+
+    #[test]
+    fn screen_auto_open_is_opt_in_and_preserves_other_agent_preferences() {
+        let ops = agent("ops", json!({"pinned":true, "sectionId":"work"}));
+        assert!(!ops.screen_auto_open());
+        let patch = ops.screen_auto_open_request();
+        assert_eq!(patch["ui_meta_expected_revisions"][META_KEY], 7);
+        let enabled = agent("ops", patch["ui_meta"][META_KEY].clone());
+        assert!(enabled.screen_auto_open());
+        assert!(enabled.only_roster_meta());
+        assert_eq!(
+            enabled.screen_auto_open_request()["ui_meta"][META_KEY],
+            json!({"pinned":true, "sectionId":"work", "screenAutoOpen":false})
+        );
     }
 
     #[test]

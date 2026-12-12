@@ -2813,6 +2813,9 @@ impl Desktop {
         if !self.agents.panel.open {
             return;
         }
+        if let Selection::Agent(profile) = &self.agents.panel.selection {
+            self.agents.screens.dismiss(profile, std::time::Instant::now());
+        }
         self.agents.panel.open = false;
         self.agents.panel.agent_form = None;
         self.agents.panel.room_form = None;
