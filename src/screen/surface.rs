@@ -7,15 +7,15 @@ use crate::{i18n::text as tr, style::MUTED, theme::ink};
 use gpui::{
     Bounds, Context, DevicePixels, Entity, FocusHandle, KeyUpEvent, Keystroke, Modifiers,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    Pixels, Point, Render, RenderImage, ScrollEvent, Size, Subscription, Task, Window, canvas, div,
-    img, prelude::*, px,
+    Pixels, Point, Render, RenderImage, ScaledPixels, ScrollEvent, Size, Subscription, Task,
+    Window, div, img, prelude::*, px,
 };
 use std::{collections::HashMap, sync::Arc, time::Instant};
 use tokio::{runtime::Handle, sync::mpsc};
 
 pub(in crate::app) struct Surface {
     frame: Option<(Arc<RenderImage>, Entity<()>)>,
-    bounds: Bounds<Pixels>,
+    painted: Option<PaintedFrame>,
     interactive: bool,
     input: mpsc::Sender<Input>,
     buttons: u8,
@@ -108,7 +108,7 @@ impl Surface {
             });
             Self {
                 frame: None,
-                bounds: Bounds::default(),
+                painted: None,
                 interactive: false,
                 input: send,
                 buttons: 0,
@@ -170,16 +170,15 @@ impl Surface {
     }
 
     fn position(&mut self, pos: Point<Pixels>) -> Option<(u16, u16)> {
-        let size = self.frame.as_ref()?.0.size(0);
-        self.pointer = remote_position(self.bounds, size, pos, self.buttons != 0)?;
+        self.pointer = self.painted.as_ref()?.remote_position(pos)?;
         Some(self.pointer)
     }
 
     fn release(&mut self, event: &MouseUpEvent) {
         let mask = button_mask(event.button);
-        if self.buttons & mask != 0
-            && let Some((x, y)) = self.position(event.position)
-        {
+        if self.buttons & mask != 0 {
+            // End a drag released over a bar without moving the remote pointer.
+            let (x, y) = self.position(event.position).unwrap_or(self.pointer);
             self.buttons &= !mask;
             self.send(Input::Pointer(x, y, self.buttons));
         }
@@ -188,7 +187,27 @@ impl Surface {
 
 impl Render for Surface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut pane = div()
+        let mut pane = div();
+        if self.interactive
+            && let Some((image, _)) = &self.frame
+        {
+            let view = cx.weak_entity();
+            let framebuffer = image.size(0);
+            pane = pane.on_children_prepainted(move |children, window, cx| {
+                // Img's intrinsic aspect ratio can make it taller than the pane.
+                // Use its layout and the framebuffer from this same render.
+                let painted = children.first().map(|&bounds| {
+                    PaintedFrame::new(
+                        bounds,
+                        window.content_mask().bounds,
+                        framebuffer,
+                        window.scale_factor(),
+                    )
+                });
+                let _ = view.update(cx, |this, _| this.painted = painted);
+            });
+        }
+        let mut pane = pane
             .id("screen-surface")
             .track_focus(&self.focus)
             .size_full()
@@ -221,19 +240,8 @@ impl Render for Surface {
             .detach();
             self.watching_focus = true;
         }
-        let view = cx.weak_entity();
         pane = pane
             .key_context("HermesScreen")
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, _, cx| {
-                        let _ = view.update(cx, |this, _| this.bounds = bounds);
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
             .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 if let Some((x, y)) = this.position(event.position) {
                     this.focus.focus(window, cx);
@@ -283,25 +291,51 @@ impl Render for Surface {
     }
 }
 
-fn remote_position(
-    bounds: Bounds<Pixels>,
-    size: Size<DevicePixels>,
-    pos: Point<Pixels>,
-    dragging: bool,
-) -> Option<(u16, u16)> {
-    if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
-        return None;
+struct PaintedFrame {
+    bounds: Bounds<ScaledPixels>,
+    visible: Bounds<ScaledPixels>,
+    framebuffer: Size<DevicePixels>,
+    scale: f32,
+}
+
+impl PaintedFrame {
+    fn new(
+        image: Bounds<Pixels>,
+        clip: Bounds<Pixels>,
+        framebuffer: Size<DevicePixels>,
+        scale: f32,
+    ) -> Self {
+        let fit = ObjectFit::Contain.get_bounds(image, framebuffer);
+        // Window::paint_image snaps each fitted edge to a device pixel,
+        // rounding half pixels toward zero. Keep events in that space too.
+        let snap = |p: Point<Pixels>| {
+            p.scale(scale)
+                .map(|v| ScaledPixels((v.0.abs() - 0.5).ceil().copysign(v.0)))
+        };
+        let bounds = Bounds::from_corners(snap(fit.origin), snap(fit.bottom_right()));
+        Self {
+            bounds,
+            visible: bounds.intersect(&clip.scale(scale)),
+            framebuffer,
+            scale,
+        }
     }
-    let area = ObjectFit::Contain.get_bounds(bounds, size);
-    if !dragging && !area.contains(&pos) {
-        return None;
+
+    fn remote_position(&self, pos: Point<Pixels>) -> Option<(u16, u16)> {
+        // Clipping limits hit testing, but never rescales the image.
+        let pos = pos.scale(self.scale);
+        if !self.visible.contains(&pos) {
+            return None;
+        }
+        let offset = pos - self.bounds.origin;
+        let coordinate = |fraction: f32, length: DevicePixels| {
+            ((fraction * length.0 as f32) as u16).min(length.0 as u16 - 1)
+        };
+        Some((
+            coordinate(offset.x / self.bounds.size.width, self.framebuffer.width),
+            coordinate(offset.y / self.bounds.size.height, self.framebuffer.height),
+        ))
     }
-    let x = (pos.x - area.left()) / area.size.width;
-    let y = (pos.y - area.top()) / area.size.height;
-    Some((
-        ((x * size.width.0 as f32) as u16).min(size.width.0 as u16 - 1),
-        ((y * size.height.0 as f32) as u16).min(size.height.0 as u16 - 1),
-    ))
 }
 
 fn button_mask(button: MouseButton) -> u8 {
@@ -360,14 +394,53 @@ mod tests {
     use gpui::{point, size};
 
     #[test]
-    fn pointer_ignores_letterbox_and_clamps_drag_outside_frame() {
-        let bounds = Bounds::new(point(px(20.), px(30.)), size(px(400.), px(400.)));
-        let remote = size(DevicePixels(800), DevicePixels(400));
-        let at = |x, y, drag| remote_position(bounds, remote, point(px(x), px(y)), drag);
-        assert_eq!(at(220., 230., false), Some((400, 200)));
-        assert_eq!(at(20., 130., false), Some((0, 0)));
-        assert_eq!(at(220., 100., false), None);
-        assert_eq!(at(430., 400., true), Some((799, 399)));
+    fn pointer_ignores_bars_on_both_axes_at_each_scale() {
+        for scale in [1_f32, 1.5] {
+            let logical = |x, y| point(px(x / scale), px(y / scale));
+            let bounds = Bounds::from_corners(logical(20., 30.), logical(420., 430.));
+            let frame = |w, h| {
+                PaintedFrame::new(
+                    bounds,
+                    bounds,
+                    size(DevicePixels(w), DevicePixels(h)),
+                    scale,
+                )
+            };
+            let wide = frame(800, 400);
+            let at = |x, y| wide.remote_position(logical(x, y));
+            assert_eq!(at(220., 129.), None);
+            assert_eq!(at(20., 130.), Some((0, 0)));
+            assert_eq!(at(220., 230.), Some((400, 200)));
+            assert_eq!(at(419.9, 329.9), Some((799, 399)));
+            assert_eq!(at(220., 330.), None);
+
+            let tall = frame(400, 800);
+            let at = |x, y| tall.remote_position(logical(x, y));
+            assert_eq!(at(119., 230.), None);
+            assert_eq!(at(120., 30.), Some((0, 0)));
+            assert_eq!(at(220., 230.), Some((200, 400)));
+            assert_eq!(at(319.9, 429.9), Some((399, 799)));
+            assert_eq!(at(320., 230.), None);
+        }
+    }
+
+    #[test]
+    fn measured_points_follow_the_full_image_even_when_the_pane_clips_it() {
+        let scale = 1.5_f32;
+        let logical = |x, y| point(px(x / scale), px(y / scale));
+        let pane = Bounds::from_corners(logical(24., 150.), logical(2374., 1428.));
+        // The 1440x900 image at 2350 device pixels wide extends below the pane.
+        let image = Bounds::from_corners(pane.origin, logical(2374., 1619.));
+        let framebuffer = size(DevicePixels(1440), DevicePixels(900));
+        let frame = PaintedFrame::new(image, pane, framebuffer, scale);
+        for (x, y, expected) in [(400., 400., (230, 153)), (1800., 1200., (1088, 643))] {
+            let (u, v) = frame.remote_position(logical(x, y)).unwrap();
+            assert_eq!((u, v), expected);
+            // Project the RFB pixel back onto the painted desktop in device pixels.
+            assert!((24. + f32::from(u) * 2350. / 1440. - x).abs() < 1.);
+            assert!((150. + f32::from(v) * 1469. / 900. - y).abs() < 1.);
+        }
+        assert_eq!(frame.remote_position(logical(1200., 1450.)), None);
     }
 
     #[test]
