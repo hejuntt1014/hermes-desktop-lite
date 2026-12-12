@@ -283,6 +283,9 @@ pub struct Desktop {
     profiles: Profiles,
     profile_editor: profile_editor::ProfileEditor,
     archived_only: bool,
+    /// Reminder bubble beside the archived toggle after it stays on a while.
+    archived_hint: bool,
+    archived_hint_job: Option<Task<()>>,
     refreshing: bool,
     list_job: Option<Task<()>>,
     save_job: Option<Task<()>>,
@@ -511,6 +514,8 @@ impl Desktop {
             profiles: Profiles::default(),
             profile_editor: profile_editor::ProfileEditor::default(),
             archived_only: false,
+            archived_hint: false,
+            archived_hint_job: None,
             refreshing: false,
             list_job: None,
             save_job: None,
@@ -628,6 +633,8 @@ impl Desktop {
         self.notified_prompts.clear();
         self.pending_bookmark = None;
         self.archived_only = false;
+        self.archived_hint = false;
+        self.archived_hint_job = None;
         self.gateway_reasoning.clear();
         self.reasoning_config_revision = self.reasoning_config_revision.wrapping_add(1);
         self.hide_reasoning =
@@ -1051,6 +1058,10 @@ impl Desktop {
     fn new_chat_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open || self.gateway.is_none() {
             return;
+        }
+        if self.archived_only {
+            // A new conversation is never archived, so show the list it lands in.
+            self.set_archived_only(false, window, cx);
         }
         let mut tab = ChatTab::draft();
         tab.profile = self.active_profile().to_owned();

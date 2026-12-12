@@ -1062,6 +1062,7 @@ pub(super) fn translate(source: &str) -> &str {
         "运行中" => "Running",
         "返回" => "Back",
         "返回会话" => "Back to conversations",
+        "正在看已归档会话，点这里返回" => "Viewing archived conversations. Click to go back",
         "这个档案名称已存在。" => "A profile with this name already exists.",
         "这条收藏的消息已不在当前会话记录中" => {
             "This bookmarked message is no longer in this conversation"

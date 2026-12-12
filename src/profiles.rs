@@ -211,6 +211,8 @@ impl Desktop {
             return;
         }
         self.archived_only = false;
+        self.archived_hint = false;
+        self.archived_hint_job = None;
         self.query.clear();
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));

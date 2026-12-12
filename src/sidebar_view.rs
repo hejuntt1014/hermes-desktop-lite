@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, AppContext, Bounds, Context, Div, Focusable,
-    IntoElement, PathBuilder, Pixels, Render, SharedString, Window, canvas, div, linear_color_stop,
-    linear_gradient, point, prelude::*, px,
+    IntoElement, PathBuilder, Pixels, Render, SharedString, Window, anchored, canvas, deferred,
+    div, linear_color_stop, linear_gradient, point, prelude::*, px,
 };
 use gpui_component::{
     Sizable,
@@ -92,19 +92,10 @@ impl Desktop {
                     .border_b_1()
                     .border_color(rgb(LINE))
                     .child(
-                        sidebar_tab(
-                            "sidebar-tab-sessions",
-                            if self.archived_only {
-                                tr("已归档")
-                            } else {
-                                tr("会话")
-                            },
-                            !agents_tab,
-                            None,
-                        )
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.show_sidebar_agents(false, cx)),
-                        ),
+                        sidebar_tab("sidebar-tab-sessions", tr("会话"), !agents_tab, None)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.show_sidebar_agents(false, cx)),
+                            ),
                     )
                     .child(
                         sidebar_tab(
@@ -116,29 +107,7 @@ impl Desktop {
                         .on_click(cx.listener(|this, _, _, cx| this.show_sidebar_agents(true, cx))),
                     )
                     .child(div().flex_1())
-                    .when(!agents_tab, |header| {
-                        header.child(
-                            icon_button(
-                                "archived-list",
-                                if self.archived_only {
-                                    icons::BACK
-                                } else {
-                                    icons::ARCHIVE
-                                },
-                                if self.archived_only {
-                                    tr("返回会话")
-                                } else {
-                                    tr("查看已归档会话")
-                                },
-                            )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.archived_only = !this.archived_only;
-                                    this.fetch_list(0, false, window, cx);
-                                },
-                            )),
-                        )
-                    }),
+                    .when(!agents_tab, |header| header.child(self.archived_toggle(cx))),
             )
             .when(agents_tab, |list| list.child(self.agents_page(cx)))
             .when(!agents_tab, |list| {
@@ -636,6 +605,141 @@ impl Desktop {
 }
 
 /// One of the two labels at the top of the sidebar; the active one carries the accent underline.
+impl Desktop {
+    /// Turns the archived filter on or off. While it is on, a reminder bubble
+    /// appears once beside the toggle if it stays on for a while.
+    pub(crate) fn set_archived_only(
+        &mut self,
+        on: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.archived_only = on;
+        self.archived_hint = false;
+        self.archived_hint_job = on.then(|| {
+            cx.spawn(async |this, cx| {
+                cx.background_executor().timer(ARCHIVED_HINT_AFTER).await;
+                let shown = this.update(cx, |this, cx| {
+                    this.archived_hint = this.archived_only;
+                    cx.notify();
+                    this.archived_hint
+                });
+                if !matches!(shown, Ok(true)) {
+                    return;
+                }
+                cx.background_executor().timer(ARCHIVED_HINT_FOR).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.archived_hint = false;
+                    cx.notify();
+                });
+            })
+        });
+        self.fetch_list(0, false, window, cx);
+    }
+
+    fn archived_toggle(&self, cx: &mut Context<Self>) -> Div {
+        let on = self.archived_only;
+        let label = if on {
+            tr("返回会话")
+        } else {
+            tr("查看已归档会话")
+        };
+        let button = div()
+            .id("archived-list")
+            .size(px(23.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .when(on, |button| {
+                button
+                    .bg(rgb(ACCENT).alpha(0.13))
+                    .hover(|style| style.bg(rgb(ACCENT).alpha(0.2)))
+            })
+            .when(!on, |button| button.hover(|style| style.bg(rgb(SELECTED))))
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(label).build(window, cx)
+            })
+            .child(svg_symbol(
+                icons::ARCHIVE,
+                13.,
+                if on { ACCENT } else { MUTED },
+            ))
+            .on_click(cx.listener(|this, _, window, cx| {
+                let on = !this.archived_only;
+                this.set_archived_only(on, window, cx);
+            }));
+        div()
+            .relative()
+            .flex_none()
+            .child(button)
+            .when(on && self.archived_hint, |toggle| {
+                toggle.child(
+                    div().absolute().right_0().top(px(23.)).child(deferred(
+                        anchored()
+                            .anchor(Anchor::TopRight)
+                            .child(archived_hint_bubble(cx)),
+                    )),
+                )
+            })
+    }
+}
+
+/// How long the archived list stays open before the reminder bubble appears.
+const ARCHIVED_HINT_AFTER: Duration = Duration::from_secs(120);
+/// How long the reminder bubble stays before it fades out by itself.
+const ARCHIVED_HINT_FOR: Duration = Duration::from_secs(8);
+const HINT_BUBBLE: u32 = 0x292e35;
+
+fn archived_hint_bubble(cx: &mut Context<Desktop>) -> impl IntoElement {
+    // The tail sits under the middle of the 23px toggle above the bubble.
+    let tail = canvas(
+        |_, _, _| {},
+        |bounds: Bounds<Pixels>, _, window, _| {
+            let mut path = PathBuilder::fill();
+            let o = bounds.origin;
+            path.move_to(point(o.x, o.y + px(5.)));
+            path.line_to(point(o.x + px(5.), o.y));
+            path.line_to(point(o.x + px(10.), o.y + px(5.)));
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgb(HINT_BUBBLE));
+            }
+        },
+    )
+    .w(px(10.))
+    .h(px(5.));
+    div()
+        .id("archived-hint")
+        .pt(px(3.))
+        .flex()
+        .flex_col()
+        .items_end()
+        .cursor_pointer()
+        .child(div().mr(px(6.5)).child(tail))
+        .child(
+            div()
+                .px_2()
+                .py(px(5.))
+                .rounded(px(5.))
+                .bg(rgb(HINT_BUBBLE))
+                .shadow_md()
+                .text_size(px(12.))
+                .text_color(ink(0xffffff))
+                .whitespace_nowrap()
+                .child(tr("正在看已归档会话，点这里返回")),
+        )
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|this, _, window, cx| this.set_archived_only(false, window, cx)))
+        .with_animation(
+            "archived-hint-in",
+            Animation::new(Duration::from_millis(180)),
+            |bubble, delta| bubble.opacity(delta),
+        )
+}
+
 fn sidebar_tab(
     id: &'static str,
     label: &'static str,
