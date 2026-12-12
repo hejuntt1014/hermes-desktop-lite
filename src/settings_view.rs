@@ -170,6 +170,7 @@ impl Desktop {
             self.pet_gallery_opened(cx);
         }
         self.settings_view.page = page;
+        self.refresh_auto_archive(cx);
         if page.in_gateway() {
             self.settings_view.gateway_expanded = true;
         }
@@ -628,6 +629,7 @@ impl Desktop {
                         cx.notify();
                     })),
             ))
+            .children(self.auto_archive_row(cx))
     }
 
     fn layout_preferences(&self, cx: &mut Context<Self>) -> Div {

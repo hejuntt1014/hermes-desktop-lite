@@ -67,6 +67,8 @@ mod theme_designer;
 use background_view::BackgroundView;
 #[path = "settings_view.rs"]
 mod settings_view;
+#[path = "auto_archive.rs"]
+mod auto_archive;
 #[path = "mcp_panel.rs"]
 mod mcp_panel;
 use settings_view::SettingsView;
@@ -142,6 +144,8 @@ mod profile_editor;
 mod profiles;
 #[path = "session_dialog.rs"]
 mod session_dialog;
+#[path = "session_delete.rs"]
+mod session_delete;
 use profiles::Profiles;
 #[path = "gateway_panel.rs"]
 mod gateway_panel;
@@ -250,6 +254,7 @@ enum Call {
 #[derive(Clone, Copy)]
 enum TabClose {
     Current,
+    Deleted,
     Others,
     Right,
     All,
@@ -333,6 +338,8 @@ pub struct Desktop {
     x11_client_chrome: bool,
     maximized_drag: Option<Point<Pixels>>,
     session_dialog: Option<session_dialog::SessionDialog>,
+    session_deletion: session_delete::SessionDeletion,
+    auto_archive: auto_archive::AutoArchive,
     list: ListState,
     transcript_scrollbar: timeline::TranscriptScrollbar,
     tab_scroll: ScrollHandle,
@@ -541,6 +548,8 @@ impl Desktop {
             rewrite_editor: None,
             queue_editor: None,
             session_dialog: None,
+            session_deletion: Default::default(),
+            auto_archive: Default::default(),
             list: list.clone(),
             transcript_scrollbar: timeline::TranscriptScrollbar::new(list),
             tab_scroll: ScrollHandle::new(),
@@ -619,6 +628,8 @@ impl Desktop {
         self.list_job = None;
         self.pending.clear();
         self.session_dialog = None;
+        self.session_deletion = Default::default();
+        self.auto_archive = Default::default();
         self.history_reads.clear();
         self.branch_requests.clear();
         self.sessions.clear();
@@ -1129,7 +1140,7 @@ impl Desktop {
         let mut closed_active = None;
         for (position, tab) in std::mem::take(&mut workspace.tabs).into_iter().enumerate() {
             let close = match scope {
-                TabClose::Current => position == index,
+                TabClose::Current | TabClose::Deleted => position == index,
                 TabClose::Others => position != index,
                 TabClose::Right => position > index,
                 TabClose::All => true,
@@ -1138,7 +1149,7 @@ impl Desktop {
                 workspace.tabs.push(tab);
             } else if active.as_deref() == Some(tab.id.as_str()) {
                 closed_active = Some(tab);
-            } else {
+            } else if !matches!(scope, TabClose::Deleted) {
                 workspace.remember_closed(tab);
             }
         }
@@ -1148,7 +1159,9 @@ impl Desktop {
             workspace.tabs.push(draft);
         }
         if let Some(tab) = closed_active {
-            workspace.remember_closed(tab);
+            if !matches!(scope, TabClose::Deleted) {
+                workspace.remember_closed(tab);
+            }
             let next = workspace.tabs[index.min(workspace.tabs.len() - 1)]
                 .id
                 .clone();
@@ -1307,6 +1320,12 @@ impl Desktop {
                 match result {
                     Ok(Ok(page)) => {
                         this.profiles.ready = true;
+                        if scope.query.is_empty()
+                            && !page.rows.is_empty()
+                            && !page.rows.iter().any(|row| row["unread"].is_boolean())
+                        {
+                            this.unread_sessions.mark_all_unavailable = true;
+                        }
                         if offset == 0 {
                             this.rows.clear();
                         }
@@ -1542,6 +1561,7 @@ impl Desktop {
                 self.stop_idle_cron_poll();
                 self.work_monitor = activity::WorkMonitor::default();
                 self.busy_input = BusyInput::default();
+                self.auto_archive = Default::default();
                 self.unread_sessions.clear();
                 self.unbound.clear();
                 self.list_job = None;
@@ -1580,6 +1600,7 @@ impl Desktop {
     }
 
     fn refresh_display_preferences(&mut self, cx: &mut Context<Self>) {
+        self.refresh_auto_archive(cx);
         let Some(gateway) = self.gateway.clone().filter(|_| self.out.is_some()) else {
             return;
         };

@@ -7,6 +7,7 @@ pub(super) fn translate(source: &str) -> &str {
         "%-m月%-d日 %H:%M" => "%b %-d, %H:%M",
         "%m月%d日 %H:%M" => "%b %d, %H:%M",
         "1 个问题" => "1 question",
+        "1 天" => "1 day",
         "Alt + ↑ ↓ 切换问题 · Ctrl + Enter 提交" => {
             "Alt + ↑ ↓ Switch questions · Ctrl + Enter Submit"
         }
@@ -96,6 +97,13 @@ pub(super) fn translate(source: &str) -> &str {
             "The conversation changed. Reload the tool result."
         }
         "会话操作" => "Conversation actions",
+        "会话列表操作" => "Conversation list actions",
+        "全部标记为已读" => "Mark all as read",
+        "正在标记为已读…" => "Marking all as read…",
+        "自动归档会话" => "Auto-archive conversations",
+        "当前配置档案中，超过所选天数没有新消息的会话将自动归档，置顶会话除外。" => {
+            "Archive inactive conversations in this profile after the selected number of days. Pinned conversations stay visible."
+        }
         "会话更新待确认" => "Conversation update awaiting confirmation",
         "会话标题" => "Conversation title",
         "会话正在运行，请稍后重试" => "The conversation is busy. Try again shortly.",
@@ -157,6 +165,8 @@ pub(super) fn translate(source: &str) -> &str {
         "创建档案" => "Create profile",
         "创建配置档案失败" => "Could not create profile",
         "删除" => "Delete",
+        "删除会话…" => "Delete conversation…",
+        "删除会话？" => "Delete conversation?",
         "删除此定时任务？" => "Delete this scheduled task?",
         "到点后要执行的内容" => "What should this task do?",
         "刷新" => "Refresh",

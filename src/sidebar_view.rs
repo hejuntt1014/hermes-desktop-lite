@@ -107,7 +107,7 @@ impl Desktop {
                         .on_click(cx.listener(|this, _, _, cx| this.show_sidebar_agents(true, cx))),
                     )
                     .child(div().flex_1())
-                    .when(!agents_tab, |header| header.child(self.archived_toggle(cx))),
+                    .when(!agents_tab, |header| header.child(self.session_list_actions(cx))),
             )
             .when(agents_tab, |list| list.child(self.agents_page(cx)))
             .when(!agents_tab, |list| {
@@ -635,6 +635,43 @@ impl Desktop {
             })
         });
         self.fetch_list(0, false, window, cx);
+    }
+
+    fn session_list_actions(&self, cx: &mut Context<Self>) -> Div {
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(self.archived_toggle(cx));
+        if self.out.is_none() || self.unread_sessions.mark_all_unavailable {
+            return actions;
+        }
+        let desktop = cx.weak_entity();
+        let profile = self.active_profile().to_owned();
+        let ready = self.unread_sessions.marking_all.is_none();
+        actions.child(
+            Button::new("session-list-menu")
+                .ghost()
+                .compact()
+                .size(px(23.))
+                .p_0()
+                .tooltip(tr("会话列表操作"))
+                .child(svg_symbol(icons::ELLIPSIS, 14., MUTED))
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                    let profile = profile.clone();
+                    menu.item(tab_view::menu_item(
+                        &desktop,
+                        if ready { tr("全部标记为已读") } else { tr("正在标记为已读…") },
+                        icons::MAIL_READ,
+                        ready,
+                        move |this, window, cx| {
+                            if this.active_profile() == profile {
+                                this.mark_all_read(window, cx);
+                            }
+                        },
+                    ))
+                }),
+        )
     }
 
     fn archived_toggle(&self, cx: &mut Context<Self>) -> Div {

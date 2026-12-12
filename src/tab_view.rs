@@ -206,6 +206,7 @@ fn session_actions(
     menu = appearance_submenu(menu, desktop, &target, window, cx);
     let key = target.id.clone();
     let branch = target.clone();
+    let delete = target.clone();
     let markdown_target = target.clone();
     menu = menu
         .item(session_menu_item(
@@ -272,6 +273,18 @@ fn session_actions(
                 this.patch_session(&summary.id, &summary.profile, patch, window, cx);
             },
         ));
+    }
+    if connected && let Some(entity) = desktop.upgrade() {
+        let deletion = &entity.read(cx).session_deletion;
+        if !deletion.unavailable {
+            menu = menu.item(session_menu_item(
+                desktop,
+                tr("删除会话…"),
+                icons::TAB_CLOSE,
+                deletion.job.is_none(),
+                move |this, window, cx| this.confirm_delete_session(delete.clone(), window, cx),
+            ));
+        }
     }
     menu
 }
