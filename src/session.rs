@@ -473,6 +473,7 @@ pub struct Session {
     pub next_effort: Option<String>,
     pub rows: Vec<Row>,
     pub user_row_ids: HashMap<usize, u64>,
+    pub(crate) reactions: crate::app::message_reactions::Reactions,
     pub live: Vec<Row>,
     pub prompts: BTreeMap<String, Prompt>,
     pub running: bool,
@@ -530,8 +531,8 @@ impl Session {
 
     pub fn display_row_id(&self, index: usize, row: &Row) -> Option<u64> {
         match row {
-            Row::User(_) => self.user_row_ids.get(&index).copied(),
-            Row::Answer(answer) => answer.stored_id,
+            Row::User(message) => self.user_row_ids.get(&index).copied().or(message.live_row_id),
+            Row::Answer(answer) => answer.stored_id.or(answer.body.live_row_id),
             _ => None,
         }
     }
@@ -618,6 +619,7 @@ impl Session {
         if !same_runtime {
             self.activity = Default::default();
             self.controls = Default::default();
+            self.reactions.reset_updates();
             self.cache_warm_until = None;
         }
         self.runtime = string(response, "session_id").to_owned();
@@ -732,6 +734,7 @@ impl Session {
             .collect();
         self.rows.clear();
         self.user_row_ids.clear();
+        self.reactions.restore(messages, display);
         let raw_tools: HashMap<_, _> = messages
             .into_iter()
             .flatten()
@@ -1110,7 +1113,7 @@ impl Session {
         let seq = event["seq"].as_u64().unwrap_or(0);
         let kind = string(event, "type");
         let payload = &event["payload"];
-        if kind == "session.control.update"
+        if matches!(kind, "session.control.update" | "message.reaction")
             && (event["session_id"].as_str().is_some_and(|id| id != self.runtime)
                 || event["profile"].as_str().is_some_and(|p| {
                     !p.is_empty() && !self.profile.is_empty() && p != self.profile
@@ -1138,6 +1141,10 @@ impl Session {
             return;
         }
         self.seq = self.seq.max(seq);
+        if kind == "message.reaction" {
+            self.reaction_event(payload);
+            return;
+        }
         if kind == "session.control.update" {
             self.controls.update(payload);
             return;
@@ -1331,19 +1338,19 @@ impl Session {
                     self.stream = final_text;
                 }
                 let answer_index = self.live.len() + usize::from(!self.reasoning.is_empty());
-                let reasoning_key = payload["persisted_turn"]["final_assistant_row_id"]
-                    .as_u64().filter(|id| *id > 0).map(|id| format!("reply:{id}"));
-                self.seal(received, reasoning_key);
+                let final_id = payload["persisted_turn"]["final_assistant_row_id"]
+                    .as_u64().filter(|id| *id > 0);
+                self.seal(received, final_id.map(|id| format!("reply:{id}")));
+                if let Some(Row::Answer(answer)) = self.live.get_mut(answer_index) {
+                    answer.body.live_row_id = final_id;
+                }
                 if let Some(duration) = self.clock.finish_turn(received)
                     && matches!(payload["status"].as_str(), None | Some("complete"))
                 {
                     if let Some(Row::Answer(answer)) = self.live.get_mut(answer_index) {
                         answer.duration = Some(duration);
                     }
-                    if let Some(id) = payload["persisted_turn"]["final_assistant_row_id"]
-                        .as_u64()
-                        .filter(|id| *id > 0)
-                    {
+                    if let Some(id) = final_id {
                         self.recorded_timings.replies.insert(id, duration);
                     }
                 }

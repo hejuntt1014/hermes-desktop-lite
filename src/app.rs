@@ -43,6 +43,8 @@ mod voice_view;
 mod voice_wake;
 #[path = "message_bookmarks.rs"]
 mod message_bookmarks;
+#[path = "message_reactions.rs"]
+pub(crate) mod message_reactions;
 use clarify::Clarify;
 #[path = "pane_layout.rs"]
 mod pane_layout;
@@ -231,6 +233,7 @@ enum Call {
     WorkAction(activity::Target, activity::Action),
     WorkRoster(String),
     SessionControl(session_control::Request),
+    React(message_reactions::Request),
     ModelOptions(model_controls::MenuScope, model_controls::MenuRequest),
     ModelTiers(String, crate::settings::ModelChoice),
     ApprovalMode(String, bool),
@@ -289,6 +292,7 @@ pub struct Desktop {
     unread_sessions: UnreadSessions,
     sidebar_list: view::SidebarList,
     work_monitor: activity::WorkMonitor,
+    reactions_unavailable: bool,
     cron: cron_tasks::CronTasks,
     agents: agents::Agents,
     next: Option<usize>,
@@ -522,6 +526,7 @@ impl Desktop {
             unread_sessions: UnreadSessions::default(),
             sidebar_list: view::SidebarList::default(),
             work_monitor: activity::WorkMonitor::default(),
+            reactions_unavailable: false,
             cron: cron_tasks::CronTasks::default(),
             agents: agents::Agents::default(),
             next: None,
@@ -1508,6 +1513,7 @@ impl Desktop {
                 version,
             } => {
                 self.out = Some(out);
+                self.reactions_unavailable = false;
                 self.device_connected(device_bridge);
                 self.offer_device_access(window,cx);
                 for session in self.sessions.values_mut() {
@@ -1694,6 +1700,7 @@ impl Desktop {
             Call::WorkAction(target, action) => self.finish_work_action(target, action, &Value::Null, None, None, cx),
             Call::WorkRoster(profile) => self.finish_work_roster(&profile, &Value::Null, None),
             Call::SessionControl(request) => self.finish_control(request, &Value::Null, None, None, cx),
+            Call::React(request) => self.finish_reaction(request, &Value::Null, None),
             Call::ModelOptions(scope, request) => self.cancel_model_options(&scope, request),
             Call::ApprovalMode(profile, write) => self.lose_approval_mode(&profile, write),
             Call::GatewayInference => self.finish_gateway_inference(None),
@@ -1866,6 +1873,18 @@ impl Desktop {
                 self.attach(&key, true);
                 return;
             }
+            // The legacy desktop tool emits reactions with the stored session
+            // key. Normalize it after routing, before parking or applying it.
+            let mut routed;
+            let event = if kind == "message.reaction" && !self.canonical && sid == key
+                && sid != session.runtime && !session.runtime.is_empty()
+            {
+                routed = event.clone();
+                routed["session_id"] = json!(session.runtime);
+                &routed
+            } else {
+                event
+            };
             if session.loading {
                 session.parked.push((event.clone(), received));
                 return;
@@ -2032,6 +2051,7 @@ impl Desktop {
             Call::WorkAction(target, action) => self.finish_work_action(target, action, response, error, Some(window), cx),
             Call::WorkRoster(profile) => self.finish_work_roster(&profile, response, error),
             Call::SessionControl(request) => self.finish_control(request, response, error, Some(window), cx),
+            Call::React(request) => self.finish_reaction(request, response, error),
             Call::ReasoningDisplay(scope) => {
                 if let Some(error) = error {
                     self.banner = Some(rpc_error(error).into());
@@ -2862,6 +2882,13 @@ impl Desktop {
                 false,
             );
         } else if !session.refresh && matches!(status, "started" | "streaming") {
+            if !prepared.queued
+                && let Some(id) = response["user_row_id"].as_u64().filter(|id| *id > 0)
+                && let Some(Row::User(message)) = session.live.iter_mut().rev().find(|row| matches!(row, Row::User(_)))
+                && message.raw().as_ref() == wire_text
+            {
+                message.live_row_id = Some(id);
+            }
             session.running = true;
             session.generation = response["execution_generation"]
                 .as_u64()

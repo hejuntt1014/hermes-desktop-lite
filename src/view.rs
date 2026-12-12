@@ -2800,6 +2800,99 @@ fn file_chip(name: SharedString) -> Div {
         .child(div().min_w_0().truncate().child(name))
 }
 
+fn reaction_picker(
+    target: super::message_reactions::Target,
+    selected: Option<SharedString>,
+    owner: gpui::WeakEntity<Desktop>,
+    open: gpui::Entity<bool>,
+) -> impl IntoElement {
+    use gpui_component::popover::Popover;
+
+    Popover::new("message-reactions")
+        .anchor(gpui::Anchor::BottomRight)
+        .p_1()
+        .on_open_change(move |show, _, cx| open.update(cx, |value, _| *value = *show))
+        .trigger(
+            Button::new("react-message")
+                .ghost()
+                .small()
+                .compact()
+                .size(px(22.))
+                .tooltip(tr("添加表情回应"))
+                .child(svg_symbol(icons::PLUS, 14., MUTED)),
+        )
+        .content(move |_, _, cx| {
+            let menu = cx.entity().downgrade();
+            div().flex().items_center().gap(px(2.)).children(
+                super::message_reactions::QUICK.into_iter().enumerate().map(|(i, emoji)| {
+                    let owner = owner.clone();
+                    let target = target.clone();
+                    let menu = menu.clone();
+                    div()
+                        .id(("reaction-choice", i))
+                        .size(px(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_size(px(16.))
+                        .line_height(px(20.))
+                        .when(selected.as_deref() == Some(emoji), |choice| choice.bg(rgb(SELECTED)))
+                        .hover(|choice| choice.bg(rgb(USER_MESSAGE_BORDER)))
+                        .child(emoji)
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let _ = menu.update(cx, |menu, cx| menu.dismiss(window, cx));
+                            let _ = owner.update(cx, |this, cx| this.react(&target, Some(emoji), cx));
+                        })
+                }),
+            )
+        })
+}
+
+fn reaction_badges(
+    pair: super::message_reactions::Pair,
+    target: Option<super::message_reactions::Target>,
+    owner: gpui::WeakEntity<Desktop>,
+) -> Option<Div> {
+    if pair.user.is_none() && pair.agent.is_none() {
+        return None;
+    }
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .h(px(23.))
+            .px(px(MESSAGE_INSET))
+            .text_size(px(14.))
+            .line_height(px(20.))
+            .children(pair.user.map(|emoji| {
+                let label = if target.is_some() { tr("移除我的表情回应") } else { tr("我的表情回应") };
+                div()
+                    .id("user-reaction")
+                    .px_1()
+                    .rounded(px(4.))
+                    .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                    .child(emoji)
+                    .when_some(target, |badge, target| {
+                        badge.cursor_pointer().hover(|style| style.bg(rgb(SELECTED)))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let _ = owner.update(cx, |this, cx| this.react(&target, None, cx));
+                            })
+                    })
+            }))
+            .children(pair.agent.map(|emoji| {
+                div()
+                    .id("agent-reaction")
+                    .px_1()
+                    .tooltip(|window, cx| Tooltip::new(tr("智能体的表情回应")).build(window, cx))
+                    .child(emoji)
+            })),
+    )
+}
+
 fn message_body(
     id: SharedString,
     row_index: usize,
@@ -2912,6 +3005,13 @@ fn message_body(
     } else {
         (None, rewrite)
     };
+    let (pair, target) = desktop.read(cx).message_reactions(row_index);
+    let open = window.use_keyed_state(format!("{id}-reacting"), cx, |_, _| false);
+    let show_actions = target.is_some() && *open.read(cx);
+    let picker = target.clone().map(|target| {
+        reaction_picker(target, pair.user.clone(), desktop.downgrade(), open)
+    });
+    let badges = reaction_badges(pair, target, desktop.downgrade());
     let footer = div()
         .h(px(23.))
         .flex()
@@ -2920,8 +3020,9 @@ fn message_body(
         .gap_2()
         .pl_1()
         .pr(px(4.))
-        .invisible()
-        .group_hover("message", |style| style.visible())
+        .when(!show_actions, |actions| {
+            actions.invisible().group_hover("message", |style| style.visible())
+        })
         .children(duration.map(|milliseconds| {
             let duration = crate::session_timing::format_duration(milliseconds);
             div()
@@ -2979,6 +3080,7 @@ fn message_body(
                         })
                 }),
         )
+        .children(picker)
         .children(branch)
         .children(edit)
         .children(action)
@@ -2991,6 +3093,7 @@ fn message_body(
             .when(has_body, |message| message.child(body))
             .children(attachments)
             .children(media)
+            .children(badges.filter(|_| !editing))
             .children((!editing).then(|| {
                 footer
                     .absolute()
@@ -3006,7 +3109,7 @@ fn message_body(
             .group("message")
             .when(has_body, |message| message.child(body))
             .children(media)
-            .child(footer)
+            .child(div().flex().items_center().children(badges).child(footer.flex_1()))
             .into_any_element()
     }
 }
