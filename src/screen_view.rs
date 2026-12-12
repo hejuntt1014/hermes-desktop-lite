@@ -2,7 +2,7 @@
 use super::*;
 use crate::app::{
     agents::Member,
-    screen::{Op, Screen, Status, Sudo},
+    screen::{Op, Screen, Status, Sudo, Viewer},
     view::text_field,
 };
 use gpui_component::tooltip::Tooltip;
@@ -26,6 +26,73 @@ fn status_label(screen: &Screen, status: &Status) -> &'static str {
 }
 
 impl Desktop {
+    pub(super) fn screen_pane(
+        &self,
+        agent: &Agent,
+        viewer: &Viewer,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let profile = agent.name.clone();
+        let mut header = div()
+            .h(px(43.))
+            .px_3()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(0xfafbfd))
+            .child(svg_symbol(icons::DESKTOP, 15., MUTED))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .truncate()
+                    .child(format!("{} · {}", agent.title, tr("屏幕"))),
+            );
+        if let Viewer::Live(surface) = viewer
+            && !surface.read(cx).interactive
+        {
+            header = header.child(quiet(tr("仅观看")));
+        }
+        header = header
+            .child(div().flex_1())
+            .child(control("screen-back", tr("返回")).on_click(
+                cx.listener(move |this, _, window, cx| this.close_screen(&profile, window, cx)),
+            ))
+            .child(
+                icon_button("screen-close", icons::TAB_CLOSE, tr("关闭"))
+                    .on_click(cx.listener(|this, _, window, cx| this.close_agents(window, cx))),
+            );
+        let body = div().flex_1().min_h_0().overflow_hidden();
+        let body =
+            match viewer {
+                Viewer::Connecting(_) => body.child(empty_state(icons::DESKTOP, tr("正在连接"))),
+                Viewer::Live(surface) => body.child(surface.clone()),
+                Viewer::Failed(error) => {
+                    let profile = agent.name.clone();
+                    body.flex()
+                        .flex_col()
+                        .gap_2()
+                        .items_center()
+                        .justify_center()
+                        .child(error_note(error.clone()))
+                        .child(action_button("screen-retry", tr("重试"), true).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.screen_call(&profile, Op::Observe);
+                                cx.notify();
+                            }),
+                        ))
+                }
+            };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(body)
+    }
+
     pub(super) fn agent_screen(&self, profile: &str, cx: &mut Context<Self>) -> Option<Div> {
         let screens = &self.agents.screens;
         let screen = screens.get(profile)?;
@@ -46,13 +113,12 @@ impl Desktop {
             .child(svg_symbol(icons::DESKTOP, 14., MUTED))
             .child(quiet(status_label(screen, status)).flex_1());
         if let Some(op) = status.action().filter(|op| screens.supports(*op)) {
-            let install = op == Op::Install;
             let enabled = !self.agents.panel.busy && screens.can_request(screen, op);
             let name = profile.to_owned();
-            let label = if install {
-                tr("安装依赖")
-            } else {
-                tr("启动")
+            let label = match op {
+                Op::Install => tr("安装依赖"),
+                Op::Observe => tr("查看屏幕"),
+                _ => tr("启动"),
             };
             header = header.child(action_button("screen-action", label, enabled).on_click(
                 cx.listener(move |this, _, _, cx| {

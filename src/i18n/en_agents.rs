@@ -4,6 +4,8 @@
 pub(super) fn translate(source: &str) -> &str {
     match source {
         "屏幕" => "Screen",
+        "查看屏幕" => "View screen",
+        "仅观看" => "View only",
         "启动" => "Start",
         "正在启动…" => "Starting…",
         "已停止" => "Stopped",

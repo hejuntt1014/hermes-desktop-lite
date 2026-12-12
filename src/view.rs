@@ -566,7 +566,7 @@ impl Render for Desktop {
         if let Some(room) = &room {
             self.ensure_room_composer(room, window, cx);
         }
-        self.sync_screens(room.as_deref());
+        self.sync_screens(room.as_deref(), cx);
         let chat_header = showing_chat
             .then(|| room.is_none().then(|| self.bot_chat_header(cx)).flatten())
             .flatten();

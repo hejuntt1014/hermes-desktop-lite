@@ -1,6 +1,11 @@
 //! Agent screens belong to a profile on the current gateway. RPCs take its
 //! roster name, while lease and install events carry the opaque profile_key
 //! learned from a status snapshot. Never infer either from the active chat.
+#[path = "screen/rfb.rs"]
+mod rfb;
+#[path = "screen/surface.rs"]
+mod surface;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
@@ -24,6 +29,7 @@ use crate::{i18n::text as tr, session::string};
 pub(super) enum Op {
     Status,
     Thumbnail,
+    Observe,
     Start,
     Install,
 }
@@ -33,6 +39,7 @@ impl Op {
         match self {
             Self::Status => "display.status",
             Self::Thumbnail => "display.thumbnail",
+            Self::Observe => "display.observe",
             Self::Start => "display.start",
             Self::Install => "display.install",
         }
@@ -52,10 +59,11 @@ enum Holder {
     Human,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 struct Lease {
     holder: Holder,
     epoch: u64,
+    viewer_hash: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -81,7 +89,13 @@ impl Status {
     }
 
     pub fn action(&self) -> Option<Op> {
-        if !self.supported || self.running || self.blocker.is_some() {
+        if !self.supported {
+            return None;
+        }
+        if self.running {
+            return Some(Op::Observe);
+        }
+        if self.blocker.is_some() {
             return None;
         }
         if self.installed {
@@ -99,8 +113,15 @@ impl Status {
     }
 }
 
+pub(super) enum Viewer {
+    Connecting(Uuid),
+    Live(Entity<surface::Surface>),
+    Failed(String),
+}
+
 #[derive(Default)]
 pub(super) struct Screen {
+    pub viewer: Option<Viewer>,
     pub status: Option<Status>,
     pub error: Option<String>,
     pub log: VecDeque<String>,
@@ -135,11 +156,14 @@ impl Screen {
                 return false;
             }
             if current.lease.epoch > status.lease.epoch {
-                status.lease = current.lease;
+                status.lease = current.lease.clone();
             }
             if current.lease != status.lease || !status.previewable() {
                 self.clear_preview();
             }
+        }
+        if !status.supported || !status.running {
+            self.viewer = None;
         }
         if self.busy(Op::Status) || (status.running && self.busy(Op::Start)) {
             self.pending = None;
@@ -213,8 +237,13 @@ impl Screens {
             return false;
         }
         if op == Op::Thumbnail {
-            return screen.thumbnail.is_none()
+            return screen.viewer.is_none()
+                && screen.thumbnail.is_none()
                 && screen.status.as_ref().is_some_and(Status::previewable);
+        }
+        if op == Op::Observe {
+            return matches!(screen.viewer, None | Some(Viewer::Failed(_)))
+                && screen.status.as_ref().and_then(Status::action) == Some(op);
         }
         screen.pending.is_none()
             && (op == Op::Status || screen.status.as_ref().and_then(Status::action) == Some(op))
@@ -257,9 +286,12 @@ impl Member {
 impl Desktop {
     // Called when rendering, so changing tabs, closing the panel, or editing
     // room membership also stops polling and releases the old GPU images.
-    pub(super) fn sync_screens(&mut self, room: Option<&str>) {
+    pub(super) fn sync_screens(&mut self, room: Option<&str>, cx: &mut Context<Self>) {
         let agents = &mut self.agents;
         if self.out.is_none() || !agents.ready || !agents.screens.supports(Op::Status) {
+            for screen in agents.screens.entries.values_mut() {
+                screen.viewer = None;
+            }
             return;
         }
         let mut wanted = Vec::new();
@@ -280,6 +312,15 @@ impl Desktop {
             }
         }
         agents.screens.entries.retain(|profile, screen| {
+            // The same profile may remain visible in the group overview.
+            // Only the agent pane owns a live socket.
+            if !agents.panel.open || !wanted.contains(profile) {
+                screen.viewer = None;
+            } else if let Some(Viewer::Live(surface)) = &screen.viewer {
+                surface.update(cx, |surface, cx| {
+                    surface.sync_input(screen.status.as_ref(), cx)
+                });
+            }
             if wanted.contains(profile) {
                 return true;
             }
@@ -343,7 +384,10 @@ impl Desktop {
             return;
         }
         let screen = self.agents.screens.entries.get_mut(profile).unwrap();
-        if op == Op::Thumbnail {
+        if op == Op::Observe {
+            screen.clear_preview();
+            screen.viewer = Some(Viewer::Connecting(id));
+        } else if op == Op::Thumbnail {
             screen.thumbnail = Some(id);
         } else {
             screen.pending = Some((op, id));
@@ -366,6 +410,47 @@ impl Desktop {
         let Some(screen) = screens.entries.get_mut(&profile) else {
             return;
         };
+        if op == Op::Observe {
+            if !matches!(screen.viewer, Some(Viewer::Connecting(current)) if current == id) {
+                return;
+            }
+            if error.is_some_and(method_missing) {
+                screens.missing.insert(op);
+                screen.viewer = None;
+                self.screen_call(&profile, Op::Thumbnail);
+                return;
+            }
+            if let Some(error) = error {
+                screen.viewer = Some(Viewer::Failed(rpc_error(error)));
+                return;
+            }
+            let ticket = string(response, "ticket");
+            let viewer_id = string(response, "viewer_id");
+            if ticket.is_empty()
+                || viewer_id.is_empty()
+                || response["path"] != "/api/display/ws"
+                || !screen.apply_status(&profile, response)
+            {
+                screen.viewer = Some(Viewer::Failed(tr("未收到网关确认").into()));
+                return;
+            }
+            // The returned snapshot can itself report a stopped desktop.
+            if screen.viewer.is_none() {
+                return;
+            }
+            let url = self
+                .gateway
+                .as_ref()
+                .and_then(|gateway| rfb::display_url(gateway.endpoint("api/display/ws"), ticket));
+            let Some(url) = url else {
+                screen.viewer = Some(Viewer::Failed(tr("连接失败").into()));
+                return;
+            };
+            let surface =
+                surface::Surface::connect(profile, viewer_id.to_owned(), url, &self.runtime, cx);
+            screen.viewer = Some(Viewer::Live(surface));
+            return;
+        }
         if op == Op::Thumbnail {
             if screen.thumbnail != Some(id) {
                 return;
@@ -427,6 +512,7 @@ impl Desktop {
             }
             if op == Op::Status {
                 screen.clear_preview();
+                screen.viewer = None;
                 screen.status = None;
             }
             screen.error = Some(rpc_error(error));
@@ -442,6 +528,20 @@ impl Desktop {
         if let Some(profile) = self.agents.screens.event(kind, payload) {
             self.screen_call(&profile, Op::Thumbnail);
         }
+    }
+
+    pub(super) fn close_screen(
+        &mut self,
+        profile: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(screen) = self.agents.screens.entries.get_mut(profile) {
+            screen.viewer = None;
+        }
+        self.screen_call(profile, Op::Thumbnail);
+        self.workspace_focus.focus(window, cx);
+        cx.notify();
     }
 }
 
@@ -734,6 +834,23 @@ mod tests {
             snapshot[field] = value;
             assert_eq!(Status::deserialize(&snapshot).unwrap().action(), None);
         }
+    }
+
+    #[test]
+    fn observing_suspends_previews_and_a_stop_invalidates_the_ticket_request() {
+        let mut screens = watching(status(true, true));
+        assert!(screens.can_request(&screens.entries["ops"], Op::Observe));
+        screens.entries.get_mut("ops").unwrap().viewer = Some(Viewer::Connecting(Uuid::new_v4()));
+        screens.event("display.status", &status(true, true));
+        assert!(!screens.can_request(&screens.entries["ops"], Op::Observe));
+        assert!(!screens.can_request(&screens.entries["ops"], Op::Thumbnail));
+        screens.event("display.status", &status(true, false));
+        assert!(screens.entries["ops"].viewer.is_none());
+        assert!(!screens.can_request(&screens.entries["ops"], Op::Observe));
+        screens.event("display.status", &status(true, true));
+        screens.missing.insert(Op::Observe);
+        assert!(!screens.can_request(&screens.entries["ops"], Op::Observe));
+        assert!(screens.can_request(&screens.entries["ops"], Op::Thumbnail));
     }
 
     #[test]

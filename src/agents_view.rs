@@ -481,14 +481,26 @@ impl Desktop {
         if !self.agents.panel.open {
             return None;
         }
-        let width = (window.viewport_size().width - px(32.)).min(px(820.));
-        let height = (window.viewport_size().height - px(104.)).min(px(600.));
         let panel_state = &self.agents.panel;
+        let viewer = match &panel_state.selection {
+            Selection::Agent(name) if panel_state.agent_form.is_none() => self
+                .agents.screens.get(name).and_then(|s| s.viewer.as_ref()),
+            _ => None,
+        };
+        let mut width = window.viewport_size().width - px(32.);
+        let mut height = window.viewport_size().height - px(104.);
+        if viewer.is_none() {
+            width = width.min(px(820.));
+            height = height.min(px(600.));
+        }
         let content = match &panel_state.selection {
             _ if panel_state.agent_form.is_some() => self.agent_form_view(cx),
             Selection::NewRoom if panel_state.room_form.is_some() => self.room_form_view(cx),
             Selection::Agent(name) => match self.agents.agent(name) {
-                Some(agent) => self.agent_page(agent, cx),
+                Some(agent) => match viewer {
+                    Some(viewer) => self.screen_pane(agent, viewer, cx),
+                    None => self.agent_page(agent, cx),
+                },
                 None => empty_state(icons::ROBOT, self.agents_status()),
             },
             _ => empty_state(
@@ -524,7 +536,7 @@ impl Desktop {
                         .flex()
                         .flex_col()
                         .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(
+                        .children(viewer.is_none().then(|| {
                             div()
                                 .h(px(43.))
                                 .px_3()
@@ -553,14 +565,14 @@ impl Desktop {
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.close_agents(window, cx)
                                         })),
-                                ),
-                        )
+                                )
+                        }))
                         .child(
                             div()
                                 .flex()
                                 .flex_1()
                                 .min_h_0()
-                                .child(self.agents_list(width, cx))
+                                .children(viewer.is_none().then(|| self.agents_list(width, cx)))
                                 .child(div().flex_1().min_w_0().min_h_0().child(content)),
                         ),
                 ),
