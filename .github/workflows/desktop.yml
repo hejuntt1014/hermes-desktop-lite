@@ -51,16 +51,16 @@ jobs:
           rustup show active-toolchain
           rustup target add "${{ matrix.target }}"
       - name: Test
-        run: cargo test --locked --release --target "${{ matrix.target }}"
+        run: cargo test --locked --profile dist --target "${{ matrix.target }}"
       - name: Build
-        run: cargo build --locked --release --target "${{ matrix.target }}"
+        run: cargo build --locked --profile dist --target "${{ matrix.target }}"
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $name = 'hermes-desktop-lite.exe'
-          Copy-Item -LiteralPath "target/${{ matrix.target }}/release/$name" -Destination dist
+          Copy-Item -LiteralPath "target/${{ matrix.target }}/dist/$name" -Destination dist
           $digest = (Get-FileHash -LiteralPath "dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content -LiteralPath "dist/$name.sha256" -Value "$digest  $name" -Encoding ascii
           $notices = @(
@@ -78,7 +78,7 @@ jobs:
           Set-Content -LiteralPath dist/LICENSES.txt -Value ($sections -join ($gap + '---' + $gap)) -Encoding utf8
       - name: Package Linux and macOS
         if: runner.os != 'Windows'
-        run: bash scripts/package-desktop.sh "${{ matrix.platform }}" "target/${{ matrix.target }}/release/hermes-desktop-lite"
+        run: bash scripts/package-desktop.sh "${{ matrix.platform }}" "target/${{ matrix.target }}/dist/hermes-desktop-lite"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: hermes-desktop-lite-${{ matrix.platform }}

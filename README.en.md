@@ -168,13 +168,21 @@ Windows builds embed `assets/device/windows-x64.zip`. To refresh it, use `script
 
 To try UI changes on Windows, run `cargo build-ui-windows` from this directory. It uses the incremental cache and Rust’s bundled linker to build `target/debug/hermes-desktop-lite.exe`. Use `cargo build --locked` for variable inspection in a debugger.
 
-Use Cargo’s `release` profile for release builds.
+To try a release build locally, use the `release` profile. It skips LTO, so it builds faster.
 
 ```sh
 cargo build --release
 ```
 
-The binary is written to `target/release/hermes-desktop-lite`. On Linux, install the GPUI system dependencies first; see [`.github/workflows/desktop.yml`](.github/workflows/desktop.yml).
+The binary is written to `target/release/hermes-desktop-lite`.
+
+Shipped builds use the `dist` profile, as CI does: full LTO, one codegen unit and no symbol table, for a smaller binary at the cost of a much slower build.
+
+```sh
+cargo build --profile dist
+```
+
+The binary is written to `target/dist/hermes-desktop-lite`. On Linux, install the GPUI system dependencies first; see [`.github/workflows/desktop.yml`](.github/workflows/desktop.yml).
 
 ### Mobile
 

@@ -168,13 +168,21 @@ Windows 构建会嵌入 `assets/device/windows-x64.zip`。更新运行包时，�
 
 在 Windows 上试界面时，在本目录运行 `cargo build-ui-windows`。它使用增量缓存和 Rust 自带的链接器，生成 `target/debug/hermes-desktop-lite.exe`。需要用调试器查看变量时，使用 `cargo build --locked`。
 
-发布版使用 Cargo 的 `release` 配置。
+本地试 release 版用 `release` 配置，不开 LTO，编译较快：
 
 ```sh
 cargo build --release
 ```
 
-产物位于 `target/release/hermes-desktop-lite`。Linux 需先安装 GPUI 的系统依赖，可参考 [`.github/workflows/desktop.yml`](.github/workflows/desktop.yml)。
+产物位于 `target/release/hermes-desktop-lite`。
+
+正式发布的安装包用 `dist` 配置（CI 即用它），开启完整 LTO、单个代码生成单元并去掉符号表，体积更小，但编译明显更慢：
+
+```sh
+cargo build --profile dist
+```
+
+产物位于 `target/dist/hermes-desktop-lite`。Linux 需先安装 GPUI 的系统依赖，可参考 [`.github/workflows/desktop.yml`](.github/workflows/desktop.yml)。
 
 ### 移动端
 
