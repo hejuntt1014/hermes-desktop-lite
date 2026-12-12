@@ -3,6 +3,26 @@
 
 pub(super) fn translate(source: &str) -> &str {
     match source {
+        "屏幕" => "Screen",
+        "启动" => "Start",
+        "正在启动…" => "Starting…",
+        "已停止" => "Stopped",
+        "用户正在控制，预览已暂停" => "User in control · Preview paused",
+        "运行中 · 智能体控制" => "Running · Agent in control",
+        "未安装桌面运行环境" => "Desktop runtime missing",
+        "安装桌面运行环境" => "Install desktop runtime",
+        "将在网关主机上运行以下命令，可能需要 sudo 密码。" => {
+            "The gateway host will run this command and may ask for its sudo password."
+        }
+        "请在网关上手动安装桌面运行环境。" => "Install the desktop runtime manually on the gateway.",
+        "安装日志" => "Installation log",
+        "已取消安装" => "Installation cancelled",
+        "安装失败，请查看安装日志。" => "Installation failed. Check the installation log.",
+        "sudo 密码" => "sudo password",
+        "请输入网关主机的 sudo 密码以继续安装。密码将发送到该网关。" => {
+            "Enter the gateway host’s sudo password to continue. It will be sent to this gateway."
+        }
+        "继续安装" => "Continue installation",
         "等待队友回复" => "Waiting on teammates",
         "已接收" => "Picked up",
         "结果未知" => "Outcome unknown",

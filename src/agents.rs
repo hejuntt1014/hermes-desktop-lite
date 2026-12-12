@@ -1646,6 +1646,7 @@ pub(super) const NOTES_LIMIT: usize = 4096;
 
 #[derive(Default)]
 pub(super) struct Agents {
+    pub screens: super::screen::Screens,
     pub roster: Vec<Agent>,
     pub organization: roster::Organization,
     pub ready: bool,
@@ -1819,6 +1820,7 @@ impl Desktop {
                 if view
                     .update(cx, |this, cx| {
                         this.poll_deliveries();
+                        this.poll_screens(ticks == 0);
                         if let Some(room) = this.active_room()
                             && this.agents.states.get(&room).is_some_and(|s| s.working)
                             && this.agents.methods.contains("groups.state")
@@ -1866,6 +1868,7 @@ impl Desktop {
     }
 
     pub(super) fn retire_agent_name(&mut self, old: &str, new: Option<&str>) {
+        self.agents.screens.forget(old);
         self.agents.roster.retain(|agent| agent.name != old);
         self.agents.avatar_requests.remove(old);
         self.agents.avatars.remove(old);

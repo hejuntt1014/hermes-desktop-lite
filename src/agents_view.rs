@@ -3,6 +3,8 @@
 
 #[path = "agent_roster_view.rs"]
 mod roster_view;
+#[path = "screen_view.rs"]
+mod screen_view;
 
 use crate::app::agents::roster::{self, ActivityFilter, Band, Kind, SectionEdit};
 use crate::theme::{ink, rgb, rgba};
@@ -919,6 +921,7 @@ impl Desktop {
                             "已隐藏：不在列表里显示，但照常工作，也能被 @ 到，群聊不受影响。",
                         ))
                     }))
+                    .children(self.agent_screen(&agent.name, cx))
                     .children((!agent.preview.is_empty()).then(|| {
                         section(
                             tr("Bot Chat 最近一条"),
@@ -2163,6 +2166,7 @@ impl Desktop {
                             .truncate()
                             .child(room.member_label(id).unwrap_or_else(|| id.clone())),
                     )
+                    .children(self.member_screen(member, cx))
                     .children(
                         state
                             .filter(|s| s.routing == "lead" && &s.lead == id)

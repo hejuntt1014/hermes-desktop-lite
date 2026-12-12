@@ -566,6 +566,7 @@ impl Render for Desktop {
         if let Some(room) = &room {
             self.ensure_room_composer(room, window, cx);
         }
+        self.sync_screens(room.as_deref());
         let chat_header = showing_chat
             .then(|| room.is_none().then(|| self.bot_chat_header(cx)).flatten())
             .flatten();
@@ -616,7 +617,9 @@ impl Render for Desktop {
                     this.finish_pane_resize(cx);
                 }),
             )
-            .key_context(if self.queue_editor.is_some() {
+            .key_context(if self.agents.screens.sudo.is_some() {
+                "HermesLite HermesSessionDialog"
+            } else if self.queue_editor.is_some() {
                 "HermesLite HermesQueueEditOpen"
             } else if rewriting {
                 "HermesLite HermesRewriteOpen"
@@ -872,8 +875,16 @@ impl Render for Desktop {
             self.profile_editor_overlay(window, cx),
         ];
         let voice_notice = self.voice_stop_notice(cx);
+        // A gateway password request can arrive after another overlay opened.
+        // Keep the focused, masked field above it.
+        let dialog = self.session_dialog_overlay(window, cx);
+        let (dialog, sudo) = if self.agents.screens.sudo.is_some() {
+            (None, dialog)
+        } else {
+            (dialog, None)
+        };
         let upper = [
-            self.session_dialog_overlay(window, cx),
+            dialog,
             self.settings_overlay(window, cx),
             self.palette_element(window, cx),
             self.image_overlay(window, cx),
@@ -882,6 +893,7 @@ impl Render for Desktop {
             self.queue_editor_panel(window, cx),
             self.pet_generator_overlay(window, cx),
             self.pet_persona_overlay(window, cx),
+            sudo,
         ];
         // The front snow is painted over the whole desktop, dialogs included.
         crate::ambience::desktop_rendered(lower.iter().chain(&upper).any(Option::is_some));

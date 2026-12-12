@@ -130,6 +130,8 @@ mod reference_menu;
 use reference_menu::{PathLookup, ReferenceMenu};
 #[path = "agents.rs"]
 mod agents;
+#[path = "screen.rs"]
+mod screen;
 #[path = "agent_config.rs"]
 mod agent_config;
 #[path = "cron_inbox.rs"]
@@ -279,6 +281,7 @@ enum Call {
     },
     Pet(pet_controller::PetCall),
     Agents(agents::AgentCall),
+    Screen(screen::Request),
 }
 
 #[derive(Clone, Copy)]
@@ -753,6 +756,7 @@ impl Desktop {
     }
 
     fn restart(&mut self, gateway: Gateway, window: &mut Window, cx: &mut Context<Self>) {
+        self.agents.screens = Default::default();
         self.device_connected(false);
         self.pet_prepare_connection(cx);
         self.reset_voice_connection();
@@ -1653,6 +1657,7 @@ impl Desktop {
                 }
             }
             Update::Offline { reason, retry } => {
+                self.agents.screens = Default::default();
                 self.device_connected(false);
                 self.voice_socket_offline(retry, cx);
                 self.voice_wake = Default::default();
@@ -1789,6 +1794,9 @@ impl Desktop {
             }
             Call::CronInbox(request) => self.lost_inbox_request(request, timeout),
             Call::Agents(call) => self.agents_lost(call, cx),
+            Call::Screen(request) => self.screen_response(
+                request, &Value::Null, Some(&json!({"message":tr("未收到网关确认")})), cx,
+            ),
             Call::WorkStatus(request) => self.finish_work(request, &Value::Null, None),
             Call::WorkAction(target, action) => self.finish_work_action(target, action, &Value::Null, None, None, cx),
             Call::WorkRoster(profile) => self.finish_work_roster(&profile, &Value::Null, None),
@@ -1846,6 +1854,10 @@ impl Desktop {
     }
 
     fn frame(&mut self, frame: Value, window: &mut Window, cx: &mut Context<Self>) {
+        if frame["method"] == "display.install.sudo" && !frame["id"].is_null() {
+            self.screen_sudo_request(&frame, window, cx);
+            return;
+        }
         if frame["method"].as_str().is_some_and(|name| name.starts_with("device.")) {
             self.device_request(&frame, window, cx);
             return;
@@ -1874,6 +1886,12 @@ impl Desktop {
             let event = &frame["params"];
             let sid = string(event, "session_id");
             let kind = string(event, "type");
+            if kind.starts_with("display.")
+                || (kind == "request.cancel" && event["payload"]["method"] == "display.install.sudo")
+            {
+                self.screen_event(kind, &event["payload"]);
+                return;
+            }
             if kind == "wake.detected" {
                 self.pet_wake();
                 self.voice_wake_detected(event, window, cx);
@@ -2147,6 +2165,7 @@ impl Desktop {
             Call::ModelChange(key) => self.finish_model_setting(key, response, error, cx),
             Call::Pet(call) => self.pet_response(call, response, error, window, cx),
             Call::Agents(call) => self.agents_response(call, response, error, Some(window), cx),
+            Call::Screen(request) => self.screen_response(request, response, error, cx),
             Call::VoiceWake(request) => self.voice_wake_result(request, response, error, cx),
             Call::WakeFeed(ack) => { let _ = ack.send(error.is_none() && response["fed"] == true); }
             Call::SetVoiceEngine(profile, engine) => self.voice_engine_saved(&profile, engine, error, cx),

@@ -46,6 +46,9 @@ impl Desktop {
     }
 
     pub(super) fn close_session_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agents.screens.sudo.is_some() {
+            return self.answer_screen_sudo(false, window, cx);
+        }
         if self.cwd_picker.is_some() {
             return self.close_cwd_picker(window, cx);
         }
@@ -180,7 +183,9 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let (title, width, body) = if let Some(picker) = &self.cwd_picker {
+        let (title, width, body) = if let Some(prompt) = &self.agents.screens.sudo {
+            (tr("安装桌面运行环境"), 425., self.screen_sudo_body(prompt, cx))
+        } else if let Some(picker) = &self.cwd_picker {
             (tr("更改工作目录"), 520., self.cwd_picker_body(picker, window, cx))
         } else if let Some(dialog) = &self.projects.dialog {
             let (title, body) = self.project_dialog_body(dialog, cx);
