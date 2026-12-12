@@ -527,6 +527,9 @@ pub struct Workspace {
     /// so the sidebar can mark what is new.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_seen: BTreeMap<String, f64>,
+    /// Failed teammate deliveries hidden locally, never their message text.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub dismissed_deliveries: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub room_seen: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]

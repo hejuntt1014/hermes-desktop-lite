@@ -20,6 +20,7 @@ use gpui_component::{
 };
 
 use crate::app::agent_config::{AgentConfig, Checklist, ModelFields, ModelConfirmation, Section};
+use crate::app::agents::deliveries::{Delivery, State};
 use crate::app::agents::{
     Activity, Agent, COLORS, Line, MAX_MEMBERS, MIN_MEMBERS, MemberPhase, NOTES_LIMIT,
     PURPOSE_LIMIT, Pause, Room, RoomProgress, RoomSettings, RoomState, RoomTools, Selection,
@@ -1489,6 +1490,127 @@ impl Desktop {
                         }),
                     )),
             )
+    }
+
+    pub(super) fn teammate_waits(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let sender = self
+            .agents
+            .canonical_chat_owner(self.selected.as_deref()?)?;
+        let feed = self.agents.deliveries.get(sender)?;
+        let rows = feed.visible(&self.workspace()?.dismissed_deliveries);
+        if rows.is_empty() {
+            return None;
+        }
+        let stale = feed.stale || self.out.is_none();
+        let now = chrono::Utc::now().timestamp();
+        Some(
+            panel()
+                .px_2()
+                .py_1()
+                .text_size(px(12.))
+                .text_color(ink(SECONDARY))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .h(px(20.))
+                        .child(svg_symbol(icons::ROBOT, 14., MUTED))
+                        .child(tr("等待队友回复")),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("teammate-waits-{sender}")))
+                        .max_h(px(120.))
+                        .overflow_y_scroll()
+                        .when(stale, |list| list.opacity(0.6))
+                        .children(rows.iter().map(|row| self.delivery_row(row, now, cx))),
+                )
+                .children(stale.then(|| quiet(tr("无法刷新，显示的是上次的状态。"))))
+                .children(rows.iter().any(|row| row.unknown_outcome()).then(|| {
+                    quiet(tr(
+                        "队友可能已经执行了请求。请先打开聊天查看，避免重复发送。",
+                    ))
+                })),
+        )
+    }
+
+    fn delivery_row(&self, row: &Delivery, now: i64, cx: &mut Context<Self>) -> Stateful<Div> {
+        let teammate = self.agents.agent(&row.target);
+        let name = teammate.map(|agent| &agent.title).unwrap_or_else(|| {
+            if row.target_handle.is_empty() {
+                &row.target
+            } else {
+                &row.target_handle
+            }
+        });
+        let target = row.target.clone();
+        let available = teammate.is_some() && self.out.is_some() && !self.agent_opening(&target);
+        let color = match row.state {
+            State::WaitingOnYou => ACCENT,
+            State::Failed => DANGER,
+            _ => MUTED,
+        };
+        let label = row.label();
+        let detail = row
+            .error
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&row.preview);
+        let tip = if detail.is_empty() {
+            label.clone()
+        } else {
+            format!("{label}\n{detail}")
+        };
+        let since = row.since as i64;
+        let seconds = now.saturating_sub(since).max(0);
+        let age = if seconds < 60 {
+            crate::i18n::format_text!("{seconds}秒", "{seconds} s")
+        } else {
+            super::sidebar_view::session_age(since, now)
+        };
+        div()
+            .id(SharedString::from(format!("delivery-{}", row.delivery_id)))
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(24.))
+            .children(teammate.map(|agent| self.agent_avatar(agent, 18.)))
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(px(120.))
+                    .truncate()
+                    .child(name.clone()),
+            )
+            .child(
+                div()
+                    .id("delivery-state")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(ink(color))
+                    .child(label)
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    }),
+            )
+            .child(quiet(age).flex_none())
+            .child(
+                control("open-teammate", tr("打开"))
+                    .h(px(23.))
+                    .when(!available, |button| button.opacity(0.55).cursor_default())
+                    .when(available, |button| {
+                        button.on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_bot_chat(&target, window, cx)
+                        }))
+                    }),
+            )
+            .children((row.state == State::Failed).then(|| {
+                let id = row.delivery_id.clone();
+                icon_button("dismiss-delivery", icons::TAB_CLOSE, tr("忽略通知"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.dismiss_delivery(&id, cx)))
+            }))
     }
 
     /// A slim strip naming the agent whose Bot Chat this tab shows.

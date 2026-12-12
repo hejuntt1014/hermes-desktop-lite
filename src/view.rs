@@ -2380,6 +2380,7 @@ impl Desktop {
             );
         }
         stack = stack
+            .children(self.teammate_waits(cx))
             .children(controls)
             .children(tasks)
             .children(work)

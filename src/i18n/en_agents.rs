@@ -3,6 +3,27 @@
 
 pub(super) fn translate(source: &str) -> &str {
     match source {
+        "等待队友回复" => "Waiting on teammates",
+        "已接收" => "Picked up",
+        "结果未知" => "Outcome unknown",
+        "忽略通知" => "Dismiss notice",
+        "无法刷新，显示的是上次的状态。" => "Couldn’t refresh. Showing the last known status.",
+        "队友可能已经执行了请求。请先打开聊天查看，避免重复发送。" => {
+            "The teammate may have already acted. Check their chat before asking again."
+        }
+        "模型服务商拒绝了访问请求" => "Model provider denied access",
+        "模型服务额度已用完" => "Provider quota exhausted",
+        "模型服务请求过于频繁" => "Provider rate limit reached",
+        "无法连接模型服务" => "Model provider unreachable",
+        "尚未配置模型" => "No model configured",
+        "模型不可用" => "Model unavailable",
+        "上下文已满" => "Context full",
+        "无法读取队友的模型凭据" => "Couldn’t read the teammate’s model credentials",
+        "队友已离线" => "Teammate offline",
+        "队友未及时接收" => "Teammate didn’t pick it up in time",
+        "投递超时" => "Delivery timed out",
+        "智能体已被阻止" => "Agent blocked",
+        "未知错误" => "Unknown error",
         "管理成员" => "Manage members",
         "保存成员" => "Save members",
         "请等群聊空闲后再修改成员" => "Wait until the group is idle to change members",

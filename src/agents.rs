@@ -33,6 +33,8 @@ use super::agent_config::{AgentConfig, ModelConfirmation};
 use super::group_files::{Download, Previews, RoomFile, RoomPost};
 use super::{Call, Desktop, rpc_error};
 
+#[path = "agent_deliveries.rs"]
+pub(super) mod deliveries;
 #[path = "agent_duplicate.rs"]
 mod duplicate;
 #[path = "agent_roster.rs"]
@@ -1653,6 +1655,8 @@ pub(super) struct Agents {
     avatar_requests: HashSet<String>,
     /// Stored ids of every Bot Chat this window has seen.
     pub bot_chats: HashMap<String, String>,
+    pub deliveries: HashMap<String, deliveries::Receipts>,
+    deliveries_unsupported: bool,
     opening: HashSet<String>,
     pub panel: Panel,
     describe_unsupported: bool,
@@ -1724,18 +1728,25 @@ impl Agents {
         agents
     }
 
+    /// The current registry id or compression tip, excluding historical ids.
+    pub fn canonical_chat_owner(&self, session: &str) -> Option<&str> {
+        self.roster
+            .iter()
+            .find(|agent| agent.is_chat(session))
+            .map(|agent| agent.name.as_str())
+    }
+
     pub fn chat_owner(&self, session: &str) -> Option<&str> {
-        self.bot_chats.get(session).map(String::as_str).or_else(|| {
-            self.roster
-                .iter()
-                .find(|agent| agent.is_chat(session))
-                .map(|agent| agent.name.as_str())
-        })
+        self.bot_chats
+            .get(session)
+            .map(String::as_str)
+            .or_else(|| self.canonical_chat_owner(session))
     }
 }
 
 pub(super) enum AgentCall {
     Roster,
+    Deliveries(String),
     Duplicate(Box<duplicate::Duplicate>),
     Organize,
     Avatar(String),
@@ -1785,6 +1796,10 @@ impl Desktop {
         self.agents.create_unsupported = false;
         self.agents.assets_unsupported = false;
         self.agents.configure_unsupported = false;
+        self.agents.deliveries_unsupported = false;
+        for feed in self.agents.deliveries.values_mut() {
+            feed.stale = true;
+        }
         self.agents.groups_capable = None;
         self.agents.methods.clear();
         self.agents.avatar_requests.clear();
@@ -1803,6 +1818,7 @@ impl Desktop {
                 ticks = (ticks + 1) % 6;
                 if view
                     .update(cx, |this, cx| {
+                        this.poll_deliveries();
                         if let Some(room) = this.active_room()
                             && this.agents.states.get(&room).is_some_and(|s| s.working)
                             && this.agents.methods.contains("groups.state")
@@ -1822,7 +1838,9 @@ impl Desktop {
     }
 
     pub(super) fn agents_visible(&self) -> bool {
-        self.agents.panel.open || self.sidebar_open
+        // A newly created teammate may still be missing from the local roster
+        // when its receipt appears, even with the sidebar closed.
+        self.agents.panel.open || self.sidebar_open || self.current_bot_chat().is_some()
     }
 
     pub(super) fn sidebar_agents(&self) -> bool {
@@ -1852,6 +1870,7 @@ impl Desktop {
         self.agents.avatar_requests.remove(old);
         self.agents.avatars.remove(old);
         self.agents.routines.remove(old);
+        self.agents.deliveries.remove(old);
         if self.agents.soul_checked.remove(old)
             && let Some(name) = new
         {
@@ -1925,6 +1944,9 @@ impl Desktop {
             }
         }
         match call {
+            AgentCall::Deliveries(sender) => {
+                self.finish_deliveries(&sender, response, error, cx);
+            }
             AgentCall::Duplicate(copy) => self.duplicate_reply(copy, response, error, window, cx),
             AgentCall::Organize => self.finish_roster_write(response, error, cx),
             AgentCall::Roster => {
@@ -1936,6 +1958,7 @@ impl Desktop {
                 if error.is_some() {
                     self.agents.failed = true;
                 } else if let Some(rows) = response["profiles"].as_array() {
+                    let first_roster = !self.agents.ready;
                     let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.;
                     self.agents.roster = rows
                         .iter()
@@ -1951,6 +1974,9 @@ impl Desktop {
                         for id in [&agent.chat, &agent.chat_tip].into_iter().flatten() {
                             self.agents.bot_chats.insert(id.clone(), agent.name.clone());
                         }
+                    }
+                    if first_roster {
+                        self.poll_deliveries();
                     }
                     let wanted: Vec<_> = self
                         .agents

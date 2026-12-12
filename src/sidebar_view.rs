@@ -941,7 +941,7 @@ fn paint_running_outline(bounds: Bounds<Pixels>, phase: f32, window: &mut Window
     }
 }
 
-fn session_age(timestamp: i64, now: i64) -> String {
+pub(super) fn session_age(timestamp: i64, now: i64) -> String {
     if timestamp <= 0 {
         return String::new();
     }

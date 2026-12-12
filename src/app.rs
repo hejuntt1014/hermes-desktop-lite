@@ -1070,6 +1070,9 @@ impl Desktop {
             }
             if let Some(agent) = self.agents.chat_owner(&key).map(str::to_owned) {
                 self.mark_agent_seen(&agent, cx);
+                if !unchanged {
+                    self.poll_deliveries();
+                }
             }
         } else {
             self.composer
